@@ -4,6 +4,8 @@ import copy
 import json
 import re
 import urllib.error
+from http.client import HTTPResponse, IncompleteRead
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +24,7 @@ class _Response:
 
     def __init__(self, value: dict[str, object]) -> None:
         self._payload = json.dumps(value).encode()
+        self.length = len(self._payload)
 
     def __enter__(self) -> _Response:
         return self
@@ -528,6 +531,137 @@ def test_openai_response_rejects_negative_token_usage(
     )
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        "openai",
+        "jev",
+        "truncated",
+        "surrogate",
+        "billed_invalid",
+        "short_openai",
+        "short_jev",
+    ],
+)
+def test_observe_one_chained_ai_arm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
+) -> None:
+    fixture = json.loads(FIXTURE.read_text())
+    by_symbol = {quote["symbol"]: quote for quote in fixture["quotes"]}
+    monkeypatch.setattr(stock_slice, "_fetch_quote", by_symbol.__getitem__)
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    monkeypatch.setenv("TYPESAFE_API_KEY", "test")
+    for name in (
+        "OPENAI_INPUT",
+        "OPENAI_CACHED_INPUT",
+        "OPENAI_OUTPUT",
+        "TYPESAFE_INPUT",
+        "TYPESAFE_OUTPUT",
+    ):
+        monkeypatch.setenv(f"{name}_COST_MICRODOLLARS_PER_MILLION_TOKENS", "1000000")
+    brief = {"observations": "AAPL relative strength; snapshot lacks intraday volume."}
+    calls = []
+
+    def http_response(value: dict[str, object], *, short: bool) -> HTTPResponse:
+        payload = json.dumps(value).encode()
+        size = len(payload) + int(short)
+        wire = f"HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n".encode() + payload
+
+        class Socket:
+            def makefile(self, _mode: str) -> BytesIO:
+                return BytesIO(wire)
+
+        response = HTTPResponse(Socket())
+        response.begin()
+        return response
+
+    def fake_urlopen(request: object, timeout: int) -> HTTPResponse:
+        url = getattr(request, "full_url")
+        body = json.loads(getattr(request, "data"))
+        calls.append((url, body))
+        if url == "https://api.openai.com/v1/responses" and failure == "truncated":
+            raise IncompleteRead(b"{}", 10)
+        if url == "https://api.openai.com/v1/responses" and failure != "openai":
+            return http_response(
+                {
+                    "output": [
+                        {
+                            "type": "message",
+                            "status": "completed",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": json.dumps(
+                                        {"observations": "\ud800"}
+                                        if failure == "surrogate"
+                                        else brief
+                                    ),
+                                }
+                            ],
+                        }
+                    ],
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                },
+                short=failure == "short_openai",
+            )
+        if url == "https://api.typesafe.ai/v1/systemone" and failure != "jev":
+            return http_response(
+                {
+                    "answers": {
+                        "action": {"choice": "BUY"},
+                        "symbol": {
+                            "choice": "NONE" if failure == "billed_invalid" else "MSFT"
+                        },
+                        "confidence": {"score": 0.9},
+                    },
+                    "usage": {"input_tokens": 20, "output_tokens": 3},
+                },
+                short=failure == "short_jev",
+            )
+        return http_response({}, short=False)
+
+    monkeypatch.setattr(stock_slice.urllib.request, "urlopen", fake_urlopen)
+    summary = stock_slice.observe_public("AAPL,MSFT,NVDA", tmp_path)
+    assert summary["arms"] == {
+        "ai": "failed" if failure else "completed",
+        "deterministic": "completed",
+    }
+    ai, control = _rows(tmp_path / "results.jsonl")
+    assert ai["observation_id"] == control["observation_id"]
+    assert ai["snapshot_sha256"] == control["snapshot_sha256"]
+    upstream_failure = failure in {"openai", "truncated", "surrogate", "short_openai"}
+    assert len(calls) == (1 if upstream_failure else 2)
+    assert calls[0][0] == "https://api.openai.com/v1/responses"
+    if not upstream_failure:
+        url, request = calls[1]
+        assert url == "https://api.typesafe.ai/v1/systemone"
+        assert request["state"]["openai_research"] == brief
+        assert request["state"]["snapshot"]["quotes"] == ai["market_data"]["quotes"]
+    if failure:
+        assert ai["fill"]["quantity"] == 0
+        if failure in {"billed_invalid", "surrogate"}:
+            assert ai["provider_cost_microdollars"] == (
+                38 if failure == "billed_invalid" else 15
+            )
+            assert (
+                ai["economic_equity_microdollars"]
+                == 10_000_000_000 - ai["provider_cost_microdollars"]
+            )
+        else:
+            assert ai["economic_equity_microdollars"] is None
+    else:
+        assert ai["decision"]["symbol"] == "MSFT"
+        assert ai["fill"]["quantity"] > 0
+        assert ai["provider_cost_microdollars"] == 38
+        assert ai["research_brief"] == brief
+    metrics = (tmp_path / "stocks.prom").read_text()
+    assert 'jev_stocks_provider_calls_total{provider="openai",' in metrics
+    assert 'jev_stocks_provider_calls_total{provider="jev",' in metrics
+    assert 'jev_stocks_cash_microdollars{arm="openai"}' not in metrics
+    assert 'jev_stocks_cash_microdollars{arm="jev"}' not in metrics
+
+
 def test_observe_without_keys_fails_model_arms_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -539,17 +673,15 @@ def test_observe_without_keys_fails_model_arms_closed(
 
     summary = stock_slice.observe_public("AAPL,MSFT,NVDA", tmp_path)
 
-    assert summary["arms"] == {
-        "openai": "failed",
-        "jev": "failed",
-        "deterministic": "completed",
-    }
+    assert summary["arms"] == {"ai": "failed", "deterministic": "completed"}
     rows = _rows(tmp_path / "results.jsonl")
-    assert [row["failure"] for row in rows[:2]] == [
+    assert rows[0]["failure"] == "openai_configuration_failure"
+    stages = rows[0]["provider_stages"]
+    assert [stage["status"] for stage in stages] == [
         "configuration_failure",
-        "configuration_failure",
+        "skipped_upstream",
     ]
-    assert all(row["provider"]["called"] is False for row in rows[:2])
+    assert all(stage["called"] is False for stage in stages)
     assert all(row["source_mode"] == "live_public" for row in rows)
 
 

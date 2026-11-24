@@ -80,8 +80,11 @@ uv run jev-lab stocks replay \
   --output-dir /tmp/jev-stocks-replay
 ```
 
-Observe one public Yahoo chart v8 snapshot. Missing model credentials fail only the
-corresponding arm closed; the deterministic arm still reaches a terminal row:
+Observe one public Yahoo chart v8 snapshot. OpenAI analyzes the frozen quotes, then
+Jev receives the brief and decides whether the single AI arm should trade. A missing
+credential or provider failure prevents an AI fill; the independent deterministic
+control still records a result on the same snapshot. Use a fresh output directory
+when migrating from the legacy three-arm stock experiment:
 
 ```console
 uv run jev-lab stocks observe --output-dir /tmp/jev-stocks-observe
