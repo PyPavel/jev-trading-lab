@@ -756,6 +756,9 @@ class RuntimeConfigArtifact(StrictModel):
     endpoints: RuntimeEndpoints
     models: RuntimeModels
     policy_version: str
+    gamma_contract: Literal["separate-rules-v1", "description-rules-v1"] = (
+        "separate-rules-v1"
+    )
     rates_microdollars_per_million_tokens: dict[str, RateValue | None]
 
     @model_validator(mode="after")
@@ -1924,9 +1927,12 @@ def _canonical_model[ModelT: StrictModel](model: ModelT, payload: bytes) -> Mode
 
 def _reconstruct_orphan(kind: ArtifactKind, payload: bytes) -> TypedArtifact:
     if kind is ArtifactKind.RUNTIME_CONFIG:
-        return _canonical_model(
-            RuntimeConfigArtifact.model_validate_json(payload), payload
-        )
+        config = RuntimeConfigArtifact.model_validate_json(payload)
+        if payload != canonical_json_bytes(
+            config.model_dump(mode="json", exclude_unset=True)
+        ):
+            raise ValueError("artifact must use canonical JSON")
+        return config
     if kind is ArtifactKind.PRECHECK_BOOK_HTTP:
         return _canonical_model(
             PrecheckHttpArtifact.model_validate_json(payload), payload
@@ -2166,6 +2172,10 @@ def _validate_reconstructed_path(
         raise ValueError(message)
 
     envelope_by_kind = {item.kind: item for item in envelopes}
+    config = typed.get(ArtifactKind.RUNTIME_CONFIG)
+    legacy_gamma = not isinstance(config, RuntimeConfigArtifact) or (
+        config.gamma_contract == "separate-rules-v1"
+    )
     evidence = typed.get(ArtifactKind.SANITIZED_EVIDENCE)
     if evidence is not None and not isinstance(evidence, EvidencePacket):
         fail("sanitized evidence artifact type is invalid")
@@ -2178,7 +2188,7 @@ def _validate_reconstructed_path(
         if isinstance(raw_gamma, Mapping):
             evidence_value = evidence.model_dump(mode="json")
             try:
-                raw_bindings = sanitized_gamma_identity(raw_gamma)
+                raw_bindings = sanitized_gamma_identity(raw_gamma, legacy=legacy_gamma)
             except ValueError:
                 fail("raw Gamma identity cannot be normalized")
                 return
@@ -2195,7 +2205,6 @@ def _validate_reconstructed_path(
         ):
             fail("sanitized evidence does not match observation")
 
-    config = typed.get(ArtifactKind.RUNTIME_CONFIG)
     if config is not None and (
         not isinstance(config, RuntimeConfigArtifact)
         or (result is not None and config.policy_version != result.policy_version)
@@ -2282,7 +2291,9 @@ def _validate_reconstructed_path(
                         canonical_json_bytes(
                             {
                                 "condition_id": identity[1],
-                                "evidence": normalize_gamma_identity(value),
+                                "evidence": normalize_gamma_identity(
+                                    value, legacy=legacy_gamma
+                                ),
                                 "market_id": identity[0],
                                 "no_token_id": identity[3],
                                 "yes_token_id": identity[2],
@@ -2302,16 +2313,20 @@ def _validate_reconstructed_path(
                     or len(set(semantics)) < 2
                 ):
                     fail("duplicate Gamma rejection rows do not conflict")
-                normalized = normalize_gamma_identity(duplicate_rows[0])
+                normalized = normalize_gamma_identity(
+                    duplicate_rows[0], legacy=legacy_gamma
+                )
                 computed_reason: str | None = "DUPLICATE_MARKET_DATA"
             else:
                 if not isinstance(raw_gamma, Mapping):
                     fail("frozen Gamma rejection input is invalid")
                     return
                 try:
-                    normalized = normalize_gamma_identity(raw_gamma)
+                    normalized = normalize_gamma_identity(
+                        raw_gamma, legacy=legacy_gamma
+                    )
                     expected_reason = gamma_eligibility_reason(
-                        raw_gamma, cutoff=result.cutoff_at
+                        raw_gamma, cutoff=result.cutoff_at, legacy=legacy_gamma
                     )
                 except (TypeError, ValueError):
                     if rejection.reason != "MALFORMED_MARKET":
@@ -2321,7 +2336,9 @@ def _validate_reconstructed_path(
                     computed_reason = expected_reason
                     if expected_reason is None:
                         try:
-                            sanitized = sanitized_gamma_identity(raw_gamma)
+                            sanitized = sanitized_gamma_identity(
+                                raw_gamma, legacy=legacy_gamma
+                            )
                             if contains_public_credential_semantics(sanitized):
                                 raise ValueError("residual credential semantics")
                             tags = sanitized["tags"]

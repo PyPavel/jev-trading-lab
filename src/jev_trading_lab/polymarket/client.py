@@ -85,6 +85,10 @@ _SPORTS = frozenset(
 _GAMMA_QUERY_KEYS = frozenset(
     {"active", "ascending", "closed", "limit", "offset", "order"}
 )
+_GAMMA_RESOLUTION_CLAUSE = re.compile(
+    r"(?m)^This market will resolve to [\"“]?(?:Yes|No)[\"”]? (?:if|when)[ \t]+\w",
+    re.IGNORECASE,
+)
 
 
 class PublicDataError(ValueError):
@@ -277,7 +281,9 @@ class SecureHttpTransport:
         return (
             host,
             parsed.path + (f"?{parsed.query}" if parsed.query else ""),
-            addresses[0],
+            next(
+                (address for address in addresses if ":" not in address), addresses[0]
+            ),
         )
 
     def __call__(self, request: HttpRequest) -> HttpResponse:
@@ -565,15 +571,32 @@ def _tags(value: object) -> list[str]:
     return tags
 
 
-def normalize_gamma_identity(value: Mapping[str, object]) -> dict[str, object]:
+def normalize_gamma_identity(
+    value: Mapping[str, object], *, legacy: bool = False
+) -> dict[str, object]:
     """Normalize the exact Gamma fields that bind sanitized evidence."""
-
+    description = _text(value.get("description"))
+    rules = _text(value.get("rules"))
+    category = _text(value.get("category")) or "Uncategorized"
+    if not legacy:
+        sports_type = value.get("sportsMarketType")
+        if sports_type is not None and type(sports_type) is not str:
+            raise ValueError("Gamma sports market type must be text")
+        if _text(sports_type):
+            category = "Sports"
+    # Gamma /markets publishes settlement rules in description, not a separate field.
+    if (
+        not legacy
+        and "rules" not in value
+        and _GAMMA_RESOLUTION_CLAUSE.search(description)
+    ):
+        rules = description
     return {
         "market_id": _text(value.get("id")),
         "question": _text(value.get("question")),
-        "description": _text(value.get("description")),
-        "rules": _text(value.get("rules")),
-        "category": _text(value.get("category")) or "Uncategorized",
+        "description": description,
+        "rules": rules,
+        "category": category,
         "tags": _tags(value.get("tags")),
         "resolution_source_text": _text(value.get("resolutionSource")),
         "closes_at": canonical_utc_text(normalize_gamma_utc(value.get("endDate"))),
@@ -835,10 +858,12 @@ def _sanitize_public_prose(text: str) -> str:
     return "".join(parts)
 
 
-def sanitized_gamma_identity(value: Mapping[str, object]) -> dict[str, object]:
+def sanitized_gamma_identity(
+    value: Mapping[str, object], *, legacy: bool = False
+) -> dict[str, object]:
     """Redact credential-like public prose before it reaches provider artifacts."""
 
-    identity = normalize_gamma_identity(value)
+    identity = normalize_gamma_identity(value, legacy=legacy)
     for name in (
         "question",
         "description",
@@ -881,7 +906,7 @@ def _sports(category: str, tags: list[str], question: str) -> bool:
 
 
 def gamma_eligibility_reason(
-    item: Mapping[str, object], *, cutoff: datetime
+    item: Mapping[str, object], *, cutoff: datetime, legacy: bool = False
 ) -> (
     Literal[
         "INACTIVE",
@@ -899,7 +924,7 @@ def gamma_eligibility_reason(
     try:
         if type(item.get("active")) is not bool or type(item.get("closed")) is not bool:
             raise ValueError
-        identity = normalize_gamma_identity(item)
+        identity = normalize_gamma_identity(item, legacy=legacy)
         market_id, _condition_id, _yes_token, _no_token = gamma_clob_identity(item)
         close = normalize_gamma_utc(item.get("endDate"))
         volume = _decimal(item.get("volume24hr"), label="24h volume")
@@ -1424,6 +1449,7 @@ class PolymarketClient:
                 unique[position] = row
         eligible: list[MarketCandidate] = []
         rejected: list[MarketRejection] = []
+        gamma_rejections: list[MarketRejection] = []
         for close, market_id, raw_market, item, retrieved_at in unique:
             if len(eligible) + len(rejected) >= limit:
                 break
@@ -1449,7 +1475,7 @@ class PolymarketClient:
                 reason = "MALFORMED_MARKET"
             condition_id = _text(item.get("conditionId")) or market_id
             if reason is not None:
-                rejected.append(
+                gamma_rejections.append(
                     MarketRejection(
                         market_id or "UNKNOWN",
                         reason,
@@ -1463,7 +1489,7 @@ class PolymarketClient:
             source_sha = hashlib.sha256(raw_market).hexdigest()
             safe_identity = sanitized_gamma_identity(item)
             if contains_public_credential_semantics(safe_identity):
-                rejected.append(
+                gamma_rejections.append(
                     MarketRejection(
                         market_id, "MALFORMED_MARKET", raw_market, source_sha
                     )
@@ -1487,7 +1513,7 @@ class PolymarketClient:
                     source_sha256=source_sha,
                 )
             except ValueError:
-                rejected.append(
+                gamma_rejections.append(
                     MarketRejection(
                         market_id, "MALFORMED_MARKET", raw_market, source_sha
                     )
@@ -1603,6 +1629,8 @@ class PolymarketClient:
                     precheck_attempts=(attempts[0], attempts[1]),
                 )
             )
+        # Discovery rejections fill unused slots without blocking any book attempt.
+        rejected.extend(gamma_rejections[: limit - len(eligible) - len(rejected)])
         return PollResult(tuple(eligible), tuple(rejected))
 
     def execution_book(

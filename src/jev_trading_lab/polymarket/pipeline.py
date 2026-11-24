@@ -933,6 +933,7 @@ def _runtime_config_bytes() -> bytes:
             "openai": OPENAI_ENDPOINT,
         },
         "models": {"jev": JEV_MODEL_ID, "openai": OPENAI_MODEL_ID},
+        "gamma_contract": "description-rules-v1",
         "policy_version": POLICY_VERSION,
         "rates_microdollars_per_million_tokens": rates,
     }

@@ -237,7 +237,7 @@ _APPROVED_SOURCE_HASHES = {
         "2549671b75b53b50cb9773e1466b2686e91f919bb092074974335703a1a720d3"
     ),
     "src/jev_trading_lab/polymarket/client.py": (
-        "69687a42d5fe566bee0bd8bbd9fc3c35fd632f5317ada1bc6ac753651a04c19b"
+        "991f9ad38d426992335d102556adeac4b57eec33b60d6e4604485c9ea687ac2d"
     ),
     "src/jev_trading_lab/polymarket/control.py": (
         "cadd87042c9293c2fd97d0017f532b06500d2afd23b07a9bd16c5e7bceef2b8d"
@@ -261,10 +261,10 @@ _APPROVED_SOURCE_HASHES = {
         "f17e8c6cef480cf1926b04999fe3097079bb473cbb32a188a335cd89e287003e"
     ),
     "src/jev_trading_lab/polymarket/pipeline.py": (
-        "c891e075d134dc8ce1721767326b457b328f0afeacad7005afa8d06744c4a0c8"
+        "7fbc0b511fe6f2089646b36b19315feee9b802390ca2be256195a410566747e8"
     ),
     "src/jev_trading_lab/polymarket/store.py": (
-        "e20f39cad9697a305057c762a5a2709ec5dc667bc4a5db36e12fa29756fca7f8"
+        "adda4928c837ed680b4788d642594d9c1a4ef3e2865cecae551d32f6212ad7ce"
     ),
     "src/jev_trading_lab/stocks/__init__.py": (
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
@@ -341,10 +341,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "dfa0084ff3956bb442d32b5dc8eeee1a66fccf08dc826fa9974dd21d34cf90b9"
+    "3ff42ced17a251f2927a3d04db040b2811b4030b10f9fcf9c17efad06eeadc54"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "b713cbe442d77f9d111427b3b7b88bed3e3b473051962f52a033016ae37c34d6"
+    "f2f0b66da61974f8f9ef7e47fbb6a72297c1ef3b934ab10555cbb79a88f1148a"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",

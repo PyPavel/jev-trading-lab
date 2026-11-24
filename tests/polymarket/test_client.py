@@ -104,6 +104,48 @@ def test_pagination_normalization_and_deterministic_order() -> None:
     ] == [True, True]
 
 
+def test_gamma_list_contract_scans_past_rejections_for_candidates() -> None:
+    description = 'This market will resolve to "Yes" if the official result qualifies.'
+    stale = market("stale", endDate=(NOW - timedelta(days=1)).isoformat())
+    generic = market(
+        "generic", description="Public background without settlement criteria."
+    )
+    no_source = market("no-source", description=description, resolutionSource="")
+    sports = market("match", description=description, sportsMarketType="moneyline")
+    candidate = market("valid", description=description)
+    for row in (generic, no_source, sports, candidate):
+        row.pop("rules")
+        row.pop("category")
+        row.pop("tags")
+    transport = CannedTransport(
+        [[stale, generic, no_source, sports, candidate]], [book("valid")]
+    )
+
+    result = PolymarketClient(transport).poll(limit=1, now=NOW)
+
+    assert [item.market_id for item in result.eligible] == ["valid"]
+    assert result.eligible[0].evidence.rules == description
+    assert (
+        result.eligible[0].evidence.resolution_source_text
+        == candidate["resolutionSource"]
+    )
+    assert result.rejections == ()
+    assert len(transport.requests) == 2
+
+
+def test_public_dns_prefers_reachable_ipv4_family_when_both_are_present() -> None:
+    def resolver(*_: object) -> list[tuple[object, ...]]:
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2600:9000::1", 443, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("54.192.100.82", 443)),
+        ]
+
+    _, _, address = SecureHttpTransport(resolver=resolver).validate(
+        HttpRequest("GET", "https://gamma-api.polymarket.com/markets")
+    )
+    assert address == "54.192.100.82"
+
+
 def test_identical_normalized_gamma_rows_deduplicate_before_limit_and_precheck() -> (
     None
 ):

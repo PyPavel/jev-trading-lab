@@ -851,6 +851,51 @@ def test_precheck_failure_replay_rejects_raw_corruption_and_reason_mismatch(
         load_observation(tmp_path, str(summary["observation_id"]))
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_gamma_rules_contract_is_frozen_for_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool
+) -> None:
+    from jev_trading_lab.polymarket import client as public_client
+    from jev_trading_lab.polymarket import pipeline
+
+    market = _market()
+    market.pop("rules")
+    market["description"] = 'This market will resolve to "Yes" if the event occurs.'
+    public = PublicNetwork(market)
+    public.books[0]["asks"] = [{"price": "0.70", "size": "5000"}]
+
+    if legacy:
+        default_config = pipeline._runtime_config_bytes()
+        config = json.loads(default_config)
+        config.pop("gamma_contract", None)
+        monkeypatch.setattr(
+            pipeline, "_runtime_config_bytes", lambda: canonical_json_bytes(config)
+        )
+        with monkeypatch.context() as old_client:
+            old_decision = public_client.gamma_eligibility_reason
+            old_client.setattr(
+                public_client,
+                "gamma_eligibility_reason",
+                lambda item, *, cutoff: old_decision(item, cutoff=cutoff, legacy=True),
+            )
+            summary = observe_markets(
+                limit=1, output_dir=tmp_path, client=PolymarketClient(public), now=NOW
+            )[0]
+        assert summary["reason"] == "MISSING_EVIDENCE"
+        assert len(public.requests) == 1
+    else:
+        summary = observe_markets(
+            limit=1, output_dir=tmp_path, client=PolymarketClient(public), now=NOW
+        )[0]
+        assert summary["reason"] == "WIDE_SPREAD"
+        assert len(public.requests) == 2
+
+    replay = load_observation(tmp_path, str(summary["observation_id"]))
+    assert (tmp_path / "provider_calls.jsonl").stat().st_size == 0
+    assert (b'"gamma_contract":' in replay.artifacts["runtime_config"]) is not legacy
+    assert json.loads(replay.artifacts["raw_gamma"]) == market
+
+
 def test_eligibility_rejection_is_canonical_terminal_observation(
     tmp_path: Path,
 ) -> None:
@@ -1960,6 +2005,7 @@ def test_finding_3_runtime_config_is_a_content_addressed_replay_bound_stage(
             "openai": "https://api.openai.com/v1/responses",
         },
         "models": {"jev": "jev-1.13.0", "openai": "gpt-5-2025-08-07"},
+        "gamma_contract": "description-rules-v1",
         "policy_version": "polymarket-feasibility-v1",
         "rates_microdollars_per_million_tokens": {
             "OPENAI_CACHED_INPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS": None,
