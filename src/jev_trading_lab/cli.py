@@ -109,6 +109,21 @@ def stocks_observe(
     typer.echo(json.dumps(summary, sort_keys=True, separators=(",", ":")))
 
 
+@stocks.command("replay-swing")
+def stocks_replay_swing(
+    fixture: Annotated[Path, typer.Option("--fixture", help="Offline swing fixture.")],
+) -> None:
+    """Compare recorded signals and the benchmark with offline paper accounting."""
+    from jev_trading_lab.stocks.swing_replay import replay_fixture as replay_swing
+
+    try:
+        summary = replay_swing(fixture)
+    except (OSError, ValueError, TypeError, RecursionError):
+        typer.echo("stocks swing replay failed: invalid fixture", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(json.dumps(summary, sort_keys=True, separators=(",", ":")))
+
+
 def main() -> None:
     """Run the paper research command-line application."""
     app()

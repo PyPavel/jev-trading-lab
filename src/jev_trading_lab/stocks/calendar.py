@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from bisect import bisect_left
 from datetime import UTC, date
 from importlib.metadata import PackageNotFoundError, version
 from importlib.resources import files
@@ -14,7 +15,11 @@ from exchange_calendars.exchange_calendar_xnys import (  # type: ignore[import-u
 )
 
 from jev_trading_lab.core.ids import canonical_hash
-from jev_trading_lab.core.time import datetime_to_utc_us, validate_utc_us
+from jev_trading_lab.core.time import (
+    datetime_to_utc_us,
+    utc_us_to_datetime,
+    validate_utc_us,
+)
 
 CALENDAR_PACKAGE_NAME: Final = "exchange-calendars"
 CALENDAR_PACKAGE_VERSION: Final = "4.11.2"
@@ -182,13 +187,36 @@ def verify_runtime_calendar_against_artifact() -> None:
 class XnysCalendar:
     """Read-only adapter over the authoritative packaged schedule artifact."""
 
-    __slots__ = ("_closes", "_sessions")
+    __slots__ = ("_closes", "_opens", "_sessions")
 
     def __init__(self) -> None:
         _installed_version()
         rows = _load_artifact()
         self._sessions = tuple(row[0] for row in rows)
+        self._opens = {row[0]: row[1] for row in rows}
         self._closes = {row[0]: row[2] for row in rows}
+
+    def official_open_us(self, session: date) -> int:
+        if type(session) is not date:
+            raise TypeError("session must be a built-in date")
+        try:
+            return self._opens[session]
+        except KeyError as error:
+            raise ValueError(f"{session.isoformat()} is not an XNYS session") from error
+
+    def completed_sessions(self, cutoff_us: int, *, count: int) -> tuple[date, ...]:
+        cutoff = utc_us_to_datetime(cutoff_us)
+        day = cutoff.date()
+        if not SCHEDULE_START_DATE <= day <= SCHEDULE_END_DATE:
+            raise ValueError("cutoff outside frozen XNYS schedule")
+        if type(count) is not int or count <= 0:
+            raise ValueError("session count must be a positive integer")
+        selected = tuple(
+            day for day in self._sessions if self._closes[day] <= cutoff_us
+        )
+        if len(selected) < count:
+            raise ValueError("insufficient completed XNYS sessions")
+        return selected[-count:]
 
     def assert_enrollment_start_supported(self, enrollment_start: date) -> None:
         if type(enrollment_start) is not date:
@@ -215,6 +243,16 @@ class XnysCalendar:
         if len(selected) != count:
             raise ValueError("calendar sessions unavailable for requested range")
         return selected
+
+    def sessions_inclusive(self, first: date, last: date) -> int:
+        """Count exchange sessions from first through last without looking ahead."""
+        self.official_close_us(first)
+        self.official_close_us(last)
+        if first > last:
+            raise ValueError("session interval is reversed")
+        return (
+            bisect_left(self._sessions, last) - bisect_left(self._sessions, first) + 1
+        )
 
     def official_close_us(self, session: date) -> int:
         if type(session) is not date:

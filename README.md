@@ -70,6 +70,19 @@ uv run jev-lab polymarket replay \
   --output-dir /tmp/jev-offline-replay
 ```
 
+## Offline stock swing replay
+
+```sh
+jev-lab stocks replay-swing --fixture tests/fixtures/stocks/swing-demo.json
+```
+
+The bundled fixture uses synthetic daily bars and prerecorded decisions. No credentials
+or network access are needed. The replay compares isolated $10,000 paper books on the
+same completed sessions, using the SMA50/5-day/20-day benchmark, next-open entries, ATR
+sizing, mechanical exits, and fixed costs. The report is a software check, not a return
+estimate. It does not run live OpenAI or Jev, validate provider data vintages or corporate
+actions, or change the scheduled trader.
+
 ## Stock paper observation
 
 Replay the committed three-arm fixture without network access or credentials:
