@@ -109,6 +109,25 @@ def stocks_observe(
     typer.echo(json.dumps(summary, sort_keys=True, separators=(",", ":")))
 
 
+@stocks.command("observe-swing")
+def stocks_observe_swing(
+    output_dir: Annotated[Path, typer.Option("--output-dir")],
+    symbol: Annotated[str, typer.Option("--symbol")] = "AAPL",
+) -> None:
+    """Record one completed session in an isolated paper stock book."""
+    from http.client import HTTPException
+    from sqlite3 import Error as DatabaseError
+
+    from jev_trading_lab.stocks.swing_live import observe_swing
+
+    try:
+        summary = observe_swing(symbol, output_dir)
+    except (OSError, ValueError, TypeError, HTTPException, DatabaseError):
+        typer.echo("stocks swing observation failed; paper book not advanced", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(json.dumps(summary, sort_keys=True, separators=(",", ":")))
+
+
 @stocks.command("replay-swing")
 def stocks_replay_swing(
     fixture: Annotated[Path, typer.Option("--fixture", help="Offline swing fixture.")],

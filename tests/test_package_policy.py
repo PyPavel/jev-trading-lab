@@ -174,7 +174,7 @@ _APPROVED_SOURCE_HASHES = {
         "583ff05fc923ac30ef5cd0e9c44271e53746a65e312f53f112ec1b49e827647b"
     ),
     "src/jev_trading_lab/cli.py": (
-        "9d618982108840697d1b2d2109788f5f081b94bb78fa6d63579a05a521487196"
+        "d253801615dc2b46ecc9e14e2fa827ba85aa839f7f0fd37f9a42d447e3102b25"
     ),
     "src/jev_trading_lab/core/ids.py": (
         "0e73742a406e112f269e7b8d5fd205c448eb4fbf49541cab3c669bf7b4dc0dd4"
@@ -281,11 +281,14 @@ _APPROVED_SOURCE_HASHES = {
     "src/jev_trading_lab/stocks/market_data.py": (
         "da51b4d7273004ee8eaeed5950a53874539f687c48375ee09a90fda92f7f41b1"
     ),
+    "src/jev_trading_lab/stocks/swing_live.py": (
+        "471d85b344723e7a5937d897b7e8143c614ffe81e20761b21f4075b48d3bfde7"
+    ),
     "src/jev_trading_lab/stocks/swing_replay.py": (
         "9da5b7958988b100e12f1d97a1048088d1d258e149f21c45f95b9117176c24e1"
     ),
     "src/jev_trading_lab/stocks/slice.py": (
-        "fdf0750e0f6b2030c542c8bb0eb55c37a456df0889c88eea08fa8bfcace03ce0"
+        "b5a7f78cbcb27a901ae9923fbfd64becb6e3f98a0adc61dbea9fdebdf436f88d"
     ),
 }
 _ALLOWED_TOOL_CONFIG = {
@@ -338,10 +341,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "9088276ae4c51716d8824e0dc0ed4e805e4bd37fa4d1ffdccf21a52c54c88c88"
+    "dfa0084ff3956bb442d32b5dc8eeee1a66fccf08dc826fa9974dd21d34cf90b9"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "9f12324bc1fd94ee96638b23c68304d6a603365cbc551d66ab6e6016a0e1a3cd"
+    "b713cbe442d77f9d111427b3b7b88bed3e3b473051962f52a033016ae37c34d6"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",
@@ -784,6 +787,7 @@ def _initialize_approved_source_fixture(tmp_path: Path) -> Path:
         "stocks/control.py",
         "stocks/execution.py",
         "stocks/market_data.py",
+        "stocks/swing_live.py",
         "stocks/swing_replay.py",
         "stocks/slice.py",
     ):
@@ -1682,6 +1686,7 @@ def test_built_artifacts_exclude_repository_and_host_junk(tmp_path: Path) -> Non
         "jev_trading_lab/stocks/control.py",
         "jev_trading_lab/stocks/execution.py",
         "jev_trading_lab/stocks/market_data.py",
+        "jev_trading_lab/stocks/swing_live.py",
         "jev_trading_lab/stocks/swing_replay.py",
         "jev_trading_lab/stocks/slice.py",
     }

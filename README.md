@@ -83,6 +83,23 @@ sizing, mechanical exits, and fixed costs. The report is a software check, not a
 estimate. It does not run live OpenAI or Jev, validate provider data vintages or corporate
 actions, or change the scheduled trader.
 
+To run one actual AAPL paper observation after the session closes and before the
+next session opens, with the two direct-provider credentials already configured:
+
+```sh
+jev-lab stocks observe-swing --symbol AAPL --output-dir /path/to/stocks-swing
+```
+
+Use the same output directory each session. The SQLite journal freezes inputs before
+calling OpenAI for research and Jev for the decision, then reconstructs both paper books
+from the captured sessions. A repeated run returns the existing result without calling
+providers again. Yahoo must confirm the session close before either arm can enter.
+Both paid stages are gated by the next open. An interrupted attempt is not retried;
+if its cost cannot be verified, new AI entries stop and economic equity is withheld
+while the benchmark continues. Missed sessions, revised bars, and unsupported
+corporate actions stop advancement. The pilot is single-symbol and does not replace
+the existing timer or Grafana portfolio view.
+
 ## Stock paper observation
 
 Replay the committed three-arm fixture without network access or credentials:

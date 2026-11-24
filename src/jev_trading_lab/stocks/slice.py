@@ -8,7 +8,7 @@ import os
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from http.client import HTTPException
 from pathlib import Path
@@ -469,9 +469,30 @@ def _provider_decision(
         }
 
 
+def _missed_deadline(provider: Literal["openai", "jev"]) -> Decision:
+    return {
+        "provider": provider,
+        "model": _OPENAI_MODEL if provider == "openai" else _JEV_MODEL,
+        "called": False,
+        "action": "HOLD",
+        "symbol": None,
+        "confidence_micros": 0,
+        "status": "missed_decision_cutoff",
+        "latency_ms": 0,
+        "input_tokens": None,
+        "output_tokens": None,
+        "cost_microdollars": None,
+    }
+
+
 def _chained_decision(
-    snapshot: bytes, quotes: list[Quote]
+    snapshot: bytes,
+    quotes: list[Quote],
+    *,
+    before_deadline: Callable[[], bool] | None = None,
 ) -> tuple[Decision, list[Decision]]:
+    if before_deadline is not None and not before_deadline():
+        return _missed_deadline("openai"), []
     research = _provider_decision("openai", snapshot, quotes, research_only=True)
     brief = research.get("research_brief")
     jev: Decision = {
@@ -488,7 +509,10 @@ def _chained_decision(
         "cost_microdollars": None,
     }
     if research["status"] == "success" and brief is not None:
-        jev = _provider_decision("jev", snapshot, quotes, research_brief=brief)
+        if before_deadline is not None and not before_deadline():
+            jev = _missed_deadline("jev")
+        else:
+            jev = _provider_decision("jev", snapshot, quotes, research_brief=brief)
     stages = [research, jev]
     costs = [stage["cost_microdollars"] for stage in stages if stage["called"]]
     combined = jev.copy()
