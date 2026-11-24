@@ -8,8 +8,10 @@ import pytest
 
 from jev_trading_lab.polymarket import metrics_render
 from jev_trading_lab.polymarket.metrics_render import (
+    AggregatedHistogram,
     ExpositionError,
     Histogram,
+    HistogramAccumulator,
     Sample,
     canonical_decimal,
     render_exposition,
@@ -491,6 +493,53 @@ def test_histogram_has_fixed_cumulative_buckets_exact_sum_and_count() -> None:
         prefix + '_sum{provider="gamma"} 2.15',
     ]
     assert validate_exposition(payload) == 13
+
+
+def test_aggregated_histogram_matches_raw_bucket_boundaries_exactly() -> None:
+    family = "jev_polymarket_market_data_call_duration_seconds"
+    labels = (("provider", "gamma"),)
+    observations = (Decimal("0.05"), Decimal("0.10"), Decimal("2"))
+    accumulator = HistogramAccumulator(family, labels)
+    for observation in observations:
+        accumulator.observe(observation)
+
+    raw = render_exposition((), (Histogram(family, labels, observations),))
+    aggregated = render_exposition((), (accumulator.build(),))
+
+    assert aggregated == raw
+
+
+def test_aggregated_histogram_rejects_oversized_integer_counts() -> None:
+    oversized = 10**5000
+    histogram = AggregatedHistogram(
+        "jev_polymarket_market_data_call_duration_seconds",
+        (("provider", "gamma"),),
+        (oversized,) * 10,
+        oversized,
+        Decimal("1"),
+    )
+
+    with pytest.raises(ExpositionError, match="aggregated histogram"):
+        render_exposition((), (histogram,))
+
+
+@pytest.mark.parametrize(
+    ("bucket_counts", "total"),
+    (((0,) * 10, "0"), ((0,) * 10, "30"), ((1,) * 10, "0.06")),
+)
+def test_aggregated_histogram_rejects_impossible_sum(
+    bucket_counts: tuple[int, ...], total: str
+) -> None:
+    histogram = AggregatedHistogram(
+        "jev_polymarket_market_data_call_duration_seconds",
+        (("provider", "gamma"),),
+        bucket_counts,
+        1,
+        Decimal(total),
+    )
+
+    with pytest.raises(ExpositionError, match="aggregated histogram"):
+        render_exposition((), (histogram,))
 
 
 @pytest.mark.parametrize(

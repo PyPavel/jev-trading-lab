@@ -14,7 +14,9 @@ from typing import Literal, cast
 from jev_trading_lab.polymarket.ai import JEV_MODEL_ID, OPENAI_MODEL_ID, _usage_terms
 from jev_trading_lab.polymarket.call_journal import ProviderCallJournal
 from jev_trading_lab.polymarket.metrics_render import (
+    AggregatedHistogram,
     Histogram,
+    HistogramAccumulator,
     Sample,
     render_exposition,
 )
@@ -47,6 +49,10 @@ def _usd(value: int) -> Decimal:
 
 def _seconds(value: datetime) -> Decimal:
     return Decimal(str(value.timestamp()))
+
+
+def _nanoseconds_as_seconds(value: int) -> Decimal:
+    return Decimal(f"{value}e-9")
 
 
 def _read_results(output: Path) -> list[ObservationResult]:
@@ -181,9 +187,17 @@ def _arm_samples(output: Path, results: list[ObservationResult]) -> list[Sample]
     return samples
 
 
-def _provider_metrics(output: Path) -> tuple[list[Sample], list[Histogram]]:
+def _provider_metrics(
+    output: Path,
+) -> tuple[list[Sample], list[Histogram | AggregatedHistogram]]:
     samples: list[Sample] = []
-    durations: dict[str, list[Decimal]] = {provider: [] for provider in _MODELS}
+    durations = {
+        provider: HistogramAccumulator(
+            "jev_polymarket_llm_call_duration_seconds",
+            _labels(provider=provider, model_snapshot=model),
+        )
+        for provider, model in _MODELS.items()
+    }
     calls: Counter[tuple[str, str]] = Counter()
     tokens: Counter[tuple[str, str]] = Counter()
     costs: Counter[str] = Counter()
@@ -254,8 +268,8 @@ def _provider_metrics(output: Path) -> tuple[list[Sample], list[Histogram]]:
             tokens[(provider, "output")] += usage[2]
         elapsed = record.get("elapsed_nanoseconds")
         if type(elapsed) is int:
-            durations[provider].append(Decimal(elapsed) / Decimal(1_000_000_000))
-    histograms: list[Histogram] = []
+            durations[provider].observe(_nanoseconds_as_seconds(elapsed))
+    histograms: list[Histogram | AggregatedHistogram] = []
     active = (
         set(provider for provider, _status in calls)
         | set(pending)
@@ -334,26 +348,26 @@ def _provider_metrics(output: Path) -> tuple[list[Sample], list[Histogram]]:
                     unknown_cost[provider],
                 )
             )
-        if durations[provider]:
-            histograms.append(
-                Histogram(
-                    "jev_polymarket_llm_call_duration_seconds",
-                    base,
-                    tuple(durations[provider]),
-                )
-            )
+        if durations[provider].count:
+            histograms.append(durations[provider].build())
     return samples, histograms
 
 
 def _operation_metrics(
     output: Path,
-) -> tuple[list[Sample], list[Histogram], datetime | None]:
+) -> tuple[list[Sample], list[Histogram | AggregatedHistogram], datetime | None]:
     samples: list[Sample] = []
-    histograms: list[Histogram] = []
+    histograms: list[Histogram | AggregatedHistogram] = []
     cut = load_operation_cut(output)
     market_calls: Counter[tuple[str, str]] = Counter()
     market_failures: Counter[tuple[str, str]] = Counter()
-    market_durations: dict[str, list[Decimal]] = {"gamma": [], "clob": []}
+    market_durations = {
+        provider: HistogramAccumulator(
+            "jev_polymarket_market_data_call_duration_seconds",
+            _labels(provider=provider),
+        )
+        for provider in ("gamma", "clob")
+    }
     run_counts: Counter[str] = Counter()
     terminals = [
         event for event in cut.events if event.kind is OperationKind.RUN_TERMINAL
@@ -368,8 +382,8 @@ def _operation_metrics(
             if status != "success" and event.reason is not None:
                 market_failures[(event.provider, event.reason)] += 1
             if event.elapsed_nanoseconds is not None:
-                market_durations[event.provider].append(
-                    Decimal(event.elapsed_nanoseconds) / Decimal(1_000_000_000)
+                market_durations[event.provider].observe(
+                    _nanoseconds_as_seconds(event.elapsed_nanoseconds)
                 )
         elif event.kind is OperationKind.RUN_TERMINAL:
             run_counts[event.status] += 1
@@ -389,15 +403,9 @@ def _operation_metrics(
                 count,
             )
         )
-    for provider, values in market_durations.items():
-        if values:
-            histograms.append(
-                Histogram(
-                    "jev_polymarket_market_data_call_duration_seconds",
-                    _labels(provider=provider),
-                    tuple(values),
-                )
-            )
+    for accumulator in market_durations.values():
+        if accumulator.count:
+            histograms.append(accumulator.build())
     for status, count in run_counts.items():
         samples.append(
             Sample("jev_polymarket_pipeline_runs_total", _labels(status=status), count)

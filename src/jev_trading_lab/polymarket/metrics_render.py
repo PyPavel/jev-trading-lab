@@ -6,6 +6,8 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
+from typing import cast
 
 from jev_trading_lab.polymarket.metrics_schema import (
     METRIC_FAMILIES,
@@ -18,6 +20,7 @@ from jev_trading_lab.polymarket.metrics_schema import (
 _MAX_SERIES = 800
 _MAX_HISTOGRAM_OBSERVATIONS = 800
 _MAX_DECIMAL_DIGITS = 128
+_MAX_INTEGER_VALUE = 10**_MAX_DECIMAL_DIGITS - 1
 _MAX_DECIMAL_TEXT_LENGTH = _MAX_DECIMAL_DIGITS + 3
 _MAX_LABEL_TEXT_LENGTH = 256
 _MAX_EXPOSITION_LINE_BYTES = 512
@@ -42,6 +45,58 @@ class Histogram:
     family: str
     labels: tuple[tuple[str, str], ...]
     observations: tuple[Decimal, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AggregatedHistogram:
+    family: str
+    labels: tuple[tuple[str, str], ...]
+    bucket_counts: tuple[int, ...]
+    count: int
+    total: Decimal
+
+
+class HistogramAccumulator:
+    """Bounded exact histogram reducer for an unbounded observation stream."""
+
+    __slots__ = ("_bucket_counts", "_count", "_family", "_labels", "_total")
+
+    def __init__(self, family: str, labels: tuple[tuple[str, str], ...]) -> None:
+        schema = _family(family)
+        if schema.type is not MetricType.HISTOGRAM:
+            raise ExpositionError(f"family is not a histogram: {schema.name}")
+        self._family = schema
+        self._labels = labels
+        self._bucket_counts = [0] * len(schema.buckets)
+        self._count = 0
+        self._total = Decimal(0)
+
+    def observe(self, observation: Decimal) -> None:
+        if type(observation) is not Decimal or not observation.is_finite():
+            raise ExpositionError(
+                "histogram observations must be finite Decimal values"
+            )
+        if observation < 0:
+            raise ExpositionError("histogram observations must be nonnegative")
+        canonical_decimal(observation)
+        self._count += 1
+        self._total = _exact_decimal_sum([self._total, observation])
+        for index, bucket in enumerate(self._family.buckets):
+            if observation <= bucket:
+                self._bucket_counts[index] += 1
+
+    @property
+    def count(self) -> int:
+        return self._count
+
+    def build(self) -> AggregatedHistogram:
+        return AggregatedHistogram(
+            self._family.name,
+            self._labels,
+            tuple(self._bucket_counts),
+            self._count,
+            self._total,
+        )
 
 
 class ExpositionError(ValueError):
@@ -149,7 +204,7 @@ def _check_series_budget(prospective_count: int) -> None:
 
 
 def render_exposition(
-    samples: Iterable[Sample], histograms: Iterable[Histogram]
+    samples: Iterable[Sample], histograms: Iterable[Histogram | AggregatedHistogram]
 ) -> bytes:
     """Render, independently validate, and return one deterministic exposition."""
     series: list[tuple[str, tuple[tuple[str, str], ...], str]] = []
@@ -178,7 +233,10 @@ def render_exposition(
         series.append((family.name, labels, value))
 
     for histogram in histograms:
-        if type(histogram) is not Histogram:
+        if (
+            type(histogram) is not Histogram
+            and type(histogram) is not AggregatedHistogram
+        ):
             raise ExpositionError("histograms must contain exact Histogram values")
         if type(histogram.family) is not str:
             raise ExpositionError("histogram family must be str")
@@ -194,37 +252,84 @@ def render_exposition(
         histogram_series_count = len(family.buckets) + 3
         _check_series_budget(len(series) + histogram_series_count)
         histogram_groups.add(group)
-        if type(histogram.observations) is not tuple:
-            raise ExpositionError("histogram requires a bounded observation tuple")
-        if len(histogram.observations) > _MAX_HISTOGRAM_OBSERVATIONS:
-            raise ExpositionError("histogram observation tuple exceeds 800 values")
-        observations: list[Decimal] = []
-        for observation in histogram.observations:
-            if type(observation) is not Decimal or not observation.is_finite():
-                raise ExpositionError(
-                    "histogram observations must be finite Decimal values"
+        if type(histogram) is Histogram:
+            raw = histogram
+            if type(raw.observations) is not tuple:
+                raise ExpositionError("histogram requires a bounded observation tuple")
+            if len(raw.observations) > _MAX_HISTOGRAM_OBSERVATIONS:
+                raise ExpositionError("histogram observation tuple exceeds 800 values")
+            observations: list[Decimal] = []
+            for observation in raw.observations:
+                if type(observation) is not Decimal or not observation.is_finite():
+                    raise ExpositionError(
+                        "histogram observations must be finite Decimal values"
+                    )
+                if observation < 0:
+                    raise ExpositionError("histogram observations must be nonnegative")
+                canonical_decimal(observation)
+                observations.append(Decimal(observation))
+            bucket_counts = tuple(
+                sum(observation <= bucket for observation in observations)
+                for bucket in family.buckets
+            )
+            count = len(observations)
+            total = _exact_decimal_sum(observations)
+        else:
+            aggregate = cast(AggregatedHistogram, histogram)
+            if (
+                type(aggregate.bucket_counts) is not tuple
+                or len(aggregate.bucket_counts) != len(family.buckets)
+                or type(aggregate.count) is not int
+                or aggregate.count < 0
+                or type(aggregate.total) is not Decimal
+                or not aggregate.total.is_finite()
+                or aggregate.total < 0
+            ):
+                raise ExpositionError("aggregated histogram is invalid")
+            bucket_counts = aggregate.bucket_counts
+            if aggregate.count > _MAX_INTEGER_VALUE or any(
+                type(value) is not int or value < 0 or value > _MAX_INTEGER_VALUE
+                for value in bucket_counts
+            ):
+                raise ExpositionError("aggregated histogram is invalid")
+            if any(
+                left > right for left, right in zip(bucket_counts, bucket_counts[1:])
+            ):
+                raise ExpositionError("aggregated histogram is invalid")
+            if bucket_counts and bucket_counts[-1] > aggregate.count:
+                raise ExpositionError("aggregated histogram is invalid")
+            count = aggregate.count
+            total = aggregate.total
+            canonical_decimal(total)
+            # Finite buckets have inclusive upper and exclusive lower edges.
+            bounds = tuple(map(Fraction, family.buckets))
+            lower = sum(
+                edge * (after - before)
+                for edge, before, after in zip(
+                    bounds, bucket_counts, (*bucket_counts[1:], count), strict=True
                 )
-            if observation < 0:
-                raise ExpositionError("histogram observations must be nonnegative")
-            canonical_decimal(observation)
-            observations.append(Decimal(observation))
-        for bucket in (*family.buckets, None):
-            count = (
-                len(observations)
-                if bucket is None
-                else sum(observation <= bucket for observation in observations)
             )
-            le = "+Inf" if bucket is None else canonical_decimal(bucket)
+            if lower and Fraction(total) <= lower:
+                raise ExpositionError("aggregated histogram sum is below bucket range")
+            if bucket_counts[-1] == count:
+                upper = sum(
+                    edge * (after - before)
+                    for edge, before, after in zip(
+                        bounds, (0, *bucket_counts[:-1]), bucket_counts, strict=True
+                    )
+                )
+                if Fraction(total) > upper:
+                    raise ExpositionError(
+                        "aggregated histogram sum exceeds bucket range"
+                    )
+        for bucket, bucket_count in zip(family.buckets, bucket_counts, strict=True):
+            le = canonical_decimal(bucket)
             bucket_labels = tuple(sorted((*labels, ("le", le))))
-            series.append((family.name + "_bucket", bucket_labels, str(count)))
-        series.append((family.name + "_count", labels, str(len(observations))))
-        series.append(
-            (
-                family.name + "_sum",
-                labels,
-                canonical_decimal(_exact_decimal_sum(observations)),
-            )
-        )
+            series.append((family.name + "_bucket", bucket_labels, str(bucket_count)))
+        infinite_labels = tuple(sorted((*labels, ("le", "+Inf"))))
+        series.append((family.name + "_bucket", infinite_labels, str(count)))
+        series.append((family.name + "_count", labels, str(count)))
+        series.append((family.name + "_sum", labels, canonical_decimal(total)))
 
     series.sort(key=lambda item: (item[0], item[1]))
     lines = _declarations()

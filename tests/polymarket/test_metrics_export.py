@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import UTC, datetime, timedelta
+from decimal import localcontext
 from pathlib import Path
 from typing import Any
 
@@ -171,6 +172,72 @@ def test_market_metrics_reduce_only_persisted_attempt_events(tmp_path: Path) -> 
     )
 
 
+def test_market_duration_histogram_reduces_more_than_renderer_input_bound(
+    tmp_path: Path,
+) -> None:
+    run_id = "1" * 64
+    stages = tuple(
+        _event(
+            kind="stage_terminal",
+            run_id=run_id,
+            stage="gamma_poll",
+            provider="gamma",
+            status="success",
+            elapsed_nanoseconds=100_000_000,
+            occurred_at=NOW + timedelta(microseconds=index),
+        )
+        for index in range(801)
+    )
+    _append_run(
+        tmp_path,
+        run_id,
+        status="success",
+        elapsed_nanoseconds=1_000_000_000,
+        occurred_at=NOW,
+        stages=stages,
+    )
+
+    metrics = render_paper_metrics(tmp_path).read_text()
+
+    assert (
+        'jev_polymarket_market_data_call_duration_seconds_count{provider="gamma"} 801'
+        in metrics
+    )
+    assert (
+        'jev_polymarket_market_data_call_duration_seconds_sum{provider="gamma"} 80.1'
+        in metrics
+    )
+    prefix = "jev_polymarket_market_data_call_duration_seconds_bucket"
+    assert prefix + '{le="0.05",provider="gamma"} 0' in metrics
+    assert prefix + '{le="0.1",provider="gamma"} 801' in metrics
+
+
+def test_histogram_nanoseconds_are_exact_under_low_decimal_precision(
+    tmp_path: Path,
+) -> None:
+    _append_run(
+        tmp_path,
+        "1" * 64,
+        status="success",
+        elapsed_nanoseconds=1_000_000_000,
+        occurred_at=NOW,
+        stages=(
+            _event(
+                kind="stage_terminal",
+                stage="gamma_poll",
+                provider="gamma",
+                status="success",
+                elapsed_nanoseconds=50_000_001,
+            ),
+        ),
+    )
+    with localcontext(prec=2):
+        lines = render_paper_metrics(tmp_path).read_text().splitlines()
+    prefix = "jev_polymarket_market_data_call_duration_seconds"
+    assert prefix + '_bucket{le="0.05",provider="gamma"} 0' in lines
+    assert prefix + '_sum{provider="gamma"} 0.050000001' in lines
+
+
 def test_pipeline_metrics_count_invocations_and_use_only_latest_runtime(
     tmp_path: Path,
 ) -> None:
@@ -223,6 +290,10 @@ def test_pending_provider_intent_is_not_fabricated_as_terminal_call(
     )
     assert (
         'jev_polymarket_llm_calls_total{model_snapshot="gpt-5-2025-08-07",provider="openai"'
+        not in metrics
+    )
+    assert (
+        'jev_polymarket_llm_call_duration_seconds_count{model_snapshot="gpt-5-2025-08-07",provider="openai"}'
         not in metrics
     )
 

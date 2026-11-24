@@ -249,10 +249,10 @@ _APPROVED_SOURCE_HASHES = {
         "c811e6ffa55d1af946c5bd114ffe555d697356c93618629be386e7c92a9e0709"
     ),
     "src/jev_trading_lab/polymarket/metrics_export.py": (
-        "42a2e8cd91143af172da0e2d07de1a3927d1a65f11a5a404d4e781e0902b516c"
+        "cf68982a30a58649c41a280143153ad3704edd970a98eeeb3707307d504a094c"
     ),
     "src/jev_trading_lab/polymarket/metrics_render.py": (
-        "e5bd5bd1491e2185a4decd7059d29ca4c1c2beae7aed0c84f5e85300eeb23fd4"
+        "ba944ee082cf0fabff7370e403ae463b86c75d499ef9aca22f79dc4c131fb009"
     ),
     "src/jev_trading_lab/polymarket/metrics_schema.py": (
         "ff1451f62060669bffa9018796a56c15a54bd92f81b689cf9fd392653a6ed9d3"
@@ -326,10 +326,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "7fb1dd39f108cc8305fcd65591021442c7f86b3901b835f8ff83796cfc757ddd"
+    "67dc71ea83b22bf45e94b15436659f87251f6f9b50c1f302cd3fe2a8e47d1195"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "776a78561308198f359f70b37d6a9eb2d26fa94832e960ebac734979c3a96c05"
+    "5902202c323ff6e231b9c420381196f62e6a1f64849bd5202e2aa4b1052aa9e7"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",

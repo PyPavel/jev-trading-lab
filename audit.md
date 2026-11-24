@@ -137,3 +137,10 @@
 - MAJOR: broad suffix matching falsely redacted harmless names such as `possession`.
 - Reviewers also demanded atomic protection against a malicious same-user process replacing/unlinking the canonical path after the final verification but before the Python reference callback. That is not implementable as a filesystem+Python atomic transaction. Contract correction: crash durability and observable-state verification are supported; concurrent same-user raw filesystem mutation/private hook sabotage is outside scope at all times, not only during/after callback.
 - Decision: fix credential classification exactly, add false-positive tests, and narrow the no-dangling-reference claim honestly. Preserve descriptor-relative/no-follow defenses against preexisting and observed drift.
+
+## Polymarket paper metrics: histogram history overflow
+
+- Reproduced exporter failure at 801 raw duration values. Reviewed and implemented bounded cumulative aggregation with exact nanosecond conversion. Preserved raw-input, series, and journal bounds.
+- Reproduced count overflow, impossible bucket sums, empty provider histograms, and low-precision boundary misclassification; added regression coverage. Verified export on retained journal (3,037 Gamma observations).
+- First CI-equivalent test run: 4,141 passed, 6 skipped, 1 policy failure from stale reviewed source digests. Updated only the affected source, preflight, and workflow SHA-256 pins; no change to paper-only policy logic.
+- Final independent review: no blockers or major findings. Final CI-equivalent test run: 4,142 passed, 6 skipped; isolated preflight, Ruff, and mypy passed.
