@@ -1342,6 +1342,155 @@ def test_explicit_store_tail_recovery_is_audited_and_idempotent(
     assert recoveries[0].reason == "partial_tail"
 
 
+def test_completed_slot_validates_each_journal_once(
+    tmp_path: Path, cycle: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jev_trading_lab.polymarket import store
+    from jev_trading_lab.polymarket.call_journal import ProviderCallJournal
+    from jev_trading_lab.polymarket.client import MarketRejection
+    from jev_trading_lab.polymarket.pipeline import (
+        _record_rejections,
+        _runtime_config_bytes,
+    )
+
+    output = tmp_path / "output"
+    cutoff = _result(cycle).slot_at
+    rejections = []
+    for market_id in ("test-1", "test-2", "test-3"):
+        raw = canonical_json_bytes({"id": market_id})
+        rejections.append(
+            MarketRejection(
+                market_id=market_id,
+                reason="MALFORMED_MARKET",
+                raw_gamma_bytes=raw,
+                raw_gamma_sha256=hashlib.sha256(raw).hexdigest(),
+            )
+        )
+    summaries = _record_rejections(
+        output, tuple(rejections), observed_at=cutoff, config=_runtime_config_bytes()
+    )
+    counts = {"observation": 0, "provider": 0}
+    validate_store = store._validate_journals_locked
+    validate_calls = ProviderCallJournal._states
+
+    def count_store(*args: Any, **kwargs: Any) -> Any:
+        counts["observation"] += 1
+        return validate_store(*args, **kwargs)
+
+    def count_calls(*args: Any, **kwargs: Any) -> Any:
+        counts["provider"] += 1
+        return validate_calls(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_validate_journals_locked", count_store)
+    monkeypatch.setattr(ProviderCallJournal, "_states", count_calls)
+    ids = [str(summary["observation_id"]) for summary in reversed(summaries)]
+    store.record_completed_slot(
+        output,
+        cutoff=cutoff,
+        policy_version=store.POLICY_VERSION,
+        limit=3,
+        observation_ids=ids,
+    )
+    assert counts == {"observation": 1, "provider": 1}
+    replay = store.load_completed_slot(
+        output,
+        cutoff=cutoff,
+        policy_version=store.POLICY_VERSION,
+        limit=3,
+    )
+    assert replay is not None
+    assert [item.result.observation_id for item in replay] == ids
+    assert counts == {"observation": 2, "provider": 2}
+
+    # Replay still validates the complete provider journal, even for these
+    # non-provider results. A malformed tail cannot be silently ignored.
+    with (output / "provider_calls.jsonl").open("ab") as journal:
+        journal.write(b"partial")
+    with pytest.raises(StoreCorruptError, match="provider call journal is corrupt"):
+        store.load_completed_slot(
+            output, cutoff=cutoff, policy_version=store.POLICY_VERSION, limit=3
+        )
+
+
+def test_locked_replay_screens_exact_bytes_once_but_rechecks_blobs(
+    tmp_path: Path, cycle: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jev_trading_lab.polymarket import store
+
+    output = tmp_path / "output"
+    result = _result(cycle)
+    other = _result(cycle, "unrelated")
+    artifacts = _artifacts(cycle)
+    record_observation(output, result, artifacts)
+    record_observation(output, other, _retarget(artifacts, other))
+    screened = []
+    reads = []
+    screen = store._screen_artifact
+    read = store.BlobStore.read_verified
+
+    def count_screen(kind: str, payload: bytes, secrets: tuple[bytes, ...]) -> None:
+        screened.append((kind, payload))
+        screen(kind, payload, secrets)
+
+    def count_read(blob_store: BlobStore, ref: Any) -> bytes:
+        reads.append(ref)
+        return read(blob_store, ref)
+
+    monkeypatch.setattr(store, "_screen_artifact", count_screen)
+    monkeypatch.setattr(store.BlobStore, "read_verified", count_read)
+    with store.observation_lock(output):
+        replay = store.load_existing_terminal(output, result.observation_id)
+        assert replay is not None
+        assert len(screened) == len(set(screened)) == len(artifacts) + 1
+        assert len(reads) == 2 * len(artifacts)
+
+        other_replay = store.load_existing_terminal(output, other.observation_id)
+        assert other_replay is not None
+        assert len(screened) == len(artifacts) + 1
+        assert len(reads) == 4 * len(artifacts)
+
+        with pytest.raises(StoreSecurityError, match="credential-like data"):
+            store.load_existing_terminal(
+                output, result.observation_id, forbidden_secret_values=(b"Economy",)
+            )
+
+        # Even inside one observation pass, recheck every unselected blob.
+        relpath = other_replay.envelopes["decision_frozen"].storage_relpath
+        (output / "blobs" / relpath).write_bytes(b"corrupt")
+        with pytest.raises(
+            StoreCorruptError, match="artifact blob is missing or corrupt"
+        ):
+            store.load_existing_terminal(output, result.observation_id)
+
+
+def test_copied_context_cannot_reuse_screening_after_lock_exit(
+    tmp_path: Path, cycle: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextvars import copy_context
+
+    from jev_trading_lab.polymarket import store
+
+    output = tmp_path / "output"
+    result = _result(cycle)
+    artifacts = _artifacts(cycle)
+    record_observation(output, result, artifacts)
+    screened = 0
+    screen = store._screen_artifact
+
+    def count_screen(kind: str, payload: bytes, secrets: tuple[bytes, ...]) -> None:
+        nonlocal screened
+        screened += 1
+        screen(kind, payload, secrets)
+
+    monkeypatch.setattr(store, "_screen_artifact", count_screen)
+    with store.observation_lock(output):
+        context = copy_context()
+        assert context.run(store.load_existing_terminal, output, result.observation_id)
+    for count in (2, 3):
+        assert context.run(store.load_existing_terminal, output, result.observation_id)
+        assert screened == count * len(artifacts)
+
+
 def test_completed_slot_tail_recovery_validates_conflicts_before_mutation(
     tmp_path: Path,
 ) -> None:

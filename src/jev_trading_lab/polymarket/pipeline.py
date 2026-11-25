@@ -67,6 +67,8 @@ from jev_trading_lab.polymarket.models import (
     ObservationResult,
     PriceFreeFixturePrefix,
     StrictModel,
+    _observation_id,
+    _opportunity_id,
     int64_delta,
     load_strict_json,
     validate_feasibility_fixture,
@@ -94,9 +96,11 @@ from jev_trading_lab.polymarket.store import (
     BookUnavailableArtifact,
     DecisionFrozenArtifact,
     EligibilityRejectionArtifact,
+    ObservationReplay,
     PrecheckBookFailureArtifact,
     PrecheckHttpArtifact,
     RuntimeConfigArtifact,
+    StoreCorruptError,
     StoreSecurityError,
     SuccessArtifact,
     _screen_payload,
@@ -109,6 +113,7 @@ from jev_trading_lab.polymarket.store import (
     load_frozen_artifacts_for_opportunity,
     load_observation,
     load_prior_frozen_executions,
+    load_rejections_for_recovery,
     observation_lock,
     record_completed_slot,
     record_observation,
@@ -1294,6 +1299,68 @@ def _public_poll_failure(
     )
 
 
+def _rejection_result(
+    market_id: str, raw_sha: str, *, slot: datetime, cutoff_at: datetime
+) -> ObservationResult:
+    opportunity_id = _opportunity_id(
+        market_id=market_id,
+        policy_version=POLICY_VERSION,
+        slot_at=slot.isoformat().replace("+00:00", "Z"),
+    )
+    observation_id = _observation_id(
+        opportunity_id=opportunity_id,
+        evidence_sha256=raw_sha,
+        execution_book_sha256=None,
+        policy_version=POLICY_VERSION,
+    )
+
+    def arm(name: str) -> ArmResult:
+        return ArmResult(
+            arm=name,  # type: ignore[arg-type]
+            signal_probability_micros=None,
+            signal_action=None,
+            disposition="INELIGIBLE",
+            entry_side=None,
+            entry_vwap_micros=None,
+            entry_notional_microdollars=None,
+            quantity=0,
+            fees_microdollars=0,
+            initial_cash_microdollars=STARTING_CASH_MICRODOLLARS,
+            final_cash_microdollars=STARTING_CASH_MICRODOLLARS,
+            mark_micros=None,
+            payout_micros=None,
+            valuation_notional_microdollars=None,
+            trading_pnl_microdollars=0,
+            economic_pnl_microdollars=0,
+            model_cost_microdollars=0,
+            forecast_probability_micros=None,
+            forecast_status="UNAVAILABLE",
+            brier_micros=None,
+        )
+
+    return ObservationResult(
+        observation_id=observation_id,
+        opportunity_id=opportunity_id,
+        market_id=market_id,
+        policy_version=POLICY_VERSION,
+        slot_at=slot,
+        cutoff_at=cutoff_at,
+        observed_at=cutoff_at,
+        evidence_sha256=raw_sha,
+        execution_book_sha256=None,
+        research_brief_sha256="0" * 64,
+        jev_decision_sha256="0" * 64,
+        ai=arm("AI"),
+        deterministic=arm("DETERMINISTIC"),
+        baseline_probability_micros=None,
+        resolution=None,
+        baseline_brier_micros=None,
+        paired_trading_pnl_delta_microdollars=0,
+        paired_economic_pnl_delta_microdollars=0,
+        paired_brier_delta_micros=None,
+    )
+
+
 def _record_rejections(
     output_dir: str | os.PathLike[str],
     rejections: tuple[Any, ...],
@@ -1304,71 +1371,19 @@ def _record_rejections(
     summaries: list[Summary] = []
     for rejection in rejections:
         assert isinstance(rejection, MarketRejection)
-        cutoff_text = observed_at.isoformat().replace("+00:00", "Z")
-        opportunity_id = hashlib.sha256(
-            canonical_json_bytes(
-                {
-                    "policy_version": POLICY_VERSION,
-                    "market_id": rejection.market_id,
-                    "slot_at": cutoff_text,
-                }
-            )
-        ).hexdigest()
-        observation_id = hashlib.sha256(
-            canonical_json_bytes(
-                {
-                    "opportunity_id": opportunity_id,
-                    "evidence_sha256": rejection.raw_gamma_sha256,
-                    "execution_book_sha256": None,
-                    "policy_version": POLICY_VERSION,
-                }
-            )
-        ).hexdigest()
-
-        def arm(name: str) -> ArmResult:
-            return ArmResult(
-                arm=name,  # type: ignore[arg-type]
-                signal_probability_micros=None,
-                signal_action=None,
-                disposition="INELIGIBLE",
-                entry_side=None,
-                entry_vwap_micros=None,
-                entry_notional_microdollars=None,
-                quantity=0,
-                fees_microdollars=0,
-                initial_cash_microdollars=STARTING_CASH_MICRODOLLARS,
-                final_cash_microdollars=STARTING_CASH_MICRODOLLARS,
-                mark_micros=None,
-                payout_micros=None,
-                valuation_notional_microdollars=None,
-                trading_pnl_microdollars=0,
-                economic_pnl_microdollars=0,
-                model_cost_microdollars=0,
-                forecast_probability_micros=None,
-                forecast_status="UNAVAILABLE",
-                brier_micros=None,
-            )
-
-        result = ObservationResult(
-            observation_id=observation_id,
-            opportunity_id=opportunity_id,
-            market_id=rejection.market_id,
-            policy_version=POLICY_VERSION,
-            slot_at=observed_at,
-            cutoff_at=observed_at,
-            observed_at=observed_at,
-            evidence_sha256=rejection.raw_gamma_sha256,
-            execution_book_sha256=None,
-            research_brief_sha256="0" * 64,
-            jev_decision_sha256="0" * 64,
-            ai=arm("AI"),
-            deterministic=arm("DETERMINISTIC"),
-            baseline_probability_micros=None,
-            resolution=None,
-            baseline_brier_micros=None,
-            paired_trading_pnl_delta_microdollars=0,
-            paired_economic_pnl_delta_microdollars=0,
-            paired_brier_delta_micros=None,
+        book = rejection.precheck_book
+        cutoff_at = max(
+            observed_at,
+            rejection.precheck_retrieved_at or observed_at,
+            (book.response_retrieved_at or book.retrieved_at)
+            if book is not None
+            else observed_at,
+        )
+        result = _rejection_result(
+            rejection.market_id,
+            rejection.raw_gamma_sha256,
+            slot=observed_at,
+            cutoff_at=cutoff_at,
         )
         rejection_artifact = EligibilityRejectionArtifact(
             market_id=rejection.market_id,
@@ -1379,7 +1394,7 @@ def _record_rejections(
                 if rejection.precheck_book is not None
                 else rejection.precheck_failure_sha256
             ),
-            rejected_at=observed_at,
+            rejected_at=cutoff_at,
         )
         rejection_values = [
             ("runtime_config", config, "runtime_config", observed_at),
@@ -1391,7 +1406,9 @@ def _record_rejections(
             rejection_values.append(
                 (
                     "sanitized_evidence",
-                    _model_bytes(rejection.evidence),
+                    _model_bytes(
+                        rejection.evidence.model_copy(update={"cutoff_at": cutoff_at})
+                    ),
                     "gamma_sanitized",
                     rejection.evidence.retrieved_at,
                 )
@@ -1448,18 +1465,14 @@ def _record_rejections(
                 "eligibility_rejection",
                 _model_bytes(rejection_artifact),
                 "eligibility_rejection",
-                observed_at,
+                cutoff_at,
             )
         )
         artifacts = _chain(result, rejection_values)
         record_observation(output_dir, result, artifacts)
-        replay = load_observation(output_dir, observation_id)
-        summary = _summary(replay.result, replay.envelopes)
-        summary.update(
-            reason=rejection.reason,
-            terminal_status=_rejection_terminal_status(rejection.reason),
+        summaries.append(
+            _replay_summary(load_observation(output_dir, result.observation_id))
         )
-        summaries.append(summary)
     return summaries
 
 
@@ -1475,6 +1488,40 @@ def _replay_summary(replay: Any) -> Summary:
             terminal_status=_rejection_terminal_status(value["reason"]),
         )
     return summary
+
+
+def _recover_rejections(
+    output_dir: str | os.PathLike[str], slot: datetime
+) -> list[ObservationReplay]:
+    terminals, frozen = load_rejections_for_recovery(
+        output_dir, slot=slot, policy_version=POLICY_VERSION
+    )
+    recovered = list(terminals)
+    for raw, chain in frozen.values():
+        artifact = chain["eligibility_rejection"]
+        rejection = EligibilityRejectionArtifact.model_validate_json(artifact.payload)
+        original_slot = raw.retrieved_at
+        if original_slot != observation_slot(original_slot) or original_slot > slot:
+            raise StoreCorruptError("frozen rejection slot is invalid")
+        result = _rejection_result(
+            rejection.market_id,
+            raw.sha256,
+            slot=original_slot,
+            cutoff_at=rejection.rejected_at,
+        )
+        if (
+            raw.opportunity_id != result.opportunity_id
+            or raw.observation_id != result.observation_id
+            or chain["runtime_config"].retrieved_at != original_slot
+            or artifact.retrieved_at != rejection.rejected_at
+        ):
+            raise StoreCorruptError(
+                "frozen rejection identity or chronology is invalid"
+            )
+        record_observation(output_dir, result, list(chain.values()))
+        if original_slot == slot:
+            recovered.append(load_observation(output_dir, result.observation_id))
+    return recovered
 
 
 def _observe_markets(
@@ -1516,6 +1563,7 @@ def _observe_markets(
             _recover_frozen_execution(
                 output_dir, artifacts, slot=prior_slots[key], opportunity_id=key
             )
+        rejected = _recover_rejections(output_dir, slot)
         completed = load_completed_slot(
             output_dir, cutoff=slot, policy_version=POLICY_VERSION, limit=limit
         )
@@ -1536,22 +1584,28 @@ def _observe_markets(
                         "durable provider intent lacks frozen observation input"
                     )
                 recovered.append(candidate)
-            if not recovered:
-                return [_replay_summary(item) for item in completed]
+            seen = {item.result.observation_id for item in completed}
+            missing_rejections = [
+                item for item in rejected if item.result.observation_id not in seen
+            ]
             summaries = [_replay_summary(item) for item in completed]
-            summaries.extend(
-                _observe_locked(
-                    limit=limit,
-                    output_dir=output_dir,
-                    config=config,
-                    client=client,
-                    openai_transport=openai_transport,
-                    jev_transport=jev_transport,
-                    now=slot,
-                    event_sink=event_sink,
-                    recovered_only=tuple(recovered),
+            if not recovered and not missing_rejections:
+                return summaries
+            summaries.extend(_replay_summary(item) for item in missing_rejections)
+            if recovered:
+                summaries.extend(
+                    _observe_locked(
+                        limit=limit,
+                        output_dir=output_dir,
+                        config=config,
+                        client=client,
+                        openai_transport=openai_transport,
+                        jev_transport=jev_transport,
+                        now=slot,
+                        event_sink=event_sink,
+                        recovered_only=tuple(recovered),
+                    )
                 )
-            )
             observation_ids = list(
                 dict.fromkeys(str(item["observation_id"]) for item in summaries)
             )
@@ -1572,6 +1626,7 @@ def _observe_markets(
             jev_transport=jev_transport,
             now=slot,
             event_sink=event_sink,
+            recovered_rejections=tuple(rejected),
         )
         record_completed_slot(
             output_dir,
@@ -1743,6 +1798,7 @@ def _observe_locked(
     now: datetime | None,
     event_sink: EventSink | None,
     recovered_only: tuple[MarketCandidate, ...] | None = None,
+    recovered_rejections: tuple[ObservationReplay, ...] = (),
 ) -> list[Summary]:
     cutoff = observation_slot(now or datetime.now(UTC))
     public = client or PolymarketClient(SecureHttpTransport())
@@ -1755,6 +1811,7 @@ def _observe_locked(
             )
             if candidate is not None:
                 recovered.append(candidate)
+    rejected_markets = {replay.result.market_id for replay in recovered_rejections}
     if recovered_only is not None:
         eligible: tuple[MarketCandidate, ...] = ()
         rejections: list[MarketRejection] = []
@@ -1762,7 +1819,7 @@ def _observe_locked(
         try:
             polled = public.poll(limit=limit, now=cutoff, history_points=2)
         except PublicDataError as error:
-            if not recovered:
+            if not recovered and not recovered_rejections:
                 return _public_poll_failure(
                     output_dir, error, observed_at=cutoff, config=config
                 )
@@ -1770,14 +1827,22 @@ def _observe_locked(
             rejections = []
         else:
             recovered_markets = {candidate.market_id for candidate in recovered}
-            eligible = polled.eligible
+            eligible = tuple(
+                candidate
+                for candidate in polled.eligible
+                if candidate.market_id not in rejected_markets
+                or candidate.market_id in recovered_markets
+            )
             rejections = [
                 rejection
                 for rejection in polled.rejections
-                if rejection.market_id not in recovered_markets
+                if rejection.market_id not in rejected_markets | recovered_markets
             ]
-    summaries = _record_rejections(
-        output_dir, tuple(rejections), observed_at=cutoff, config=config
+    summaries = [_replay_summary(replay) for replay in recovered_rejections]
+    summaries.extend(
+        _record_rejections(
+            output_dir, tuple(rejections), observed_at=cutoff, config=config
+        )
     )
     eligible_markets = {candidate.market_id for candidate in eligible}
     missing = [

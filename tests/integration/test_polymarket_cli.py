@@ -178,3 +178,23 @@ def test_cli_error_is_sanitized_and_nonzero(tmp_path: Path) -> None:
     assert result.stdout == ""
     assert "secret-token-fixture" not in result.stderr
     assert "replay failed" in result.stderr
+
+
+def test_observe_reports_safe_failure_category_without_exception_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jev_trading_lab import cli
+    from jev_trading_lab.polymarket.store import StoreConflictError
+
+    def observe(**kwargs: object) -> None:
+        raise StoreConflictError("private-path secret-token")
+
+    monkeypatch.setattr(cli, "observe_markets", observe)
+    result = CliRunner().invoke(
+        app, ["polymarket", "observe", "--output-dir", str(tmp_path)]
+    )
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "store_conflict" in result.stderr
+    assert "private-path" not in result.stderr
+    assert "secret-token" not in result.stderr

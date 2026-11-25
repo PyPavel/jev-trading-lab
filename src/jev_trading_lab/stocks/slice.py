@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
 from typing import Any, Final, Literal, NotRequired, TypedDict, cast
 
@@ -48,6 +48,7 @@ class Decision(TypedDict):
     cost_microdollars: int | None
     source_provenance: NotRequired[str]
     research_brief: NotRequired[dict[str, str]]
+    failure_reason: NotRequired[str]
 
 
 _OPENAI_DECISION_SCHEMA: Final = {
@@ -262,7 +263,8 @@ def _provider_decision(
     if research_only:
         prompt = (
             "Summarize relative moves and limits of this frozen stock snapshot in "
-            "at most 600 characters. Paper research only; use only supplied data. "
+            "one paragraph of at most 600 characters with no line breaks or tabs. "
+            "Paper research only; use only supplied data. "
             "Do not recommend a trade or predict returns. " + snapshot.decode()
         )
     if arm == "openai":
@@ -325,23 +327,28 @@ def _provider_decision(
     )
     started = time.perf_counter_ns()
     validated_usage: dict[str, Any] = {}
+    failure_reason = "transport_error"
     try:
         with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+            if response.status != 200:
+                failure_reason = "http_error"
+                raise ValueError("provider response status invalid")
+            failure_reason = "response_body"
             # HTTPResponse.read(limit) can silently return a short fixed-length body.
             expected_length = response.length
-            if response.status != 200 or (
-                expected_length is not None and expected_length > 1_000_000
-            ):
-                raise ValueError("provider response invalid")
+            if expected_length is not None and expected_length > 1_000_000:
+                raise ValueError("provider response too large")
             raw = response.read(1_000_001)
         latency = (time.perf_counter_ns() - started) // 1_000_000
         if len(raw) > 1_000_000 or (
             expected_length is not None and len(raw) != expected_length
         ):
             raise ValueError("provider response invalid")
+        failure_reason = "response_envelope"
         envelope = json.loads(raw)
         if not isinstance(envelope, dict):
             raise ValueError("provider response must be an object")
+        failure_reason = "response_usage"
         usage = envelope.get("usage", {})
         if not isinstance(usage, dict):
             raise ValueError("provider usage must be an object")
@@ -353,6 +360,7 @@ def _provider_decision(
                 raise ValueError("provider token usage must be non-negative integers")
         validated_usage = usage
         if arm == "openai":
+            failure_reason = "response_output"
             output = envelope.get("output")
             if not isinstance(output, list):
                 raise ValueError("provider output must be a list")
@@ -364,6 +372,8 @@ def _provider_decision(
                 and item.get("status") == "completed"
             ]
             if len(messages) != 1:
+                if envelope.get("status") == "incomplete":
+                    failure_reason = "response_incomplete"
                 raise ValueError("provider response must contain one completed message")
             content_items = messages[0].get("content")
             if not isinstance(content_items, list):
@@ -374,23 +384,38 @@ def _provider_decision(
                 if isinstance(content, dict) and content.get("type") == "output_text"
             ]
             if len(output_texts) != 1 or not isinstance(output_texts[0], str):
+                if any(
+                    isinstance(content, dict) and content.get("type") == "refusal"
+                    for content in content_items
+                ):
+                    failure_reason = "response_refusal"
                 raise ValueError(
                     "provider response must contain one completed output text"
                 )
+            failure_reason = "output_json"
             answer = json.loads(output_texts[0])
             if research_only:
                 observations = (
                     answer.get("observations") if isinstance(answer, dict) else None
                 )
+                failure_reason = "research_schema"
                 if (
                     not isinstance(answer, dict)
                     or answer.keys() != {"observations"}
                     or not isinstance(observations, str)
                     or not observations.strip()
-                    or len(observations) > 600
-                    or any(ord(char) < 32 for char in observations)
                 ):
                     raise ValueError("stock research brief invalid")
+                if len(observations) > 600:
+                    failure_reason = "research_length"
+                    raise ValueError("stock research brief too long")
+                if any(
+                    ord(char) < 32 and char not in "\t\r\n" for char in observations
+                ):
+                    failure_reason = "research_control"
+                    raise ValueError("stock research brief contains control characters")
+                observations = " ".join(observations.split())
+                failure_reason = "research_utf8"
                 observations.encode("utf-8")
                 return {
                     "provider": "openai",
@@ -453,8 +478,8 @@ def _provider_decision(
         HTTPException,
         OSError,
         RecursionError,
-    ):
-        return {
+    ) as error:
+        result: Decision = {
             "provider": arm,
             "model": _OPENAI_MODEL if arm == "openai" else _JEV_MODEL,
             "called": True,
@@ -467,6 +492,14 @@ def _provider_decision(
             "output_tokens": validated_usage.get("output_tokens"),
             "cost_microdollars": _provider_cost(arm, validated_usage),
         }
+        if arm == "openai" and research_only:
+            if isinstance(error, urllib.error.HTTPError):
+                failure_reason = "http_error"
+            elif isinstance(error, IncompleteRead):
+                failure_reason = "response_body"
+            # Never persist provider text or exception messages.
+            result["failure_reason"] = failure_reason
+        return result
 
 
 def _missed_deadline(provider: Literal["openai", "jev"]) -> Decision:

@@ -46,7 +46,7 @@ EXPECTED_SOURCE_HASHES = {
         "583ff05fc923ac30ef5cd0e9c44271e53746a65e312f53f112ec1b49e827647b"
     ),
     "src/jev_trading_lab/cli.py": (
-        "d253801615dc2b46ecc9e14e2fa827ba85aa839f7f0fd37f9a42d447e3102b25"
+        "d9eb6fa1e48e8b67bd1f279da3aac102c24e97e9c14c79f8baeb53f085649d4a"
     ),
     "src/jev_trading_lab/core/ids.py": (
         "0e73742a406e112f269e7b8d5fd205c448eb4fbf49541cab3c669bf7b4dc0dd4"
@@ -106,10 +106,10 @@ EXPECTED_SOURCE_HASHES = {
         "7cb45ce8d80d8c0c071aaa1d4cd9be44e1c9d1c8697897a25a454a2d5b55125a"
     ),
     "src/jev_trading_lab/polymarket/call_journal.py": (
-        "a8bb2e7eba2d6e17b07fc1b814e6fefa2441de2ae926c3d36cffefabef2073c7"
+        "9bb712aa30998ca3dfdd492b3a1ed4f17307234d9a24a85fec5c44fcad9fac02"
     ),
     "src/jev_trading_lab/polymarket/client.py": (
-        "991f9ad38d426992335d102556adeac4b57eec33b60d6e4604485c9ea687ac2d"
+        "4c91f496e4bef8a5187e9b92eb3d5fdee8c5ba5dc5227f6c292c5e3d24391902"
     ),
     "src/jev_trading_lab/polymarket/control.py": (
         "cadd87042c9293c2fd97d0017f532b06500d2afd23b07a9bd16c5e7bceef2b8d"
@@ -133,10 +133,10 @@ EXPECTED_SOURCE_HASHES = {
         "f17e8c6cef480cf1926b04999fe3097079bb473cbb32a188a335cd89e287003e"
     ),
     "src/jev_trading_lab/polymarket/pipeline.py": (
-        "fce853276f5f361fdc8f5ec0e931846e49881187496b4bab583d0242cf3ab80f"
+        "0b240474b830f31e306e7cd7b70bfe4ac3ce4bee79f580a28a06e950ea786dcc"
     ),
     "src/jev_trading_lab/polymarket/store.py": (
-        "ff644c15a4465ee88664d862d12697b9c8b957d62cf55fdd399f246b7446092f"
+        "c59946e5c5fca7198a57fb1dcd60c40effd3a77dcaf30c0a0a3afabd8c628872"
     ),
     "src/jev_trading_lab/stocks/__init__.py": (
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
@@ -160,7 +160,7 @@ EXPECTED_SOURCE_HASHES = {
         "9da5b7958988b100e12f1d97a1048088d1d258e149f21c45f95b9117176c24e1"
     ),
     "src/jev_trading_lab/stocks/slice.py": (
-        "b5a7f78cbcb27a901ae9923fbfd64becb6e3f98a0adc61dbea9fdebdf436f88d"
+        "f89b366f08ac03d05f9ce2677a9b6457d760978cedd92537ffc49715357d043e"
     ),
 }
 EXPECTED_PROJECT = {

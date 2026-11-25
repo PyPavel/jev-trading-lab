@@ -8,7 +8,14 @@ from typing import Annotated
 
 import typer
 
+from jev_trading_lab.polymarket.client import PublicDataError
+from jev_trading_lab.polymarket.metrics_render import ExpositionError
 from jev_trading_lab.polymarket.pipeline import observe_markets, replay_fixture
+from jev_trading_lab.polymarket.store import (
+    StoreConflictError,
+    StoreCorruptError,
+    StoreSecurityError,
+)
 from jev_trading_lab.stocks.slice import observe_public
 from jev_trading_lab.stocks.slice import replay_fixture as replay_stocks
 
@@ -65,8 +72,24 @@ def observe(
 
     try:
         summaries = observe_markets(limit=limit, output_dir=output_dir)
-    except Exception:
-        typer.echo("observe failed: bounded polling or artifact state error", err=True)
+    except Exception as error:
+        category = next(
+            (
+                label
+                for kind, label in (
+                    (StoreConflictError, "store_conflict"),
+                    (StoreCorruptError, "store_corrupt"),
+                    (StoreSecurityError, "artifact_screening"),
+                    (ExpositionError, "metrics_exposition"),
+                    (PublicDataError, "public_data"),
+                    (OSError, "io"),
+                    (ValueError, "validation"),
+                )
+                if isinstance(error, kind)
+            ),
+            "internal",
+        )
+        typer.echo(f"observe failed: {category}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(json.dumps(summaries, sort_keys=True, separators=(",", ":")))
 

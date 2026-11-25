@@ -4,6 +4,7 @@ import copy
 import json
 import re
 import urllib.error
+from email.message import Message
 from http.client import HTTPResponse, IncompleteRead
 from io import BytesIO
 from pathlib import Path
@@ -539,6 +540,14 @@ def test_openai_response_rejects_negative_token_usage(
         "jev",
         "truncated",
         "surrogate",
+        "research_long",
+        "research_control",
+        "research_layout",
+        "research_json",
+        "research_refusal",
+        "research_incomplete",
+        "research_http",
+        "research_timeout",
         "billed_invalid",
         "short_openai",
         "short_jev",
@@ -561,6 +570,21 @@ def test_observe_one_chained_ai_arm(
     ):
         monkeypatch.setenv(f"{name}_COST_MICRODOLLARS_PER_MILLION_TOKENS", "1000000")
     brief = {"observations": "AAPL relative strength; snapshot lacks intraday volume."}
+    layout = failure == "research_layout"
+    untrusted = "never persist provider content"
+    research_failures = {
+        "openai": "response_output",
+        "truncated": "response_body",
+        "short_openai": "response_body",
+        "surrogate": "research_utf8",
+        "research_long": "research_length",
+        "research_control": "research_control",
+        "research_json": "output_json",
+        "research_refusal": "response_refusal",
+        "research_incomplete": "response_incomplete",
+        "research_http": "http_error",
+        "research_timeout": "transport_error",
+    }
     calls = []
 
     def http_response(value: dict[str, object], *, short: bool) -> HTTPResponse:
@@ -583,23 +607,35 @@ def test_observe_one_chained_ai_arm(
         if url == "https://api.openai.com/v1/responses" and failure == "truncated":
             raise IncompleteRead(b"{}", 10)
         if url == "https://api.openai.com/v1/responses" and failure != "openai":
+            if failure == "research_timeout":
+                raise TimeoutError(untrusted)
+            if failure == "research_http":
+                raise urllib.error.HTTPError(url, 429, untrusted, Message(), None)
+            answers: dict[str | None, str] = {
+                "surrogate": "\ud800",
+                "research_long": untrusted + "x" * 601,
+                "research_control": untrusted + "\x00second paragraph",
+                "research_layout": (
+                    "AAPL relative strength;\r\n\tsnapshot lacks intraday volume."
+                ),
+            }
+            text = json.dumps(
+                {"observations": answers.get(failure, brief["observations"])}
+            )
+            content = (
+                {"type": "refusal", "refusal": untrusted}
+                if failure == "research_refusal"
+                else {
+                    "type": "output_text",
+                    "text": untrusted if failure == "research_json" else text,
+                }
+            )
+            status = "incomplete" if failure == "research_incomplete" else "completed"
             return http_response(
                 {
+                    "status": status,
                     "output": [
-                        {
-                            "type": "message",
-                            "status": "completed",
-                            "content": [
-                                {
-                                    "type": "output_text",
-                                    "text": json.dumps(
-                                        {"observations": "\ud800"}
-                                        if failure == "surrogate"
-                                        else brief
-                                    ),
-                                }
-                            ],
-                        }
+                        {"type": "message", "status": status, "content": [content]}
                     ],
                     "usage": {"input_tokens": 10, "output_tokens": 5},
                 },
@@ -624,23 +660,39 @@ def test_observe_one_chained_ai_arm(
     monkeypatch.setattr(stock_slice.urllib.request, "urlopen", fake_urlopen)
     summary = stock_slice.observe_public("AAPL,MSFT,NVDA", tmp_path)
     assert summary["arms"] == {
-        "ai": "failed" if failure else "completed",
+        "ai": "failed" if failure and not layout else "completed",
         "deterministic": "completed",
     }
     ai, control = _rows(tmp_path / "results.jsonl")
     assert ai["observation_id"] == control["observation_id"]
     assert ai["snapshot_sha256"] == control["snapshot_sha256"]
-    upstream_failure = failure in {"openai", "truncated", "surrogate", "short_openai"}
+    upstream_failure = failure in research_failures
     assert len(calls) == (1 if upstream_failure else 2)
     assert calls[0][0] == "https://api.openai.com/v1/responses"
-    if not upstream_failure:
+    if upstream_failure:
+        research, jev = ai["provider_stages"]
+        assert research["status"] == "provider_failure"
+        assert research.get("failure_reason") == research_failures[failure]
+        assert jev["status"] == "skipped_upstream"
+        assert ai["research_brief"] is None
+        assert untrusted not in (tmp_path / "results.jsonl").read_text()
+    else:
+        assert "failure_reason" not in ai["provider_stages"][0]
         url, request = calls[1]
         assert url == "https://api.typesafe.ai/v1/systemone"
         assert request["state"]["openai_research"] == brief
         assert request["state"]["snapshot"]["quotes"] == ai["market_data"]["quotes"]
-    if failure:
+    if failure and not layout:
         assert ai["fill"]["quantity"] == 0
-        if failure in {"billed_invalid", "surrogate"}:
+        if failure in {
+            "billed_invalid",
+            "surrogate",
+            "research_long",
+            "research_control",
+            "research_json",
+            "research_refusal",
+            "research_incomplete",
+        }:
             assert ai["provider_cost_microdollars"] == (
                 38 if failure == "billed_invalid" else 15
             )

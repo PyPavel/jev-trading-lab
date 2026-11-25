@@ -1149,16 +1149,18 @@ def _observe(
     public: Callable[[HttpRequest], HttpResponse] | None = None,
     openai: Any = None,
     jev: Any = None,
+    limit: int = 1,
+    now: datetime = NOW,
     **kwargs: Any,
 ) -> list[dict[str, Any]]:
     market = market or _market()
     return observe_markets(
-        limit=1,
+        limit=limit,
         output_dir=output,
         client=PolymarketClient(public or PublicNetwork(market)),
         openai_transport=openai or ModelTransport("openai", _market_sha(market)),
         jev_transport=jev or ModelTransport("jev"),
-        now=NOW,
+        now=now,
         **kwargs,
     )
 
@@ -1543,6 +1545,394 @@ def test_finding_1_precheck_http_metadata_is_persisted_replayed_and_idempotent(
     assert failure["request_market_id"] == "live-m1"
     assert result["ai"]["disposition"] == result["deterministic"]["disposition"]
     assert result["ai"]["disposition"] == "INELIGIBLE"
+
+
+@pytest.mark.parametrize(
+    ("second", "changes", "reason"),
+    [(2, {"bids": _THIN_BIDS}, "LOW_DEPTH"), (61, {"asks": _WIDE_ASKS}, "WIDE_SPREAD")],
+)
+def test_delayed_liquidity_rejection_records_same_slot_without_billing(
+    tmp_path: Path, second: int, changes: dict[str, Any], reason: str
+) -> None:
+    received_at = NOW + timedelta(seconds=second)
+    public = ScriptedPrecheck(
+        HttpResponse(200, JSON_HEADERS, _book_bytes(second, **changes), received_at),
+    )
+    openai, jev = ModelTransport("openai", _market_sha()), ModelTransport("jev")
+    (summary,) = _observe(tmp_path, public=public, openai=openai, jev=jev)
+    assert summary["reason"] == reason
+    replay = load_observation(tmp_path, str(summary["observation_id"]))
+    assert replay.result.slot_at == NOW
+    assert replay.result.cutoff_at == received_at
+    assert replay.result.ai.disposition == "INELIGIBLE"
+    assert (
+        _observe(tmp_path, public=public, openai=openai, jev=jev)[0]["observation_id"]
+        == summary["observation_id"]
+    )
+    assert not openai.requests and not jev.requests
+
+
+def _interrupt_low_depth(
+    monkeypatch: pytest.MonkeyPatch,
+    output: Path,
+    boundary: str,
+    *,
+    second: int = 2,
+    limit: int = 1,
+    slot: datetime = NOW,
+    artifact_lines: int = 4,
+) -> str:
+    from jev_trading_lab.polymarket import store
+
+    append = store._append_lines
+
+    def interrupt(fd: int, lines: list[bytes], *, label: str) -> None:
+        if label == boundary:
+            if label == "artifact journal":
+                append(fd, lines[:artifact_lines], label=label)
+            raise RuntimeError("interrupted rejection")
+        append(fd, lines, label=label)
+
+    public = ScriptedPrecheck(
+        HttpResponse(
+            200,
+            JSON_HEADERS,
+            _book_bytes(int((slot - NOW).total_seconds()) + second, bids=_THIN_BIDS),
+            slot + timedelta(seconds=second),
+        )
+    )
+    openai, jev = ModelTransport("openai", _market_sha()), ModelTransport("jev")
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "_append_lines", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted rejection"):
+            _observe(
+                output, public=public, openai=openai, jev=jev, limit=limit, now=slot
+            )
+    assert not openai.requests and not jev.requests
+    return str(_journal(output)[-1]["observation_id"])
+
+
+@pytest.mark.parametrize("boundary", ["result journal", "completed slot journal"])
+@pytest.mark.parametrize("refresh", ["rejected", "eligible", "missing", "legacy"])
+def test_interrupted_rejection_reuses_original_chain(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, boundary: str, refresh: str
+) -> None:
+    second = 0 if refresh == "legacy" else 2
+    observation_id = _interrupt_low_depth(
+        monkeypatch, tmp_path, boundary, second=second
+    )
+    artifacts = (tmp_path / "artifacts.jsonl").read_bytes()
+    results = (tmp_path / "results.jsonl").read_bytes()
+    assert bool(results) == (boundary == "completed slot journal")
+    assert not (tmp_path / "completed_slots.jsonl").read_bytes()
+
+    def missing(request: HttpRequest) -> HttpResponse:
+        assert "gamma-api" in request.url
+        return HttpResponse(200, JSON_HEADERS, b"[]", NOW + timedelta(seconds=4))
+
+    changed = {} if refresh == "eligible" else {"bids": _THIN_BIDS}
+    retry = ScriptedPrecheck(
+        HttpResponse(
+            200, JSON_HEADERS, _book_bytes(4, **changed), NOW + timedelta(seconds=4)
+        )
+    )
+    public = missing if refresh == "missing" else retry
+    openai, jev = ModelTransport("openai", _market_sha()), ModelTransport("jev")
+    (summary,) = _observe(tmp_path, public=public, openai=openai, jev=jev)
+    assert summary["observation_id"] == observation_id
+    assert summary["reason"] == "LOW_DEPTH"
+    assert summary["ai"]["model_cost_microdollars"] == 0
+    assert summary["control"]["model_cost_microdollars"] == 0
+    replay = load_observation(tmp_path, observation_id)
+    assert replay.result.slot_at == NOW
+    assert replay.result.cutoff_at == NOW + timedelta(seconds=second)
+    assert replay.result.observed_at == replay.result.cutoff_at
+    assert (tmp_path / "artifacts.jsonl").read_bytes() == artifacts
+    assert _single_result(tmp_path)["observation_id"] == observation_id
+    if results:
+        assert (tmp_path / "results.jsonl").read_bytes() == results
+    completed = json.loads((tmp_path / "completed_slots.jsonl").read_bytes())
+    assert completed["cutoff_at"] == NOW.isoformat().replace("+00:00", "Z")
+    assert completed["observation_ids"] == [observation_id]
+    request_count = len(retry.requests)
+    assert _observe(tmp_path, public=retry, openai=openai, jev=jev) == [summary]
+    assert len(retry.requests) == request_count
+    assert not openai.requests and not jev.requests
+    assert not (tmp_path / "provider_calls.jsonl").read_bytes()
+
+
+@pytest.mark.parametrize("damage", ["partial", "rejection_clock", "slot_clock"])
+def test_interrupted_rejection_fails_closed_on_unmatched_or_tampered_chain(
+    monkeypatch: pytest.MonPatch, tmp_path: Path, damage: str
+) -> None:
+    observation_id = _interrupt_low_depth(
+        monkeypatch,
+        tmp_path,
+        "artifact journal" if damage == "partial" else "result journal",
+    )
+    if damage == "rejection_clock":
+        _forge_envelope_retrieved_at(
+            tmp_path,
+            observation_id,
+            "eligibility_rejection",
+            NOW + timedelta(seconds=3),
+        )
+    elif damage == "slot_clock":
+        _forge_envelope_retrieved_at(
+            tmp_path, observation_id, "runtime_config", NOW + timedelta(minutes=1)
+        )
+    artifacts = (tmp_path / "artifacts.jsonl").read_bytes()
+    public = ScriptedPrecheck(
+        HttpResponse(200, JSON_HEADERS, _book_bytes(4), NOW + timedelta(seconds=4))
+    )
+    openai, jev = ModelTransport("openai", _market_sha()), ModelTransport("jev")
+    with pytest.raises(StoreCorruptError):
+        _observe(tmp_path, public=public, openai=openai, jev=jev)
+    assert (tmp_path / "artifacts.jsonl").read_bytes() == artifacts
+    assert not (tmp_path / "results.jsonl").read_bytes()
+    assert not (tmp_path / "completed_slots.jsonl").read_bytes()
+    assert not openai.requests and not jev.requests
+
+
+def test_interrupted_rejection_can_finalize_in_next_slot(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    observation_id = _interrupt_low_depth(
+        monkeypatch,
+        tmp_path,
+        "result journal",
+        second=61,
+    )
+    artifacts = (tmp_path / "artifacts.jsonl").read_bytes()
+    next_slot = NOW + timedelta(minutes=1)
+
+    def missing(request: HttpRequest) -> HttpResponse:
+        assert "gamma-api" in request.url
+        return HttpResponse(200, JSON_HEADERS, b"[]", next_slot)
+
+    openai, jev = ModelTransport("openai", _market_sha()), ModelTransport("jev")
+    assert (
+        observe_markets(
+            limit=1,
+            output_dir=tmp_path,
+            client=PolymarketClient(missing),
+            openai_transport=openai,
+            jev_transport=jev,
+            now=next_slot,
+        )
+        == []
+    )
+    replay = load_observation(tmp_path, observation_id)
+    assert replay.result.slot_at == NOW
+    assert replay.result.cutoff_at == NOW + timedelta(seconds=61)
+    assert (tmp_path / "artifacts.jsonl").read_bytes() == artifacts
+    assert _single_result(tmp_path)["observation_id"] == observation_id
+    completed = json.loads((tmp_path / "completed_slots.jsonl").read_bytes())
+    assert completed["cutoff_at"] == next_slot.isoformat().replace("+00:00", "Z")
+    assert completed["observation_ids"] == []
+    assert not openai.requests and not jev.requests
+
+
+@pytest.mark.parametrize("second", [0, 60])
+def test_recovery_accepts_unfunded_precheck_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    second: int,
+) -> None:
+    from jev_trading_lab.polymarket import pipeline
+
+    def interrupt(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("before model intent")
+
+    openai, jev = ModelTransport("openai", _market_sha()), ModelTransport("jev")
+    with monkeypatch.context() as fault:
+        fault.setattr(pipeline, "_journaled_provider_call", interrupt)
+        with pytest.raises(RuntimeError, match="before model intent"):
+            _observe(tmp_path, openai=openai, jev=jev)
+    observation_id = _interrupt_low_depth(monkeypatch, tmp_path, "result journal")
+    slot = NOW + timedelta(seconds=second)
+    retry = ScriptedPrecheck(HttpResponse(200, JSON_HEADERS, b"{}", slot))
+    observe_markets(
+        limit=1,
+        output_dir=tmp_path,
+        client=PolymarketClient(retry),
+        openai_transport=openai,
+        jev_transport=jev,
+        now=slot,
+    )
+    assert load_observation(tmp_path, observation_id).result.slot_at == NOW
+    assert not openai.requests and not jev.requests
+    assert not (tmp_path / "provider_calls.jsonl").read_bytes()
+
+
+@pytest.mark.parametrize("boundary", ["result journal", "completed slot journal"])
+def test_completed_limit_includes_later_recovered_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    boundary: str,
+) -> None:
+    def missing(request: HttpRequest) -> HttpResponse:
+        assert "gamma-api" in request.url
+        return HttpResponse(200, JSON_HEADERS, b"[]", NOW)
+
+    assert not _observe(tmp_path, public=missing)
+    observation_id = _interrupt_low_depth(monkeypatch, tmp_path, boundary, limit=2)
+
+    def no_poll(request: HttpRequest) -> HttpResponse:
+        raise AssertionError("completed slot must not poll")
+
+    (summary,) = _observe(tmp_path, public=no_poll)
+    assert summary["observation_id"] == observation_id
+    assert _observe(tmp_path, public=no_poll) == [summary]
+
+
+def test_terminal_rejection_clock_is_validated_on_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    observation_id = _interrupt_low_depth(
+        monkeypatch, tmp_path, "completed slot journal"
+    )
+    _forge_envelope_retrieved_at(
+        tmp_path,
+        observation_id,
+        "eligibility_rejection",
+        NOW + timedelta(hours=1),
+    )
+    with pytest.raises(StoreCorruptError, match="rejection timestamp"):
+        load_observation(tmp_path, observation_id)
+
+
+@pytest.mark.parametrize("failure", ["http", "timeout", "transport"])
+def test_late_first_precheck_and_second_failure_can_be_replayed(
+    tmp_path: Path, failure: str
+) -> None:
+    first = NOW + timedelta(seconds=2)
+    second = NOW + timedelta(seconds=3)
+    public = ScriptedPrecheck(HttpResponse(200, JSON_HEADERS, _book_bytes(2), first))
+    public.replies[1] = {
+        "http": HttpResponse(503, JSON_HEADERS, b"{}", second),
+        "timeout": TimeoutError(),
+        "transport": OSError("transport failed"),
+    }[failure]
+    openai = ModelTransport("openai", _market_sha())
+    (summary,) = _observe(tmp_path, public=public, openai=openai)
+    replay = load_observation(tmp_path, summary["observation_id"])
+    assert replay.result.slot_at == NOW
+    assert replay.result.cutoff_at == (second if failure == "http" else first)
+    assert replay.result.ai.disposition == "INELIGIBLE"
+    assert not openai.requests
+
+
+@pytest.mark.parametrize("artifact_lines", [1, 2, 3, 4, 5, 6])
+def test_partial_rejection_does_not_block_later_slot(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    artifact_lines: int,
+) -> None:
+    _interrupt_low_depth(
+        monkeypatch, tmp_path, "artifact journal", artifact_lines=artifact_lines
+    )
+    artifacts = (tmp_path / "artifacts.jsonl").read_bytes()
+    slot = NOW + timedelta(minutes=1)
+
+    def missing(request: HttpRequest) -> HttpResponse:
+        assert "gamma-api" in request.url
+        return HttpResponse(200, JSON_HEADERS, b"[]", slot)
+
+    assert (
+        observe_markets(
+            limit=1,
+            output_dir=tmp_path,
+            client=PolymarketClient(missing),
+            now=slot,
+        )
+        == []
+    )
+    assert (tmp_path / "artifacts.jsonl").read_bytes() == artifacts
+    with pytest.raises(StoreCorruptError, match="incomplete frozen rejection"):
+        _observe(tmp_path, public=missing)
+
+
+def test_future_frozen_rejection_does_not_block_completed_slot(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    def missing(request: HttpRequest) -> HttpResponse:
+        assert "gamma-api" in request.url
+        return HttpResponse(200, JSON_HEADERS, b"[]", NOW)
+
+    assert _observe(tmp_path, public=missing) == []
+    future = NOW + timedelta(minutes=1)
+    observation_id = _interrupt_low_depth(
+        monkeypatch,
+        tmp_path,
+        "result journal",
+        slot=future,
+    )
+    assert _observe(tmp_path, public=missing) == []
+    assert not (tmp_path / "results.jsonl").read_bytes()
+    (recovered,) = observe_markets(
+        limit=1,
+        output_dir=tmp_path,
+        client=PolymarketClient(missing),
+        now=future,
+    )
+    assert recovered["observation_id"] == observation_id
+
+
+def test_historical_orphan_rejection_does_not_block_new_observation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from jev_trading_lab.polymarket import store
+
+    append = store._append_lines
+
+    def interrupt(fd: int, lines: list[bytes], *, label: str) -> None:
+        if label == "result journal":
+            raise RuntimeError("before terminal result")
+        append(fd, lines, label=label)
+
+    public = ScriptedPrecheck(object(), _market() | {"resolutionSource": ""})
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "_append_lines", interrupt)
+        with pytest.raises(RuntimeError, match="before terminal result"):
+            _observe(tmp_path, public=public)
+    raw, rejected = [x for x in _journal(tmp_path) if x["kind"] != "runtime_config"]
+    # Older stores used cutoff_at for identity and did not freeze runtime_config.
+    opportunity = hashlib.sha256(
+        canonical_json_bytes(
+            {
+                "policy_version": "polymarket-feasibility-v1",
+                "market_id": _market()["id"],
+                "cutoff_at": NOW.isoformat().replace("+00:00", "Z"),
+            }
+        )
+    ).hexdigest()
+    identity = hashlib.sha256(
+        canonical_json_bytes(
+            {
+                "opportunity_id": opportunity,
+                "evidence_sha256": raw["sha256"],
+                "execution_book_sha256": None,
+                "policy_version": "polymarket-feasibility-v1",
+            }
+        )
+    ).hexdigest()
+    for item in (raw, rejected):
+        item.update(opportunity_id=opportunity, observation_id=identity)
+    raw["predecessor_stage_sha256"] = None
+    rejected["predecessor_stage_sha256"] = store._canonical_stage_hash(
+        store.ArtifactEnvelope.model_validate_json(canonical_json_bytes(raw))
+    )
+    artifacts = b"".join(canonical_json_bytes(item) + b"\n" for item in (raw, rejected))
+    (tmp_path / "artifacts.jsonl").write_bytes(artifacts)
+    summary = _observe(tmp_path, public=public, now=NOW + timedelta(minutes=1))
+    assert len(summary) == 1 and summary[0]["observation_id"] != identity
+    assert (tmp_path / "artifacts.jsonl").read_bytes().startswith(artifacts)
+    assert _single_result(tmp_path)["observation_id"] == summary[0]["observation_id"]
 
 
 @pytest.mark.parametrize(

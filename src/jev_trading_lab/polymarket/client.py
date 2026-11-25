@@ -1580,7 +1580,9 @@ class PolymarketClient:
                             if rejection_book is None
                             else None
                         ),
-                        precheck_retrieved_at=(attempt.retrieved_at or cutoff),
+                        precheck_retrieved_at=(
+                            attempt.retrieved_at or attempt.attempted_at
+                        ),
                         precheck_byte_length=len(attempt.body),
                         precheck_request_token_id=yes_token,
                         precheck_request_market_id=market_id,

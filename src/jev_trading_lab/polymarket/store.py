@@ -14,6 +14,7 @@ import time
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -90,6 +91,7 @@ from jev_trading_lab.polymarket.models import (
     Sha256,
     StrictModel,
     UtcModel,
+    _observation_id,
     jev_response_decision,
     load_strict_json,
     openai_response_brief,
@@ -1609,6 +1611,16 @@ def _lock_with_deadline(descriptor: int, *, timeout_seconds: float) -> None:
             time.sleep(0.02)
 
 
+@dataclass(slots=True)
+class _PassScreening:
+    screened: set[tuple[ArtifactKind, str]] | None
+
+
+_pass_screened: ContextVar[_PassScreening | None] = ContextVar(
+    "polymarket_pass_screened", default=None
+)
+
+
 @contextmanager
 def observation_lock(
     output_dir: str | os.PathLike[str], *, timeout_seconds: float = 3600.0
@@ -1626,7 +1638,14 @@ def observation_lock(
         lock_fd = _open_journal(root_fd, "observe.lock", label="observe lock")
         try:
             _lock_with_deadline(lock_fd, timeout_seconds=timeout_seconds)
-            yield
+            screening = _PassScreening(set())
+            token = _pass_screened.set(screening)
+            try:
+                yield
+            finally:
+                # Copied contexts share the object, not the reset operation.
+                screening.screened = None
+                _pass_screened.reset(token)
         finally:
             os.close(lock_fd)
     finally:
@@ -2284,6 +2303,9 @@ def _validate_reconstructed_path(
         if not isinstance(rejection, EligibilityRejectionArtifact):
             fail("eligibility rejection artifact type is invalid")
             return
+        envelope = envelope_by_kind[ArtifactKind.ELIGIBILITY_REJECTION]
+        if envelope.retrieved_at != rejection.rejected_at:
+            fail("eligibility rejection timestamp does not match artifact receipt")
         raw = envelope_by_kind.get(ArtifactKind.RAW_GAMMA)
         if raw is None or rejection.raw_gamma_sha256 != raw.sha256:
             fail("eligibility rejection does not bind raw Gamma bytes")
@@ -3042,6 +3064,22 @@ def _validate_journals_locked(
     for envelope in envelopes:
         grouped.setdefault(envelope.observation_id, []).append(envelope)
 
+    # Only memoize a pure check of already verified bytes. Nonempty forbidden
+    # values get a fresh set; files and semantic bindings are checked every cut.
+    screening = _pass_screened.get() if not forbidden_secret_values else None
+    per_cut: set[tuple[ArtifactKind, str]] = set()
+
+    def read_screened(envelope: ArtifactEnvelope, kind: ArtifactKind) -> bytes:
+        payload = store.read_verified(envelope.blob_ref())
+        screened = screening.screened if screening is not None else None
+        if screened is None:
+            screened = per_cut
+        key = (kind, envelope.sha256)
+        if key not in screened:
+            _screen_artifact(kind, payload, forbidden_secret_values)
+            screened.add(key)
+        return payload
+
     replays: dict[str, ObservationReplay] = {}
     for observation_id, selected in grouped.items():
         kinds = tuple(item.kind for item in selected)
@@ -3054,35 +3092,10 @@ def _validate_journals_locked(
             raise StoreCorruptError(
                 "artifact stages do not form a reviewed path prefix"
             )
-        opportunity_id = selected[0].opportunity_id
-        predecessor: str | None = None
-        for envelope in selected:
-            if (
-                envelope.observation_id != observation_id
-                or envelope.opportunity_id != opportunity_id
-            ):
-                raise StoreCorruptError(
-                    "artifact envelope observation references mismatch"
-                )
-            if envelope.predecessor_stage_sha256 != predecessor:
-                raise StoreCorruptError("artifact predecessor chain is invalid")
-            try:
-                store.read_verified(envelope.blob_ref())
-            except BlobError as error:
-                raise StoreCorruptError(
-                    "artifact blob is missing or corrupt"
-                ) from error
-            predecessor = _canonical_stage_hash(envelope)
-
         found = results.get(observation_id)
         if found is not None:
-            result = found[0]
-            if result.opportunity_id != opportunity_id:
-                raise StoreCorruptError(
-                    "artifact envelope observation references mismatch"
-                )
             replays[observation_id] = _verify_replay_locked(
-                store, result, selected, forbidden_secret_values
+                found[0], selected, read_screened
             )
             continue
         if any(
@@ -3091,10 +3104,18 @@ def _validate_journals_locked(
             raise StoreCorruptError("legacy artifact path requires a terminal result")
 
         typed: dict[str, TypedArtifact] = {}
+        opportunity_id = selected[0].opportunity_id
+        predecessor: str | None = None
         for envelope, kind in zip(selected, matching_paths[0], strict=False):
+            if envelope.opportunity_id != opportunity_id:
+                raise StoreCorruptError(
+                    "artifact envelope observation references mismatch"
+                )
+            if envelope.predecessor_stage_sha256 != predecessor:
+                raise StoreCorruptError("artifact predecessor chain is invalid")
+            predecessor = _canonical_stage_hash(envelope)
             try:
-                payload = store.read_verified(envelope.blob_ref())
-                _screen_artifact(kind, payload, forbidden_secret_values)
+                payload = read_screened(envelope, kind)
                 if kind in {ArtifactKind.PRECHECK_BOOK, ArtifactKind.EXECUTION_BOOK}:
                     evidence = typed.get(ArtifactKind.SANITIZED_EVIDENCE)
                     if not isinstance(evidence, EvidencePacket):
@@ -3133,14 +3154,10 @@ def _validate_journals_locked(
 
 
 def _verify_replay_locked(
-    store: BlobStore,
     result: ObservationResult,
-    envelopes: list[ArtifactEnvelope],
-    forbidden_secret_values: tuple[bytes, ...] = (),
+    selected: list[ArtifactEnvelope],
+    read_screened: Callable[[ArtifactEnvelope, ArtifactKind], bytes],
 ) -> ObservationReplay:
-    selected = [
-        item for item in envelopes if item.observation_id == result.observation_id
-    ]
     path = _stage_path_from_envelopes(result, selected)
     by_kind = {item.kind: item for item in selected}
     artifacts: dict[str, bytes] = {}
@@ -3158,8 +3175,7 @@ def _verify_replay_locked(
         if field is not None and envelope.sha256 != getattr(result, field):
             raise StoreCorruptError("artifact envelope does not match observation hash")
         try:
-            payload = store.read_verified(envelope.blob_ref())
-            _screen_artifact(kind, payload, forbidden_secret_values)
+            payload = read_screened(envelope, kind)
             typed[kind.value] = _reconstruct(
                 kind, payload, result, typed, retrieved_at=envelope.retrieved_at
             )
@@ -3371,12 +3387,8 @@ def record_observation(
                             raise StoreCorruptError(
                                 "terminal result has an incomplete artifact path"
                             )
-                        _verify_replay_locked(
-                            store,
-                            existing[0],
-                            existing_envelopes,
-                            forbidden_secret_values,
-                        )
+                        # The cut already verified these envelopes; _publish
+                        # then verified the exact bytes against the input.
                         os.fsync(artifacts_fd)
                         os.fsync(results_fd)
                         return existing[0]
@@ -3413,29 +3425,36 @@ def load_existing_terminal(
     output = Path(output_dir)
     root_fd = _open_output(output)
     try:
-        with BlobStore(output.absolute() / "blobs") as store:
-            results_fd = _open_journal(root_fd, "results.jsonl")
-            try:
-                _lock(results_fd, fcntl.LOCK_SH)
-                results = _parse_results(
-                    _read_journal(results_fd, label="result journal")
-                )
-                artifacts_fd = _open_journal(root_fd, "artifacts.jsonl")
-                try:
-                    _lock(artifacts_fd, fcntl.LOCK_SH)
-                    envelopes = _parse_envelopes(
-                        _read_journal(artifacts_fd, label="artifact journal")
-                    )
-                    replays = _validate_journals_locked(
-                        store, results, envelopes, forbidden_secret_values
-                    )
-                    return replays.get(observation_id)
-                finally:
-                    os.close(artifacts_fd)
-            finally:
-                os.close(results_fd)
+        with _terminal_replays(output, root_fd, forbidden_secret_values) as replays:
+            return replays.get(observation_id)
     finally:
         os.close(root_fd)
+
+
+@contextmanager
+def _terminal_replays(
+    output: Path,
+    root_fd: int,
+    forbidden_secret_values: tuple[bytes, ...] = (),
+) -> Iterator[dict[str, ObservationReplay]]:
+    with BlobStore(output.absolute() / "blobs") as store:
+        results_fd = _open_journal(root_fd, "results.jsonl")
+        try:
+            _lock(results_fd, fcntl.LOCK_SH)
+            results = _parse_results(_read_journal(results_fd, label="result journal"))
+            artifacts_fd = _open_journal(root_fd, "artifacts.jsonl")
+            try:
+                _lock(artifacts_fd, fcntl.LOCK_SH)
+                envelopes = _parse_envelopes(
+                    _read_journal(artifacts_fd, label="artifact journal")
+                )
+                yield _validate_journals_locked(
+                    store, results, envelopes, forbidden_secret_values
+                )
+            finally:
+                os.close(artifacts_fd)
+        finally:
+            os.close(results_fd)
 
 
 def _matches_execution_prefix(
@@ -3639,26 +3658,152 @@ def load_observation(
 ) -> ObservationReplay:
     """Replay one observation only from strict journals and verified exact blobs."""
 
-    replay = load_existing_terminal(
-        output_dir,
-        observation_id,
-        forbidden_secret_values=forbidden_secret_values,
-    )
-    if replay is None:
-        raise StoreCorruptError("observation result is missing")
+    if (
+        type(observation_id) is not str
+        or re.fullmatch(r"[0-9a-f]{64}", observation_id) is None
+    ):
+        raise ValueError("observation ID must be a lowercase SHA-256")
+    output = Path(output_dir)
+    root_fd = _open_output(output)
     try:
-        from jev_trading_lab.polymarket.call_journal import ProviderCallJournal
+        return _load_observations_on_cut(
+            output, root_fd, [observation_id], forbidden_secret_values
+        )[0]
+    finally:
+        os.close(root_fd)
 
-        matched = ProviderCallJournal(output_dir).validate(replay.result.opportunity_id)
-        if (
-            "openai_request" in replay.artifacts
-            and "runtime_config" in replay.artifacts
-            and not matched
-        ):
-            raise ValueError("provider call opportunity binding is missing")
-    except ValueError as error:
-        raise StoreCorruptError("provider call journal is corrupt") from error
-    return replay
+
+def _load_observations_on_cut(
+    output: Path,
+    root_fd: int,
+    observation_ids: list[str],
+    forbidden_secret_values: tuple[bytes, ...] = (),
+) -> tuple[ObservationReplay, ...]:
+    if not observation_ids:
+        return ()
+    from jev_trading_lab.polymarket.call_journal import ProviderCallJournal
+
+    # Keep result/artifact locks held while verifying provider calls. The common
+    # root lock excludes tail recovery, so these journals describe one cut.
+    with _terminal_replays(output, root_fd, forbidden_secret_values) as replays:
+        try:
+            selected = tuple(replays[value] for value in observation_ids)
+        except KeyError as error:
+            raise StoreCorruptError("observation result is missing") from error
+        try:
+            matched = ProviderCallJournal(output)._validated_opportunity_ids(root_fd)
+            if any(
+                "openai_request" in replay.artifacts
+                and "runtime_config" in replay.artifacts
+                and replay.result.opportunity_id not in matched
+                for replay in selected
+            ):
+                raise ValueError("provider call opportunity binding is missing")
+        except ValueError as error:
+            raise StoreCorruptError("provider call journal is corrupt") from error
+        return selected
+
+
+def load_rejections_for_recovery(
+    output_dir: str | os.PathLike[str], *, slot: datetime, policy_version: str
+) -> tuple[
+    tuple[ObservationReplay, ...],
+    dict[str, tuple[ArtifactEnvelope, dict[str, ArtifactToFreeze]]],
+]:
+    """Find same-slot terminals and complete, unjournaled rejection chains."""
+    output = Path(output_dir)
+    root_fd = _open_output(output)
+    try:
+        results_fd = _open_journal(root_fd, "results.jsonl")
+        try:
+            _lock(results_fd, fcntl.LOCK_SH)
+            results = _parse_results(_read_journal(results_fd, label="result journal"))
+            artifacts_fd = _open_journal(root_fd, "artifacts.jsonl")
+            try:
+                _lock(artifacts_fd, fcntl.LOCK_SH)
+                envelopes = _parse_envelopes(
+                    _read_journal(artifacts_fd, label="artifact journal")
+                )
+                wanted = {
+                    key
+                    for key, (result, _) in results.items()
+                    if result.slot_at == slot
+                    and result.policy_version == policy_version
+                    and result.ai.disposition == "INELIGIBLE"
+                }
+                incomplete: dict[str, dict[str, ArtifactEnvelope]] = {}
+                for item in envelopes:
+                    if item.observation_id not in results:
+                        incomplete.setdefault(item.observation_id, {})[item.kind] = item
+                rejected = [
+                    chain
+                    for chain in incomplete.values()
+                    if tuple(chain) in _V3_REJECTION_PATHS
+                    and chain[ArtifactKind.RAW_GAMMA].retrieved_at <= slot
+                ]
+                by_opportunity: dict[str, int] = {}
+                for chain in incomplete.values():
+                    first = next(iter(chain.values()))
+                    kinds = tuple(chain)
+                    # A validated public-only prefix can coexist with a later
+                    # rejection. Keep it for recovery if a provider intent exists.
+                    if kinds != _UNIT6_V3_PREFIX[: len(kinds)]:
+                        by_opportunity[first.opportunity_id] = (
+                            by_opportunity.get(first.opportunity_id, 0) + 1
+                        )
+                    if (
+                        kinds == (ArtifactKind.RUNTIME_CONFIG,)
+                        and first.retrieved_at == slot
+                    ):
+                        # A rejection can tear before its Gamma identity is written.
+                        raise StoreCorruptError("incomplete frozen rejection chain")
+                    raw = chain.get(ArtifactKind.RAW_GAMMA)
+                    if (
+                        raw is not None
+                        and raw.retrieved_at == slot
+                        and ArtifactKind.ELIGIBILITY_REJECTION not in chain
+                        and raw.observation_id
+                        == _observation_id(
+                            opportunity_id=raw.opportunity_id,
+                            evidence_sha256=raw.sha256,
+                            execution_book_sha256=None,
+                            policy_version=policy_version,
+                        )
+                    ):
+                        raise StoreCorruptError("incomplete frozen rejection chain")
+                if not wanted and not rejected:
+                    return (), {}
+                with BlobStore(output.absolute() / "blobs") as store:
+                    replays = _validate_journals_locked(store, results, envelopes)
+                    frozen = {}
+                    for chain in rejected:
+                        raw = chain[ArtifactKind.RAW_GAMMA]
+                        if by_opportunity[raw.opportunity_id] > 1:
+                            raise StoreCorruptError(
+                                "opportunity has conflicting incomplete observations"
+                            )
+                        frozen[raw.opportunity_id] = (
+                            raw,
+                            {
+                                kind: ArtifactToFreeze(
+                                    kind,
+                                    store.read_verified(item.blob_ref()),
+                                    item.source_uri_label,
+                                    item.retrieved_at,
+                                    item.predecessor_stage_sha256,
+                                )
+                                for kind, item in chain.items()
+                            },
+                        )
+                    return tuple(
+                        replay for key, replay in replays.items() if key in wanted
+                    ), frozen
+            finally:
+                os.close(artifacts_fd)
+        finally:
+            os.close(results_fd)
+    finally:
+        os.close(root_fd)
 
 
 def _parse_completed_slots(lines: Iterable[bytes]) -> list[dict[str, object]]:
@@ -3717,31 +3862,39 @@ def load_completed_slot(
         try:
             _lock(journal_fd, fcntl.LOCK_SH)
             lines = _read_journal(journal_fd, label="completed slot journal")
+            wanted = cutoff.isoformat().replace("+00:00", "Z")
+            selected = next(
+                (
+                    value
+                    for value in reversed(_parse_completed_slots(lines))
+                    if value["cutoff_at"] == wanted
+                    and value["policy_version"] == policy_version
+                    and value["limit"] == limit
+                ),
+                None,
+            )
+            if selected is None:
+                return None
+            ids = selected["observation_ids"]
+            assert isinstance(ids, list)
+            replays = _load_observations_on_cut(output, root_fd, ids)
         finally:
             os.close(journal_fd)
     finally:
         os.close(root_fd)
-    wanted = cutoff.isoformat().replace("+00:00", "Z")
-    selected: dict[str, object] | None = None
-    for value in _parse_completed_slots(lines):
-        if (
-            value["cutoff_at"] == wanted
-            and value["policy_version"] == policy_version
-            and value["limit"] == limit
-        ):
-            selected = value
-    if selected is None:
-        return None
-    ids = selected["observation_ids"]
-    assert isinstance(ids, list)
-    replays = tuple(load_observation(output, value) for value in ids)
+    _check_completed_slot_binding(replays, cutoff, policy_version)
+    return replays
+
+
+def _check_completed_slot_binding(
+    replays: tuple[ObservationReplay, ...], cutoff: datetime, policy_version: str
+) -> None:
     if any(
         replay.result.slot_at != cutoff
         or replay.result.policy_version != policy_version
         for replay in replays
     ):
         raise StoreCorruptError("completed slot observation binding is invalid")
-    return replays
 
 
 _RECOVERY_JOURNALS: tuple[tuple[str, JournalKind, str], ...] = (
@@ -4283,10 +4436,6 @@ def record_completed_slot(
 
     if any(re.fullmatch(r"[0-9a-f]{64}", value) is None for value in observation_ids):
         raise ValueError("completed slot observation ID is invalid")
-    for value in observation_ids:
-        result = load_observation(output_dir, value).result
-        if result.slot_at != cutoff or result.policy_version != policy_version:
-            raise StoreCorruptError("completed slot observation binding is invalid")
     line = canonical_json_bytes(
         {
             "cutoff_at": cutoff.isoformat().replace("+00:00", "Z"),
@@ -4300,7 +4449,11 @@ def record_completed_slot(
     try:
         journal_fd = _open_journal(root_fd, "completed_slots.jsonl")
         try:
+            # Both slot paths acquire completed_slots before results/artifacts;
+            # recovery takes the exclusive root lock before any journal lock.
             _lock(journal_fd, fcntl.LOCK_EX)
+            replays = _load_observations_on_cut(output, root_fd, observation_ids)
+            _check_completed_slot_binding(replays, cutoff, policy_version)
             lines = _read_journal(journal_fd, label="completed slot journal")
             if line not in lines:
                 _append_lines(journal_fd, [line], label="completed slot journal")

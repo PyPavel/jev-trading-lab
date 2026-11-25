@@ -641,6 +641,17 @@ class ProviderCallJournal:
                 ) from error
         return states
 
+    def _lock_and_read_states(
+        self, descriptor: int, operation: int
+    ) -> dict[str, tuple[_Intent, _Result | None, _JournalEnvelope]]:
+        while True:
+            try:
+                fcntl.flock(descriptor, operation)
+                break
+            except InterruptedError:
+                continue
+        return self._states(self._entries(descriptor))
+
     def _locked_states(
         self, operation: int
     ) -> tuple[int, int, dict[str, tuple[_Intent, _Result | None, _JournalEnvelope]]]:
@@ -651,14 +662,11 @@ class ProviderCallJournal:
             os.close(root_fd)
             raise
         try:
-            while True:
-                try:
-                    fcntl.flock(descriptor, operation)
-                    break
-                except InterruptedError:
-                    continue
-            states = self._states(self._entries(descriptor))
-            return root_fd, descriptor, states
+            return (
+                root_fd,
+                descriptor,
+                self._lock_and_read_states(descriptor, operation),
+            )
         except BaseException:
             os.close(descriptor)
             os.close(root_fd)
@@ -882,12 +890,18 @@ class ProviderCallJournal:
     def validate(self, opportunity_id: str) -> bool:
         """Verify all transitions and bind at least one intent to an opportunity."""
 
-        root_fd, descriptor, states = self._locked_states(fcntl.LOCK_SH)
+        root_fd = self._root_fd()
         try:
-            return any(
-                intent.opportunity_id == opportunity_id
-                for intent, _result, _envelope in states.values()
-            )
+            return opportunity_id in self._validated_opportunity_ids(root_fd)
+        finally:
+            os.close(root_fd)
+
+    def _validated_opportunity_ids(self, root_fd: int) -> set[str]:
+        """Verify the call journal once, under the caller's output-root lock."""
+
+        descriptor = self._open(root_fd)
+        try:
+            states = self._lock_and_read_states(descriptor, fcntl.LOCK_SH)
+            return {intent.opportunity_id for intent, _, _ in states.values()}
         finally:
             os.close(descriptor)
-            os.close(root_fd)
