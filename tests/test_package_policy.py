@@ -231,10 +231,10 @@ _APPROVED_SOURCE_HASHES = {
         "2c8708e587ec6804d9c15736661a265c5b441cc3ce83b0b152e15f5a2fcf6739"
     ),
     "src/jev_trading_lab/polymarket/ai.py": (
-        "eae325e131fac2ebfe0f6ff3f10d4b2d576e746f98b6c4cbcda143133abc358a"
+        "7cb45ce8d80d8c0c071aaa1d4cd9be44e1c9d1c8697897a25a454a2d5b55125a"
     ),
     "src/jev_trading_lab/polymarket/call_journal.py": (
-        "2549671b75b53b50cb9773e1466b2686e91f919bb092074974335703a1a720d3"
+        "a8bb2e7eba2d6e17b07fc1b814e6fefa2441de2ae926c3d36cffefabef2073c7"
     ),
     "src/jev_trading_lab/polymarket/client.py": (
         "991f9ad38d426992335d102556adeac4b57eec33b60d6e4604485c9ea687ac2d"
@@ -243,7 +243,7 @@ _APPROVED_SOURCE_HASHES = {
         "cadd87042c9293c2fd97d0017f532b06500d2afd23b07a9bd16c5e7bceef2b8d"
     ),
     "src/jev_trading_lab/polymarket/models.py": (
-        "4aa32a806efa5f6e8a02c1db7d62f93fa9a57c34ec89728384613367affd8ed7"
+        "1ad0a149ab8d5d324afa9d121b0f6a84368344892581c84f7491a0c0f19f5c94"
     ),
     "src/jev_trading_lab/polymarket/operations.py": (
         "c811e6ffa55d1af946c5bd114ffe555d697356c93618629be386e7c92a9e0709"
@@ -261,10 +261,10 @@ _APPROVED_SOURCE_HASHES = {
         "f17e8c6cef480cf1926b04999fe3097079bb473cbb32a188a335cd89e287003e"
     ),
     "src/jev_trading_lab/polymarket/pipeline.py": (
-        "7fbc0b511fe6f2089646b36b19315feee9b802390ca2be256195a410566747e8"
+        "fce853276f5f361fdc8f5ec0e931846e49881187496b4bab583d0242cf3ab80f"
     ),
     "src/jev_trading_lab/polymarket/store.py": (
-        "adda4928c837ed680b4788d642594d9c1a4ef3e2865cecae551d32f6212ad7ce"
+        "ff644c15a4465ee88664d862d12697b9c8b957d62cf55fdd399f246b7446092f"
     ),
     "src/jev_trading_lab/stocks/__init__.py": (
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
@@ -341,10 +341,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "3ff42ced17a251f2927a3d04db040b2811b4030b10f9fcf9c17efad06eeadc54"
+    "f16e3bb5c5c744004cc6703d51a90c03f900ed3dd65b66581a938729085e256c"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "f2f0b66da61974f8f9ef7e47fbb6a72297c1ef3b934ab10555cbb79a88f1148a"
+    "16e34403de54f4b0b50397a9389c6285ac19286eac68ec39a352686e040c4850"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",

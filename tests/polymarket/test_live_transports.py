@@ -68,12 +68,17 @@ def test_openai_live_transport_posts_exact_route_and_computes_usage_cost(
     assert "openai-test-secret" not in repr(response)
 
 
+@pytest.mark.parametrize(("output_rate", "expected"), [("42000", 15), ("0", 13)])
 def test_typesafe_live_transport_posts_exact_route_and_computes_usage_cost(
     monkeypatch: pytest.MonkeyPatch,
+    output_rate: str,
+    expected: int,
 ) -> None:
     monkeypatch.setenv("TYPESAFE_API_KEY", "typesafe-test-secret")
     monkeypatch.setenv("TYPESAFE_INPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS", "42000")
-    monkeypatch.setenv("TYPESAFE_OUTPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS", "42000")
+    monkeypatch.setenv(
+        "TYPESAFE_OUTPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS", output_rate
+    )
     network = Network(
         {"model": JEV_MODEL_ID, "usage": {"input_tokens": 300, "output_tokens": 40}}
     )
@@ -86,7 +91,7 @@ def test_typesafe_live_transport_posts_exact_route_and_computes_usage_cost(
     assert request.headers["Content-Type"] == "application/json"
     assert request.headers["Authorization"] == "Bearer typesafe-test-secret"
     assert response.sensitive_values == (b"typesafe-test-secret",)
-    assert response.billed_cost_microdollars == 15
+    assert response.billed_cost_microdollars == expected
 
 
 @pytest.mark.parametrize(

@@ -37,7 +37,9 @@ from jev_trading_lab.polymarket.ai import (
     AdapterFailure,
     JevSuccess,
     OpenAISuccess,
+    is_bounded_openai_request,
     is_canonical_failure_message,
+    validate_bounded_openai_response,
 )
 from jev_trading_lab.polymarket.models import StrictModel, load_strict_json
 from jev_trading_lab.polymarket.operations import JournalRecovery
@@ -263,7 +265,11 @@ def adapter_from_outcome(
     """Strictly reconstruct one previously journaled adapter result."""
 
     from jev_trading_lab.polymarket.ai import CostOverflowEvidence
-    from jev_trading_lab.polymarket.models import JevDecision, ResearchBrief
+    from jev_trading_lab.polymarket.models import (
+        JevDecision,
+        OpenAIResponse,
+        ResearchBrief,
+    )
 
     try:
         request = base64.b64decode(value["request_b64"], validate=True)
@@ -282,6 +288,12 @@ def adapter_from_outcome(
                 retrieved,
                 value["billed_cost_microdollars"],
             )
+            if is_bounded_openai_request(load_strict_json(request)):
+                validate_bounded_openai_response(
+                    OpenAIResponse.model_validate(
+                        load_strict_json(result.response_bytes)
+                    )
+                )
             if not _valid_adapter_metadata(
                 response_sha256=hashlib.sha256(result.response_bytes).hexdigest(),
                 response_byte_length=len(result.response_bytes),
@@ -671,23 +683,29 @@ class ProviderCallJournal:
             os.close(descriptor)
             os.close(root_fd)
 
-    def opportunity_ids_created_at(self, created_at: datetime) -> tuple[str, ...]:
-        """Return deterministic durable opportunities begun at one exact slot."""
+    def opportunity_slots(self) -> dict[str, datetime]:
+        """Return the original slots from OpenAI intents, not later Jev timestamps."""
 
         root_fd, descriptor, states = self._locked_states(fcntl.LOCK_SH)
         try:
-            return tuple(
-                sorted(
-                    {
-                        intent.opportunity_id
-                        for intent, _result, _envelope in states.values()
-                        if intent.created_at == created_at
-                    }
-                )
-            )
+            return {
+                intent.opportunity_id: intent.created_at.astimezone(UTC)
+                for intent, _result, _envelope in states.values()
+                if intent.provider == "openai"
+            }
         finally:
             os.close(descriptor)
             os.close(root_fd)
+
+    def opportunity_ids_created_at(self, created_at: datetime) -> tuple[str, ...]:
+        """Return deterministic durable opportunities begun at one exact slot."""
+        return tuple(
+            sorted(
+                key
+                for key, slot in self.opportunity_slots().items()
+                if slot == created_at
+            )
+        )
 
     def pending_opportunity_ids_created_at(
         self, created_at: datetime

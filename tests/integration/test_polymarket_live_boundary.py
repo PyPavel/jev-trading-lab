@@ -154,14 +154,14 @@ class ModelTransport:
         self.cost = cost
         self.requests: list[bytes] = []
 
-    def __call__(self, request: bytes) -> TransportResponse:
-        self.requests.append(request)
+    def __call__(self, request_bytes: bytes) -> TransportResponse:
+        self.requests.append(request_bytes)
         return TransportResponse(
             status_code=503 if self.fail else 200,
             headers={"content-type": "application/json"},
             raw_bytes=b'{"error":"unavailable"}' if self.fail else self.raw,
             retrieved_at=NOW
-            + timedelta(seconds=1 if "openai" in request.decode() else 2),
+            + timedelta(seconds=1 if "openai" in request_bytes.decode() else 2),
             billed_cost_microdollars=self.cost,
         )
 
@@ -2006,6 +2006,7 @@ def test_finding_3_runtime_config_is_a_content_addressed_replay_bound_stage(
         },
         "models": {"jev": "jev-1.13.0", "openai": "gpt-5-2025-08-07"},
         "gamma_contract": "description-rules-v1",
+        "jev_confidence": "distribution-v2",
         "policy_version": "polymarket-feasibility-v1",
         "rates_microdollars_per_million_tokens": {
             "OPENAI_CACHED_INPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS": None,
@@ -3035,6 +3036,54 @@ def test_same_slot_restart_with_fresh_retrieval_times_never_repeats_provider_cal
     assert replay.result.opportunity_id == summary["opportunity_id"]
 
 
+@pytest.mark.parametrize("refreshed_book", [0, 1])
+def test_same_slot_reuses_frozen_books_after_repeated_interruption(
+    tmp_path: Path,
+    refreshed_book: int,
+) -> None:
+    def interrupt_at(boundary: str) -> Any:
+        def crash(event: str) -> None:
+            if event == boundary:
+                raise RuntimeError(boundary)
+
+        return crash
+
+    openai = ModelTransport("openai", _market_sha())
+    jev = ModelTransport("jev")
+    with pytest.raises(RuntimeError, match="jev_result_frozen"):
+        _observe(
+            tmp_path,
+            openai=openai,
+            jev=jev,
+            event_sink=interrupt_at("jev_result_frozen"),
+        )
+
+    # Price/history changes do not change the frozen OpenAI request.
+    def refreshed_public() -> PublicNetwork:
+        public = PublicNetwork()
+        public.books[refreshed_book]["bids"][0]["size"] = "6000"
+        return public
+
+    prior_envelopes = _journal(tmp_path)
+    with pytest.raises(RuntimeError, match="decision_frozen"):
+        _observe(
+            tmp_path,
+            public=refreshed_public(),
+            openai=openai,
+            jev=jev,
+            event_sink=interrupt_at("decision_frozen"),
+        )
+    assert {row["observation_id"] for row in _journal(tmp_path)} == {
+        row["observation_id"] for row in prior_envelopes
+    }
+    (summary,) = _observe(tmp_path, public=refreshed_public(), openai=openai, jev=jev)
+    replay = load_observation(tmp_path, str(summary["observation_id"]))
+    for kind in ("precheck_book", "causal_history"):
+        first = next(row for row in prior_envelopes if row["kind"] == kind)
+        assert replay.envelopes[kind].sha256 == first["sha256"]
+    assert len(openai.requests) == len(jev.requests) == 1
+
+
 def test_same_slot_changed_evidence_after_jev_intent_never_calls_provider_again(
     tmp_path: Path,
 ) -> None:
@@ -3099,6 +3148,317 @@ def test_provider_failpoints_recover_without_repeating_completed_or_unknown_call
         assert summary["ai"]["model_cost_microdollars"] is None
     replay = load_observation(tmp_path, summary["observation_id"])
     assert replay.result.model_dump(mode="json") == _single_result(tmp_path)
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_jev_confidence_contract_survives_observation_replay(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, legacy: bool
+) -> None:
+    from jev_trading_lab.polymarket import pipeline
+
+    if legacy:
+        config = json.loads(pipeline._runtime_config_bytes())
+        del config["jev_confidence"]
+        monkeypatch.setattr(
+            pipeline, "_runtime_config_bytes", lambda: canonical_json_bytes(config)
+        )
+    market = _market()
+    jev = ModelTransport("jev")
+    response = json.loads(jev.raw)
+    response["answers"]["action"].update(
+        choice="BUY_YES",
+        probabilities={"BUY_YES": 0.733333, "BUY_NO": 0.125, "ABSTAIN": 0.141667},
+        confidence=0.5999994999999999 if legacy else 0.60,
+    )
+    jev.raw = json.dumps(response, separators=(",", ":"), allow_nan=False).encode()
+    (summary,) = observe_markets(
+        limit=1,
+        output_dir=tmp_path,
+        client=PolymarketClient(PublicNetwork(market)),
+        openai_transport=ModelTransport("openai", _market_sha(market)),
+        jev_transport=jev,
+        now=NOW,
+    )
+    replay = load_observation(tmp_path, str(summary["observation_id"]))
+    assert json.loads(replay.artifacts["jev_decision"])["confidence_micros"] == (
+        599_999 if legacy else 600_000
+    )
+
+
+@pytest.mark.parametrize("prechecks_cross_minute", [False, True])
+def test_recovery_keeps_original_slot_when_provider_chain_crosses_minute(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, prechecks_cross_minute: bool
+) -> None:
+    from dataclasses import replace
+
+    from jev_trading_lab.polymarket import store
+
+    public = PublicNetwork()
+    if prechecks_cross_minute:
+        public.books = [_book(59), _book(60), _book(63)]
+
+    class LateModel(ModelTransport):
+        def __init__(
+            self, provider: str, second: int, evidence_hash: str | None = None
+        ) -> None:
+            super().__init__(provider, evidence_hash)
+            self.second = second
+
+        def __call__(self, request_bytes: bytes) -> TransportResponse:
+            result = super().__call__(request_bytes)
+            return replace(result, retrieved_at=NOW + timedelta(seconds=self.second))
+
+    if not prechecks_cross_minute:
+        public.books[-1] = _book(62)
+    openai = LateModel("openai", 60 + prechecks_cross_minute, _market_sha())
+    jev = LateModel("jev", 61 + prechecks_cross_minute)
+    append = store._append_lines
+    lost: list[dict[str, Any]] = []
+
+    def crash(fd: int, lines: list[bytes], *, label: str) -> None:
+        if label == "result journal":
+            lost.extend(json.loads(line) for line in lines)
+            raise RuntimeError("before result append")
+        append(fd, lines, label=label)
+
+    def observe(public: PublicNetwork, slot: datetime) -> list[dict[str, Any]]:
+        return observe_markets(
+            limit=1,
+            output_dir=tmp_path,
+            client=PolymarketClient(public),
+            openai_transport=openai,
+            jev_transport=jev,
+            now=slot,
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_append_lines", crash)
+        with pytest.raises(RuntimeError, match="before result append"):
+            observe(public, NOW)
+    (terminal,) = lost
+    original_id = terminal["observation_id"]
+
+    class OfflineAfterRecovery(PublicNetwork):
+        def __call__(self, request: HttpRequest) -> HttpResponse:
+            assert "gamma-api" in request.url
+            assert load_observation(tmp_path, original_id).result.slot_at == NOW
+            raise OSError("offline after recovery")
+
+    next_slot = NOW + timedelta(minutes=1)
+    new = observe(OfflineAfterRecovery(), next_slot)
+    assert all(row["observation_id"] != original_id for row in new)
+    assert load_observation(tmp_path, original_id).result.slot_at == NOW
+    assert ProviderCallJournal(tmp_path).opportunity_ids_created_at(next_slot) == ()
+    assert len(openai.requests) == len(jev.requests) == 1
+    replay_old = observe(PublicNetwork(), NOW)
+    assert [row["observation_id"] for row in replay_old] == [original_id]
+    assert observe(OfflineAfterRecovery(), next_slot) == new
+    assert len(openai.requests) == len(jev.requests) == 1
+
+
+@pytest.mark.parametrize("next_minute", [False, True])
+@pytest.mark.parametrize("jev_failure", [False, True])
+def test_recovery_finalizes_frozen_execution_without_rebilling(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    jev_failure: bool,
+    next_minute: bool,
+) -> None:
+    from jev_trading_lab.polymarket import store
+
+    market = _market()
+    first_public = PublicNetwork(market)
+    openai = ModelTransport("openai", _market_sha(market))
+    jev = ModelTransport("jev")
+    if jev_failure:
+        jev.raw = b"{}"
+    append = store._append_lines
+    missing_terminal: list[dict[str, Any]] = []
+
+    def crash(fd: int, lines: list[bytes], *, label: str) -> None:
+        if label == "result journal":
+            missing_terminal.extend(json.loads(line) for line in lines)
+            raise RuntimeError("before result append")
+        append(fd, lines, label=label)
+
+    def observe(
+        public: PublicNetwork, events: list[str], now: datetime = NOW
+    ) -> list[dict[str, Any]]:
+        return observe_markets(
+            limit=1,
+            output_dir=tmp_path,
+            client=PolymarketClient(public),
+            openai_transport=openai,
+            jev_transport=jev,
+            now=now,
+            event_sink=events.append,
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_append_lines", crash)
+        patch.setenv("TYPESAFE_OUTPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS", "42000")
+        with pytest.raises(RuntimeError, match="before result append"):
+            observe(first_public, [])
+    (lost,) = missing_terminal
+    assert (tmp_path / "results.jsonl").read_bytes() == b""
+    before = (tmp_path / "artifacts.jsonl").read_bytes()
+    assert (
+        len({json.loads(line)["observation_id"] for line in before.splitlines()}) == 2
+    )
+
+    monkeypatch.setenv("TYPESAFE_OUTPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS", "0")
+    events: list[str] = []
+    if next_minute:
+
+        class OfflineAfterRecovery(PublicNetwork):
+            def __call__(self, request: HttpRequest) -> HttpResponse:
+                assert "gamma-api" in request.url
+                assert (
+                    load_observation(tmp_path, lost["observation_id"]).result.slot_at
+                    == NOW
+                )
+                raise OSError("offline after recovery")
+
+        (new_slot,) = observe(
+            OfflineAfterRecovery(market), events, NOW + timedelta(minutes=1)
+        )
+        assert new_slot["observation_id"] != lost["observation_id"]
+        assert (tmp_path / "artifacts.jsonl").read_bytes().startswith(before)
+    else:
+        (replayed,) = observe(PublicNetwork(market), events)
+        assert replayed["observation_id"] == lost["observation_id"]
+        assert (tmp_path / "artifacts.jsonl").read_bytes() == before
+    assert "execution_book_requested" not in events
+    assert len(openai.requests) == len(jev.requests) == 1
+    recovered = load_observation(tmp_path, lost["observation_id"])
+    assert recovered.result.model_dump(mode="json", exclude={"observed_at"}) == {
+        k: v for k, v in lost.items() if k != "observed_at"
+    }
+    assert (
+        json.loads(recovered.artifacts["runtime_config"])[
+            "rates_microdollars_per_million_tokens"
+        ]["TYPESAFE_OUTPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS"]
+        == 42000
+    )
+    assert (
+        observe(PublicNetwork(market), [])[0]["observation_id"]
+        == lost["observation_id"]
+    )
+    assert (
+        len((tmp_path / "results.jsonl").read_bytes().splitlines()) == 1 + next_minute
+    )
+
+
+@pytest.mark.parametrize(
+    "detached", [{"market": "unrelated"}, {"asset_id": "unrelated"}]
+)
+def test_recovery_rejects_hash_consistent_detached_execution_book(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, detached: dict[str, str]
+) -> None:
+    from jev_trading_lab.polymarket import store
+    from jev_trading_lab.polymarket.client import reconstruct_book_snapshot
+
+    market = _market()
+    client = PolymarketClient(PublicNetwork(market))
+    body = _book(3) | detached
+    raw = json.dumps(body, separators=(",", ":")).encode()
+    at = NOW + timedelta(seconds=3)
+    book = reconstruct_book_snapshot(
+        raw, market_id=str(market["id"]), response_retrieved_at=at
+    )
+    monkeypatch.setattr(client, "execution_book", lambda *_a, **_kw: (raw, book))
+    openai = ModelTransport("openai", _market_sha(market))
+    jev = ModelTransport("jev")
+    append = store._append_lines
+
+    def crash(fd: int, lines: list[bytes], *, label: str) -> None:
+        if label == "result journal":
+            raise RuntimeError("before result append")
+        append(fd, lines, label=label)
+
+    def observe(now: datetime) -> None:
+        observe_markets(
+            limit=1,
+            output_dir=tmp_path,
+            client=client,
+            openai_transport=openai,
+            jev_transport=jev,
+            now=now,
+        )
+
+    with monkeypatch.context() as patch:
+        # Simulate an older writer that persisted a detached book and crashed.
+        patch.setattr(store, "_append_lines", crash)
+        patch.setattr(
+            store,
+            "_reconstruct_frozen_book",
+            lambda _kind, raw, _typed, *, market_id, retrieved_at: (
+                reconstruct_book_snapshot(
+                    raw,
+                    market_id=market_id,
+                    response_retrieved_at=retrieved_at,
+                )
+            ),
+        )
+        with pytest.raises(RuntimeError, match="before result append"):
+            observe(NOW)
+    with pytest.raises(StoreCorruptError):
+        observe(NOW + timedelta(minutes=1))
+    assert len(openai.requests) == len(jev.requests) == 1
+    assert (tmp_path / "results.jsonl").read_bytes() == b""
+
+
+def test_recovery_prices_remaining_jev_call_at_frozen_rate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from jev_trading_lab.polymarket import pipeline
+
+    input_rate = "TYPESAFE_INPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS"
+    output_rate = "TYPESAFE_OUTPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS"
+    monkeypatch.setenv("TYPESAFE_API_KEY", "fixture-typesafe-secret")
+    monkeypatch.setenv(input_rate, "0")
+    monkeypatch.setenv(output_rate, "1000000")
+    market = _market()
+    openai = ModelTransport("openai", _market_sha(market))
+    jev_body = json.loads(ModelTransport("jev").raw)
+    wire = ScriptedProvider(_wire(jev_body), NOW + timedelta(seconds=2))
+    monkeypatch.setattr(
+        pipeline,
+        "live_jev_transport",
+        lambda **kwargs: live_jev_transport(network=wire, **kwargs),
+    )
+
+    def observe(**kwargs: Any) -> dict[str, Any]:
+        return observe_markets(
+            limit=1,
+            output_dir=tmp_path,
+            client=PolymarketClient(PublicNetwork(market)),
+            openai_transport=openai,
+            now=NOW,
+            **kwargs,
+        )[0]
+
+    def crash(event: str) -> None:
+        if event == "openai_result_frozen":
+            raise RuntimeError("after OpenAI")
+
+    with pytest.raises(RuntimeError, match="after OpenAI"):
+        observe(event_sink=crash)
+    assert not wire.requests
+    monkeypatch.setenv(output_rate, "0")
+    summary = observe()
+    assert len(openai.requests) == len(wire.requests) == 1
+    replay = load_observation(tmp_path, summary["observation_id"])
+    assert (
+        replay.result.ai.model_cost_microdollars
+        == openai.cost + jev_body["usage"]["output_tokens"]
+    )
+    assert (
+        json.loads(replay.artifacts["runtime_config"])[
+            "rates_microdollars_per_million_tokens"
+        ][output_rate]
+        == 1000000
+    )
 
 
 _CONCURRENT_CHILD = r"""

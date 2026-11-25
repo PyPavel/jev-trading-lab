@@ -48,8 +48,10 @@ from jev_trading_lab.polymarket.ai import (
     build_jev_request,
     build_openai_request,
     has_canonical_failure_response,
+    is_bounded_openai_request,
     is_canonical_failure_message,
     is_cost_overflow_consistent,
+    validate_bounded_openai_response,
 )
 from jev_trading_lab.polymarket.client import (
     CLOB_ENDPOINT,
@@ -759,6 +761,7 @@ class RuntimeConfigArtifact(StrictModel):
     gamma_contract: Literal["separate-rules-v1", "description-rules-v1"] = (
         "separate-rules-v1"
     )
+    jev_confidence: Literal["provider-v1", "distribution-v2"] = "provider-v1"
     rates_microdollars_per_million_tokens: dict[str, RateValue | None]
 
     @model_validator(mode="after")
@@ -2008,19 +2011,53 @@ def _reconstruct_orphan(kind: ArtifactKind, payload: bytes) -> TypedArtifact:
     return value
 
 
+def _reconstruct_frozen_book(
+    kind: ArtifactKind,
+    payload: bytes,
+    typed: dict[str, TypedArtifact],
+    *,
+    market_id: str,
+    retrieved_at: datetime,
+) -> BookSnapshot:
+    if kind is ArtifactKind.EXECUTION_BOOK:
+        gamma = typed.get(ArtifactKind.RAW_GAMMA)
+        if not isinstance(gamma, Mapping):
+            raise ValueError("execution book lacks frozen Gamma identity")
+        gamma_market, condition_id, yes_token_id, _ = gamma_clob_identity(gamma)
+        if gamma_market != market_id:
+            raise ValueError(
+                "execution book does not belong to the frozen Gamma market"
+            )
+        book = load_strict_json(payload)
+        if (
+            not isinstance(book, Mapping)
+            or book.get("market") not in (condition_id, market_id)
+            or book.get("asset_id") != yes_token_id
+        ):
+            raise ValueError(
+                "execution book does not belong to the frozen Gamma market"
+            )
+    return reconstruct_book_snapshot(
+        payload, market_id=market_id, response_retrieved_at=retrieved_at
+    )
+
+
 def _reconstruct(
     kind: ArtifactKind,
     payload: bytes,
     result: ObservationResult | FixtureIdentity,
+    typed: dict[str, TypedArtifact],
     *,
     retrieved_at: datetime,
 ) -> TypedArtifact:
     try:
         if kind in {ArtifactKind.PRECHECK_BOOK, ArtifactKind.EXECUTION_BOOK}:
-            return reconstruct_book_snapshot(
+            return _reconstruct_frozen_book(
+                kind,
                 payload,
+                typed,
                 market_id=result.market_id,
-                response_retrieved_at=retrieved_at,
+                retrieved_at=retrieved_at,
             )
         return _reconstruct_orphan(kind, payload)
     except (TypeError, ValueError) as error:
@@ -2614,8 +2651,13 @@ def _validate_reconstructed_path(
         isinstance(evidence, EvidencePacket)
         and openai_request is not None
         and not changed_input_failure
-        and openai_request
-        != load_strict_json(build_openai_request(evidence, OPENAI_MODEL_ID))
+        and all(
+            openai_request
+            != load_strict_json(
+                build_openai_request(evidence, OPENAI_MODEL_ID, bounded_live=mode)
+            )
+            for mode in (False, True)
+        )
     ):
         fail("OpenAI request does not match evidence")
 
@@ -2643,6 +2685,13 @@ def _validate_reconstructed_path(
     if openai_response is not None and not isinstance(openai_response, OpenAIResponse):
         fail("OpenAI success artifact type is invalid")
         return
+    if isinstance(openai_response, OpenAIResponse) and is_bounded_openai_request(
+        openai_request
+    ):
+        try:
+            validate_bounded_openai_response(openai_response)
+        except ValueError as error:
+            fail(str(error))
     if isinstance(brief, ResearchBrief):
         if (
             isinstance(evidence, EvidencePacket)
@@ -2707,7 +2756,16 @@ def _validate_reconstructed_path(
         fail("Jev success artifact type is invalid")
         return
     if isinstance(decision, JevDecision) and isinstance(jev_response, JevResponse):
-        if jev_response_decision(jev_response) != decision:
+        try:
+            mapped = jev_response_decision(
+                jev_response,
+                normalize_confidence=isinstance(config, RuntimeConfigArtifact)
+                and config.jev_confidence == "distribution-v2",
+            )
+        except ValueError:
+            fail("Jev response does not match decision")
+            return
+        if mapped != decision:
             fail("Jev response does not match decision")
         if result is not None and (
             result.ai.disposition != "COST_OVERFLOW"
@@ -2940,7 +2998,7 @@ def _prepare(
         if envelope.predecessor_stage_sha256 != predecessor:
             raise ValueError("artifact predecessor chain is invalid")
         typed[kind.value] = _reconstruct(
-            kind, artifact.payload, result, retrieved_at=envelope.retrieved_at
+            kind, artifact.payload, result, typed, retrieved_at=envelope.retrieved_at
         )
         envelopes.append(envelope)
         predecessor = _canonical_stage_hash(envelope)
@@ -3041,10 +3099,12 @@ def _validate_journals_locked(
                     evidence = typed.get(ArtifactKind.SANITIZED_EVIDENCE)
                     if not isinstance(evidence, EvidencePacket):
                         raise ValueError("book reconstruction requires frozen evidence")
-                    typed[kind.value] = reconstruct_book_snapshot(
+                    typed[kind.value] = _reconstruct_frozen_book(
+                        kind,
                         payload,
+                        typed,
                         market_id=evidence.market_id,
-                        response_retrieved_at=envelope.retrieved_at,
+                        retrieved_at=envelope.retrieved_at,
                     )
                 else:
                     typed[kind.value] = _reconstruct_orphan(kind, payload)
@@ -3101,7 +3161,7 @@ def _verify_replay_locked(
             payload = store.read_verified(envelope.blob_ref())
             _screen_artifact(kind, payload, forbidden_secret_values)
             typed[kind.value] = _reconstruct(
-                kind, payload, result, retrieved_at=envelope.retrieved_at
+                kind, payload, result, typed, retrieved_at=envelope.retrieved_at
             )
         except StoreSecurityError:
             raise
@@ -3168,6 +3228,7 @@ def freeze_observation_artifacts(
             kind,
             artifact.payload,
             verified_identity,
+            typed,
             retrieved_at=envelope.retrieved_at,
         )
         envelopes.append(envelope)
@@ -3377,19 +3438,90 @@ def load_existing_terminal(
         os.close(root_fd)
 
 
+def _matches_execution_prefix(
+    store: BlobStore,
+    provisional: list[ArtifactEnvelope],
+    final: list[ArtifactEnvelope],
+) -> bool:
+    if len(final) != len(provisional) + 1:
+        return False
+    for earlier, later in zip(provisional, final[:-1], strict=True):
+        if (earlier.kind, earlier.source_uri_label, earlier.retrieved_at) != (
+            later.kind,
+            later.source_uri_label,
+            later.retrieved_at,
+        ):
+            return False
+        if earlier.kind == ArtifactKind.DECISION_FROZEN:
+            first = DecisionFrozenArtifact.model_validate_json(
+                store.read_verified(earlier.blob_ref())
+            )
+            second = DecisionFrozenArtifact.model_validate_json(
+                store.read_verified(later.blob_ref())
+            )
+            if (
+                first.model_copy(update={"observation_id": second.observation_id})
+                != second
+            ):
+                return False
+        elif earlier.sha256 != later.sha256:
+            return False
+    return True
+
+
 def load_frozen_artifacts_for_opportunity(
     output_dir: str | os.PathLike[str], opportunity_id: str
-) -> dict[str, bytes] | None:
-    """Return one validated incomplete artifact prefix for restart recovery."""
-
+) -> dict[str, ArtifactToFreeze] | None:
+    """Return the validated prefix or its already-frozen final execution chain."""
     if (
         type(opportunity_id) is not str
         or re.fullmatch(r"[0-9a-f]{64}", opportunity_id) is None
     ):
         raise ValueError("opportunity ID must be a lowercase SHA-256")
+    return _load_frozen_chains(output_dir, {opportunity_id}).get(opportunity_id)
+
+
+def load_prior_frozen_executions(
+    output_dir: str | os.PathLike[str], opportunity_ids: set[str]
+) -> dict[str, dict[str, ArtifactToFreeze]]:
+    """Find complete unjournaled execution chains for the requested opportunities."""
+    return _load_frozen_chains(output_dir, opportunity_ids, execution_only=True)
+
+
+def _select_frozen_chain(
+    store: BlobStore, grouped: dict[str, list[ArtifactEnvelope]]
+) -> list[ArtifactEnvelope]:
+    if len(grouped) == 1:
+        return next(iter(grouped.values()))
+    final = [
+        chain
+        for chain in grouped.values()
+        if chain[-1].kind == ArtifactKind.EXECUTION_BOOK
+    ]
+    provisional = [
+        chain
+        for chain in grouped.values()
+        if chain[-1].kind == ArtifactKind.DECISION_FROZEN
+    ]
+    if (
+        len(grouped) == 2
+        and len(final) == 1
+        and len(provisional) == 1
+        and _matches_execution_prefix(store, provisional[0], final[0])
+    ):
+        return final[0]
+    raise StoreCorruptError("opportunity has conflicting incomplete observations")
+
+
+def _load_frozen_chains(
+    output_dir: str | os.PathLike[str],
+    wanted: set[str],
+    *,
+    execution_only: bool = False,
+) -> dict[str, dict[str, ArtifactToFreeze]]:
     output = Path(output_dir)
-    if not output.exists():
-        return None
+    if not wanted or not output.exists():
+        return {}
     root_fd = _open_output(output)
     try:
         with BlobStore(output.absolute() / "blobs") as store:
@@ -3405,23 +3537,38 @@ def load_frozen_artifacts_for_opportunity(
                     envelopes = _parse_envelopes(
                         _read_journal(artifacts_fd, label="artifact journal")
                     )
+                    if execution_only:
+                        wanted = {
+                            item.opportunity_id
+                            for item in envelopes
+                            if item.kind == ArtifactKind.EXECUTION_BOOK
+                            and item.opportunity_id in wanted
+                            and item.observation_id not in results
+                        }
+                        if not wanted:
+                            return {}
                     _validate_journals_locked(store, results, envelopes)
-                    selected = [
-                        envelope
-                        for envelope in envelopes
-                        if envelope.opportunity_id == opportunity_id
-                        and envelope.observation_id not in results
-                    ]
-                    if not selected:
-                        return None
-                    observation_ids = {item.observation_id for item in selected}
-                    if len(observation_ids) != 1:
-                        raise StoreCorruptError(
-                            "opportunity has conflicting incomplete observations"
-                        )
+                    chains: dict[str, dict[str, list[ArtifactEnvelope]]] = {}
+                    for item in envelopes:
+                        if (
+                            item.opportunity_id in wanted
+                            and item.observation_id not in results
+                        ):
+                            chains.setdefault(item.opportunity_id, {}).setdefault(
+                                item.observation_id, []
+                            ).append(item)
                     return {
-                        item.kind: store.read_verified(item.blob_ref())
-                        for item in selected
+                        key: {
+                            item.kind: ArtifactToFreeze(
+                                item.kind,
+                                store.read_verified(item.blob_ref()),
+                                item.source_uri_label,
+                                item.retrieved_at,
+                                item.predecessor_stage_sha256,
+                            )
+                            for item in _select_frozen_chain(store, grouped)
+                        }
+                        for key, grouped in chains.items()
                     }
                 finally:
                     os.close(artifacts_fd)
@@ -3431,22 +3578,23 @@ def load_frozen_artifacts_for_opportunity(
         os.close(root_fd)
 
 
-def load_existing_terminal_for_inputs(
+def load_existing_terminal_for_opportunity(
     output_dir: str | os.PathLike[str],
     *,
     opportunity_id: str,
-    evidence_sha256: str,
     forbidden_secret_values: tuple[bytes, ...] = (),
 ) -> ObservationReplay | None:
-    """Return the first verified non-rejection terminal for one frozen opportunity.
+    """Return the verified terminal for the market and slot, ignoring public refreshes.
 
-    An observe pass calls this under its global lock, before any provider request, so
-    an identical input that already reached a terminal record is never billed twice.
+    The caller holds the observation lock. A newer public snapshot does not start a
+    second billed observation in the same opportunity.
     """
 
-    for value in (opportunity_id, evidence_sha256):
-        if type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None:
-            raise ValueError("opportunity and evidence IDs must be lowercase SHA-256")
+    if (
+        type(opportunity_id) is not str
+        or re.fullmatch(r"[0-9a-f]{64}", opportunity_id) is None
+    ):
+        raise ValueError("opportunity ID must be a lowercase SHA-256")
     output = Path(output_dir)
     root_fd = _open_output(output)
     try:
@@ -3471,7 +3619,6 @@ def load_existing_terminal_for_inputs(
                             replay
                             for replay in replays.values()
                             if replay.result.opportunity_id == opportunity_id
-                            and replay.result.evidence_sha256 == evidence_sha256
                             and replay.result.ai.disposition != "INELIGIBLE"
                         ),
                         None,
@@ -3589,7 +3736,7 @@ def load_completed_slot(
     assert isinstance(ids, list)
     replays = tuple(load_observation(output, value) for value in ids)
     if any(
-        replay.result.cutoff_at.replace(second=0, microsecond=0) != cutoff
+        replay.result.slot_at != cutoff
         or replay.result.policy_version != policy_version
         for replay in replays
     ):
@@ -3809,10 +3956,7 @@ def _validate_recovery_cut(output: Path, prefixes: Mapping[JournalKind, bytes]) 
                 raise StoreCorruptError("completed slot observation binding is invalid")
             result = found[0]
             if (
-                result.cutoff_at.replace(second=0, microsecond=0)
-                .isoformat()
-                .replace("+00:00", "Z")
-                != slot["cutoff_at"]
+                result.slot_at.isoformat().replace("+00:00", "Z") != slot["cutoff_at"]
                 or result.policy_version != slot["policy_version"]
             ):
                 raise StoreCorruptError("completed slot observation binding is invalid")
@@ -4140,7 +4284,9 @@ def record_completed_slot(
     if any(re.fullmatch(r"[0-9a-f]{64}", value) is None for value in observation_ids):
         raise ValueError("completed slot observation ID is invalid")
     for value in observation_ids:
-        load_observation(output_dir, value)
+        result = load_observation(output_dir, value).result
+        if result.slot_at != cutoff or result.policy_version != policy_version:
+            raise StoreCorruptError("completed slot observation binding is invalid")
     line = canonical_json_bytes(
         {
             "cutoff_at": cutoff.isoformat().replace("+00:00", "Z"),

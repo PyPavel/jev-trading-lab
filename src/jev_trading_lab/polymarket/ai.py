@@ -403,7 +403,7 @@ def _env_rate(name: str) -> int:
     if not value.isascii() or not value.isdecimal():
         raise ValueError("provider configuration is incomplete")
     rate = int(value)
-    if not 0 < rate <= _RATE_MAX:
+    if not 0 <= rate <= _RATE_MAX:
         raise ValueError("provider configuration is incomplete")
     return rate
 
@@ -475,27 +475,39 @@ def _usage_cost(
 
 
 def _live_transport(
-    *, provider: Literal["openai", "jev"], network: LiveNetwork
+    *,
+    provider: Literal["openai", "jev"],
+    network: LiveNetwork,
+    frozen_rates: tuple[int | None, ...] | None = None,
 ) -> Transport:
     endpoint = OPENAI_ENDPOINT if provider == "openai" else JEV_ENDPOINT
 
     def send(request_bytes: bytes) -> TransportResponse:
         if type(request_bytes) is not bytes or len(request_bytes) > 1024 * 1024:
             raise ValueError("provider request is outside byte bounds")
-        rates: tuple[int, ...]
+        names: tuple[str, ...]
         if provider == "openai":
             secret = _env_secret("OPENAI_API_KEY")
-            rates = (
-                _env_rate("OPENAI_INPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS"),
-                _env_rate("OPENAI_CACHED_INPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS"),
-                _env_rate("OPENAI_OUTPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS"),
+            names = (
+                "OPENAI_INPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS",
+                "OPENAI_CACHED_INPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS",
+                "OPENAI_OUTPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS",
             )
         else:
             secret = _env_secret("TYPESAFE_API_KEY")
-            rates = (
-                _env_rate("TYPESAFE_INPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS"),
-                _env_rate("TYPESAFE_OUTPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS"),
+            names = (
+                "TYPESAFE_INPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS",
+                "TYPESAFE_OUTPUT_COST_MICRODOLLARS_PER_MILLION_TOKENS",
             )
+        if frozen_rates is None:
+            rates = tuple(_env_rate(name) for name in names)
+        else:
+            if len(frozen_rates) != len(names) or any(
+                type(rate) is not int or not 0 <= rate <= _RATE_MAX
+                for rate in frozen_rates
+            ):
+                raise ValueError("provider configuration is incomplete")
+            rates = tuple(rate for rate in frozen_rates if rate is not None)
         response = network(
             LiveHttpRequest(
                 method="POST",
@@ -532,16 +544,26 @@ def _live_transport(
     return send
 
 
-def live_openai_transport(*, network: LiveNetwork = _provider_network) -> Transport:
+def live_openai_transport(
+    *,
+    network: LiveNetwork = _provider_network,
+    frozen_rates: tuple[int | None, int | None, int | None] | None = None,
+) -> Transport:
     """Create the one-attempt Responses API transport; environment is read on send."""
 
-    return _live_transport(provider="openai", network=network)
+    return _live_transport(
+        provider="openai", network=network, frozen_rates=frozen_rates
+    )
 
 
-def live_jev_transport(*, network: LiveNetwork = _provider_network) -> Transport:
+def live_jev_transport(
+    *,
+    network: LiveNetwork = _provider_network,
+    frozen_rates: tuple[int | None, int | None] | None = None,
+) -> Transport:
     """Create one TypeSafe transport; environment is read only on send."""
 
-    return _live_transport(provider="jev", network=network)
+    return _live_transport(provider="jev", network=network, frozen_rates=frozen_rates)
 
 
 @dataclass(frozen=True, slots=True)
@@ -892,7 +914,9 @@ def _strict_research_schema() -> dict[str, object]:
     return schema
 
 
-def build_openai_request(evidence: EvidencePacket, model: str) -> bytes:
+def build_openai_request(
+    evidence: EvidencePacket, model: str, *, bounded_live: bool = False
+) -> bytes:
     """Build one canonical, tool-free Responses API request from evidence only."""
 
     if not isinstance(evidence, EvidencePacket):
@@ -908,7 +932,7 @@ def build_openai_request(evidence: EvidencePacket, model: str) -> bytes:
         + canonical_json_bytes(evidence_value).decode()
         + _OPENAI_DELIMITERS[1]
     )
-    request = {
+    request: dict[str, object] = {
         "input": evidence_input,
         "model": model,
         "text": {
@@ -920,6 +944,8 @@ def build_openai_request(evidence: EvidencePacket, model: str) -> bytes:
             }
         },
     }
+    if bounded_live:
+        request.update(reasoning={"effort": "minimal"}, store=False)
     _reject_forbidden_names(request, label="OpenAI request")
     return canonical_json_bytes(request)
 
@@ -1190,15 +1216,32 @@ def _parse_failure(
     )
 
 
+def is_bounded_openai_request(request: object) -> bool:
+    return isinstance(request, Mapping) and (
+        request.get("reasoning") == {"effort": "minimal"}
+        and request.get("store") is False
+    )
+
+
+def validate_bounded_openai_response(response: OpenAIResponse) -> None:
+    if response.store is True or (
+        response.reasoning is not None
+        and response.reasoning.effort not in (None, "minimal")
+    ):
+        raise ValueError("OpenAI response contradicts bounded request settings")
+
+
 def call_openai(
     evidence: EvidencePacket,
     model: str,
     transport: Callable[[bytes], TransportResponse],
+    *,
+    bounded_live: bool = False,
 ) -> OpenAIResult:
     """Perform exactly one OpenAI call and return a typed success or failure."""
 
     try:
-        request_bytes = build_openai_request(evidence, model)
+        request_bytes = build_openai_request(evidence, model, bounded_live=bounded_live)
     except Exception:
         return _failure(
             provider="openai",
@@ -1225,6 +1268,8 @@ def call_openai(
         )
     try:
         envelope = OpenAIResponse.model_validate(decoded)
+        if bounded_live:
+            validate_bounded_openai_response(envelope)
         if (
             envelope.status != "completed"
             or envelope.usage is None
@@ -1287,6 +1332,8 @@ def call_jev(
     evidence: EvidencePacket,
     model: str,
     transport: Callable[[bytes], TransportResponse],
+    *,
+    normalize_confidence: bool = False,
 ) -> JevResult:
     """Perform exactly one Jev call and return a typed success or failure."""
 
@@ -1318,7 +1365,9 @@ def call_jev(
         )
     try:
         envelope = JevResponse.model_validate(decoded)
-        decision = jev_response_decision(envelope)
+        decision = jev_response_decision(
+            envelope, normalize_confidence=normalize_confidence
+        )
     except (ValidationError, TypeError, ValueError, RecursionError):
         return _parse_failure(
             "jev", request_bytes, sent, "jev response violates the strict envelope"

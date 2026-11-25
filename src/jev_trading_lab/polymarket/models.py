@@ -212,11 +212,20 @@ class ResearchBrief(StrictModel):
         return self
 
 
+_ZeroInt = Annotated[int, Field(strict=True, ge=0, le=0)]
+
+
+class OpenAICacheWriteTokens(StrictModel):
+    ttl_12h_tokens: _ZeroInt
+    ttl_30m_tokens: _ZeroInt
+
+
 class OpenAIInputTokenDetails(StrictModel):
     """Raw Responses API input-token detail counts."""
 
     cache_write_tokens: NonNegativeInt
     cached_tokens: NonNegativeInt
+    cache_write_tokens_details: OpenAICacheWriteTokens | None = None
 
 
 class OpenAIOutputTokenDetails(StrictModel):
@@ -289,6 +298,8 @@ class OpenAIReasoningItem(StrictModel):
 
 
 class OpenAIReasoningConfig(StrictModel):
+    context: Annotated[str, StringConstraints(max_length=20_000)] | None = None
+    mode: Literal["standard"] | None = None
     effort: Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None = None
     summary: Literal["auto", "concise", "detailed"] | None = None
 
@@ -348,11 +359,50 @@ OpenAIPromptCacheDiagnostics = Annotated[
 ]
 
 
+class OpenAIBilling(StrictModel):
+    payer: Literal["developer"]
+
+
+class OpenAIImageConfig(StrictModel):
+    context_compression: Literal["disabled"]
+
+
+class OpenAIImageTokenDetails(StrictModel):
+    image_tokens: _ZeroInt
+    text_tokens: _ZeroInt
+
+
+class OpenAIImageUsage(StrictModel):
+    input_tokens: _ZeroInt
+    output_tokens: _ZeroInt
+    total_tokens: _ZeroInt
+    input_tokens_details: OpenAIImageTokenDetails
+    output_tokens_details: OpenAIImageTokenDetails
+
+
+class OpenAIWebUsage(StrictModel):
+    num_requests: _ZeroInt
+
+
+class OpenAIToolUsage(StrictModel):
+    image_gen: OpenAIImageUsage
+    web_search: OpenAIWebUsage
+
+
 class OpenAIResponse(StrictModel):
     """Reviewed closed-world OpenAI Responses API envelope."""
 
     id: NonEmptyStr
     access_programs: OpenAIAccessPrograms | None = None
+    billing: OpenAIBilling | None = None
+    frequency_penalty: Annotated[float, Field(strict=True, ge=0.0, le=0.0)] | None = (
+        None
+    )
+    image: OpenAIImageConfig | None = None
+    input_transformations: Annotated[list[Any], Field(max_length=0)] | None = None
+    presence_penalty: Annotated[float, Field(strict=True, ge=0.0, le=0.0)] | None = None
+    store: bool | None = None
+    tool_usage: OpenAIToolUsage | None = None
     object: Literal["response"]
     created_at: UnixNumber
     model: Literal["gpt-5-2025-08-07"]
@@ -489,6 +539,17 @@ class JevChoiceAnswer(StrictModel):
     probabilities: dict[str, Probability]
     confidence: Probability
 
+    def matches_legacy_confidence(self) -> bool:
+        count = len(self.probabilities)
+        maximum = max(self.probabilities.values())
+        expected = _clamp_probability((count * maximum - 1) / (count - 1))
+        return abs(self.confidence - expected) <= 1e-9
+
+    def distribution_confidence(self) -> Decimal:
+        count = len(self.probabilities)
+        maximum = Decimal(str(max(self.probabilities.values())))
+        return max(Decimal(0), (count * maximum - 1) / (count - 1))
+
     @model_validator(mode="after")
     def require_action_distribution(self) -> Self:
         if (
@@ -502,9 +563,13 @@ class JevChoiceAnswer(StrictModel):
         winners = [key for key, value in self.probabilities.items() if value == maximum]
         if len(winners) != 1 or self.choice != winners[0]:
             raise ValueError("action choice must be the unique distribution maximum")
-        count = len(self.probabilities)
-        expected_confidence = _clamp_probability((count * maximum - 1) / (count - 1))
-        if abs(self.confidence - expected_confidence) > 1e-9:
+        expected = self.distribution_confidence()
+        reported = Decimal(str(self.confidence))
+        error = abs(reported - expected)
+        # TypeSafe also emits nearest hundredths; either tie direction is valid.
+        if not self.matches_legacy_confidence() and (
+            reported != reported.quantize(Decimal("0.01")) or error > Decimal("0.005")
+        ):
             raise ValueError(
                 "choice confidence must match the official distribution formula"
             )
@@ -535,12 +600,14 @@ class JevResponse(StrictModel):
 JEV_RATIONALE = "Derived from Jev typed answers; no free-form rationale provided."
 
 
-def jev_response_decision(response: JevResponse) -> JevDecision:
+def jev_response_decision(
+    response: JevResponse, *, normalize_confidence: bool = False
+) -> JevDecision:
     """Map exact typed answers to the persisted bounded decision."""
 
     from decimal import ROUND_HALF_UP
 
-    def micros(value: float) -> int:
+    def micros(value: float | Decimal) -> int:
         return int(
             (Decimal(str(value)) * MICROS_PER_UNIT).quantize(
                 Decimal("1"), rounding=ROUND_HALF_UP
@@ -548,12 +615,20 @@ def jev_response_decision(response: JevResponse) -> JevDecision:
         )
 
     answers = response.answers
+    action = answers.action
+    if not normalize_confidence and not action.matches_legacy_confidence():
+        raise ValueError(
+            "choice confidence must match the official distribution formula"
+        )
+    confidence = (
+        action.distribution_confidence() if normalize_confidence else action.confidence
+    )
     return JevDecision(
         p_yes_micros=micros(answers.p_yes.score),
         action=answers.action.choice,
         # Action confidence controls whether the selected action is trustworthy;
         # the separately named score remains setup-confidence diagnostic output.
-        confidence_micros=micros(answers.action.confidence),
+        confidence_micros=micros(confidence),
         sufficiency_micros=micros(answers.evidence_sufficient.noul),
         ambiguity_micros=micros(answers.materially_ambiguous.noul),
         rationale=JEV_RATIONALE,

@@ -32,6 +32,7 @@ from jev_trading_lab.polymarket.ai import (
     build_openai_request,
     call_jev,
     call_openai,
+    is_bounded_openai_request,
     live_jev_transport,
     live_openai_transport,
 )
@@ -104,9 +105,10 @@ from jev_trading_lab.polymarket.store import (
     freeze_observation_artifacts,
     load_completed_slot,
     load_existing_terminal,
-    load_existing_terminal_for_inputs,
+    load_existing_terminal_for_opportunity,
     load_frozen_artifacts_for_opportunity,
     load_observation,
+    load_prior_frozen_executions,
     observation_lock,
     record_completed_slot,
     record_observation,
@@ -876,7 +878,10 @@ def _live_result(
         policy_version=identity.policy_version,
         slot_at=identity.slot_at,
         cutoff_at=identity.cutoff_at,
-        observed_at=max(datetime.now(UTC), execution_book.retrieved_at),
+        observed_at=max(
+            datetime.now(UTC),
+            execution_book.response_retrieved_at or execution_book.retrieved_at,
+        ),
         evidence_sha256=identity.evidence_sha256,
         execution_book_sha256=execution_book.source_sha256,
         research_brief_sha256=research_brief_sha256,
@@ -934,6 +939,7 @@ def _runtime_config_bytes() -> bytes:
         },
         "models": {"jev": JEV_MODEL_ID, "openai": OPENAI_MODEL_ID},
         "gamma_contract": "description-rules-v1",
+        "jev_confidence": "distribution-v2",
         "policy_version": POLICY_VERSION,
         "rates_microdollars_per_million_tokens": rates,
     }
@@ -1498,12 +1504,23 @@ def _observe_markets(
     config = _runtime_config_bytes()
     with nullcontext() if _lock_held else observation_lock(output_dir):
         slot = observation_slot(now or datetime.now(UTC))
+        journal = ProviderCallJournal(output_dir)
+        prior_slots = {
+            key: original
+            for key, original in journal.opportunity_slots().items()
+            if original < slot
+        }
+        for key, artifacts in load_prior_frozen_executions(
+            output_dir, set(prior_slots)
+        ).items():
+            _recover_frozen_execution(
+                output_dir, artifacts, slot=prior_slots[key], opportunity_id=key
+            )
         completed = load_completed_slot(
             output_dir, cutoff=slot, policy_version=POLICY_VERSION, limit=limit
         )
         if completed is not None:
             completed_opportunities = {item.result.opportunity_id for item in completed}
-            journal = ProviderCallJournal(output_dir)
             pending = [
                 opportunity_id
                 for opportunity_id in journal.opportunity_ids_created_at(slot)
@@ -1575,12 +1592,30 @@ def _frozen_candidate_for_opportunity(
 ) -> MarketCandidate | None:
     """Recover one started same-slot opportunity from its durable frozen inputs."""
 
-    frozen = load_frozen_artifacts_for_opportunity(output_dir, opportunity_id)
-    if frozen is None:
+    artifacts = load_frozen_artifacts_for_opportunity(output_dir, opportunity_id)
+    if artifacts is None:
         return None
     intent = ProviderCallJournal(output_dir).lookup(opportunity_id, "openai")
     if intent is None:
         return None
+    candidate = _candidate_from_artifacts(artifacts, slot=slot, market_id=market_id)
+    if (
+        _identity(candidate, candidate.precheck_book.source_sha256).opportunity_id
+        != opportunity_id
+    ):
+        raise ValueError(
+            "frozen observation does not match its original opportunity slot"
+        )
+    return candidate
+
+
+def _candidate_from_artifacts(
+    artifacts: dict[str, ArtifactToFreeze],
+    *,
+    slot: datetime,
+    market_id: str | None = None,
+) -> MarketCandidate:
+    frozen = {kind: item.payload for kind, item in artifacts.items()}
     required = {
         "raw_gamma",
         "sanitized_evidence",
@@ -1639,78 +1674,62 @@ def _frozen_candidate_for_opportunity(
     )
 
 
-def _frozen_candidate(
-    candidate: MarketCandidate,
-    openai_request: bytes,
-    frozen_artifacts: dict[str, bytes],
-) -> MarketCandidate:
-    """Rebind current public transport data to the original durable provider input."""
-
-    request = load_strict_json(openai_request)
-    if not isinstance(request, dict) or type(request.get("input")) is not str:
-        raise ValueError("frozen OpenAI request is invalid")
-    payload = request["input"]
-    opening, closing = "<evidence>", "</evidence>"
-    if not payload.startswith(opening) or not payload.endswith(closing):
-        raise ValueError("frozen OpenAI evidence is invalid")
-    evidence = type(candidate.evidence).model_validate_json(
-        payload[len(opening) : -len(closing)]
+def _recover_frozen_execution(
+    output_dir: str | os.PathLike[str],
+    artifacts: dict[str, ArtifactToFreeze],
+    *,
+    slot: datetime,
+    opportunity_id: str,
+) -> Summary:
+    cutoff = artifacts["runtime_config"].retrieved_at
+    candidate = _candidate_from_artifacts(artifacts, slot=slot)
+    if candidate.evidence.cutoff_at != cutoff:
+        raise ValueError("frozen evidence does not match execution cutoff")
+    execution = artifacts["execution_book"]
+    book = reconstruct_book_snapshot(
+        execution.payload,
+        market_id=candidate.market_id,
+        response_retrieved_at=execution.retrieved_at,
     )
-    raw_gamma = frozen_artifacts.get("raw_gamma")
-    precheck_raw = frozen_artifacts.get("precheck_book_raw")
-    precheck_http = frozen_artifacts.get("precheck_book_http")
-    history_raw = frozen_artifacts.get("causal_history")
+    identity = _identity(candidate, book.source_sha256)
+    barrier = DecisionFrozenArtifact.model_validate_json(
+        artifacts["decision_frozen"].payload
+    )
+    config = RuntimeConfigArtifact.model_validate_json(
+        artifacts["runtime_config"].payload
+    )
     if (
-        raw_gamma is None
-        or precheck_raw is None
-        or precheck_http is None
-        or history_raw is None
+        identity.observation_id != barrier.observation_id
+        or identity.opportunity_id != barrier.opportunity_id
+        or identity.opportunity_id != opportunity_id
+        or identity.policy_version != config.policy_version
+        or barrier.openai_cost_microdollars is None
+        or barrier.jev_cost_microdollars is None
     ):
-        raise ValueError("frozen observation inputs are incomplete")
-    raw_gamma_value = load_strict_json(raw_gamma)
-    history = load_strict_json(history_raw)
-    if not isinstance(raw_gamma_value, dict) or not isinstance(history, dict):
-        raise ValueError("frozen observation inputs are invalid")
-    market_id, condition_id, yes_token_id, no_token_id = gamma_clob_identity(
-        raw_gamma_value
+        raise ValueError("frozen execution identity or costs are invalid")
+    cost = _sum_model_cost(
+        barrier.openai_cost_microdollars, barrier.jev_cost_microdollars
     )
-    if evidence.market_id != market_id:
-        raise ValueError("frozen observation inputs are invalid")
-    raw_books = [
-        base64.b64decode(value, validate=True) for value in history["raw_books_b64"]
-    ]
-    retrieved = [_dt(value) for value in history["response_retrieved_at"]]
-    books = tuple(
-        reconstruct_book_snapshot(raw, market_id=market_id, response_retrieved_at=at)
-        for raw, at in zip(raw_books, retrieved, strict=True)
+    if cost is None:
+        raise ValueError("frozen execution costs overflow")
+    decision = artifacts.get("jev_decision")
+    brief = artifacts.get("research_brief")
+    result = _live_result(
+        identity,
+        candidate,
+        book,
+        decision=JevDecision.model_validate_json(decision.payload)
+        if decision
+        else None,
+        research_brief_sha256=hashlib.sha256(brief.payload).hexdigest()
+        if brief
+        else "0" * 64,
+        decision_sha256=barrier.jev_decision_sha256 or "0" * 64,
+        model_cost=cost,
     )
-    http = PrecheckHttpArtifact.model_validate_json(precheck_http)
-    attempt = PrecheckAttempt(
-        token_id=http.request_token_id,
-        attempted_at=http.attempted_at,
-        status_code=http.status_code,
-        content_type=http.content_type,
-        retrieved_at=http.retrieved_at,
-        body=precheck_raw,
-        truncated=http.response_truncated,
-        transport_reason=http.transport_reason,
-    )
-    return MarketCandidate(
-        market_id=market_id,
-        condition_id=condition_id,
-        yes_token_id=yes_token_id,
-        no_token_id=no_token_id,
-        slot_at=candidate.slot_at,
-        raw_gamma_bytes=raw_gamma,
-        raw_gamma_sha256=evidence.source_sha256,
-        evidence=evidence,
-        precheck_book_bytes=precheck_raw,
-        precheck_book=books[0],
-        precheck_attempt=attempt,
-        precheck_history_bytes=(raw_books[0], raw_books[1]),
-        precheck_history=(books[0], books[1]),
-        precheck_attempts=(attempt, attempt),
-    )
+    record_observation(output_dir, result, artifacts.values())
+    replay = load_observation(output_dir, result.observation_id)
+    return _summary(replay.result, replay.envelopes)
 
 
 def _observe_locked(
@@ -1727,8 +1746,6 @@ def _observe_locked(
 ) -> list[Summary]:
     cutoff = observation_slot(now or datetime.now(UTC))
     public = client or PolymarketClient(SecureHttpTransport())
-    openai_sender = openai_transport or live_openai_transport()
-    jev_sender = jev_transport or live_jev_transport()
     call_journal = ProviderCallJournal(output_dir)
     recovered: list[MarketCandidate] = list(recovered_only or ())
     if recovered_only is None:
@@ -1772,6 +1789,7 @@ def _observe_locked(
         provisional = _identity(candidate, candidate.precheck_book.source_sha256)
         call_journal = ProviderCallJournal(output_dir)
         input_changed = False
+        bounded_live = openai_transport is None
         prior_openai = call_journal.lookup(provisional.opportunity_id, "openai")
         if prior_openai is not None:
             frozen_request = (
@@ -1781,35 +1799,70 @@ def _observe_locked(
                     prior_openai["outcome"]["request_b64"], validate=True
                 )
             )
-            if frozen_request != build_openai_request(
-                candidate.evidence, OPENAI_MODEL_ID
-            ):
-                input_changed = True
-                frozen_artifacts = load_frozen_artifacts_for_opportunity(
-                    output_dir, provisional.opportunity_id
-                )
-                if frozen_artifacts is None:
-                    raise ValueError(
-                        "durable provider intent lacks frozen observation input"
-                    )
-                candidate = _frozen_candidate(
-                    candidate, frozen_request, frozen_artifacts
-                )
-                provisional = _identity(
-                    candidate, candidate.precheck_book.source_sha256
-                )
-        existing = load_existing_terminal_for_inputs(
-            output_dir,
-            opportunity_id=provisional.opportunity_id,
-            evidence_sha256=candidate.evidence.source_sha256,
+            bounded_live = is_bounded_openai_request(load_strict_json(frozen_request))
+            input_changed = frozen_request != build_openai_request(
+                candidate.evidence, OPENAI_MODEL_ID, bounded_live=bounded_live
+            )
+        else:
+            frozen_request = None
+        existing = load_existing_terminal_for_opportunity(
+            output_dir, opportunity_id=provisional.opportunity_id
         )
         if existing is not None:
             summaries.append(_summary(existing.result, existing.envelopes))
             continue
-        base = _precheck_values(candidate, config)
+        frozen_artifacts = load_frozen_artifacts_for_opportunity(
+            output_dir, provisional.opportunity_id
+        )
+        if frozen_artifacts is None and frozen_request is not None:
+            raise ValueError("durable provider intent lacks frozen observation input")
+        if frozen_artifacts is not None:
+            candidate = _candidate_from_artifacts(
+                frozen_artifacts, slot=candidate.slot_at, market_id=candidate.market_id
+            )
+            frozen_identity = _identity(
+                candidate, candidate.precheck_book.source_sha256
+            )
+            if frozen_identity.opportunity_id != provisional.opportunity_id:
+                raise ValueError(
+                    "frozen observation does not match the requested opportunity"
+                )
+            provisional = frozen_identity
+            if frozen_request is not None and frozen_request != build_openai_request(
+                candidate.evidence, OPENAI_MODEL_ID, bounded_live=bounded_live
+            ):
+                raise ValueError(
+                    "durable OpenAI request does not match frozen observation input"
+                )
+            if "execution_book" in frozen_artifacts:
+                summaries.append(
+                    _recover_frozen_execution(
+                        output_dir,
+                        frozen_artifacts,
+                        slot=cutoff,
+                        opportunity_id=provisional.opportunity_id,
+                    )
+                )
+                continue
+        observation_config = (
+            config
+            if frozen_artifacts is None
+            else frozen_artifacts["runtime_config"].payload
+        )
+        frozen_config = RuntimeConfigArtifact.model_validate_json(observation_config)
+        openai_sender = openai_transport or live_openai_transport(
+            frozen_rates=frozen_config.provider_rates("openai")
+        )
+        jev_input, _, jev_output = frozen_config.provider_rates("jev")
+        jev_sender = jev_transport or live_jev_transport(
+            frozen_rates=(jev_input, jev_output)
+        )
+        base = _precheck_values(candidate, observation_config)
         freeze_observation_artifacts(output_dir, provisional, _chain(provisional, base))
         call_journal = ProviderCallJournal(output_dir)
-        openai_request = build_openai_request(candidate.evidence, OPENAI_MODEL_ID)
+        openai_request = build_openai_request(
+            candidate.evidence, OPENAI_MODEL_ID, bounded_live=bounded_live
+        )
         openai = _journaled_provider_call(
             journal=call_journal,
             provider="openai",
@@ -1817,7 +1870,10 @@ def _observe_locked(
             request_bytes=openai_request,
             created_at=cutoff,
             invoke=lambda: call_openai(
-                candidate.evidence, OPENAI_MODEL_ID, openai_sender
+                candidate.evidence,
+                OPENAI_MODEL_ID,
+                openai_sender,
+                bounded_live=bounded_live,
             ),
             event_sink=event_sink,
         )
@@ -1826,9 +1882,7 @@ def _observe_locked(
         if isinstance(openai, OpenAISuccess):
             openai_success = openai
             frozen_openai_request = load_strict_json(openai.request_bytes)
-            current_openai_request = load_strict_json(
-                build_openai_request(candidate.evidence, OPENAI_MODEL_ID)
-            )
+            current_openai_request = load_strict_json(openai_request)
             if frozen_openai_request != current_openai_request:
                 openai = AdapterFailure(
                     provider="openai",
@@ -1881,6 +1935,8 @@ def _observe_locked(
                             candidate.evidence,
                             JEV_MODEL_ID,
                             jev_sender,
+                            normalize_confidence=frozen_config.jev_confidence
+                            == "distribution-v2",
                         ),
                         event_sink=event_sink,
                     )
@@ -1896,7 +1952,12 @@ def _observe_locked(
             else cutoff,
         )
         provisional_values, _, _, _, provisional_cost = _live_artifacts(
-            provisional, candidate, openai, jev, config=config, frozen_at=frozen_at
+            provisional,
+            candidate,
+            openai,
+            jev,
+            config=observation_config,
+            frozen_at=frozen_at,
         )
         freeze_observation_artifacts(
             output_dir, provisional, _chain(provisional, provisional_values)
@@ -1905,7 +1966,12 @@ def _observe_locked(
             event_sink("decision_frozen")
         if provisional_cost is None:
             values, decision, brief_hash, decision_hash, _ = _live_artifacts(
-                provisional, candidate, openai, jev, config=config, frozen_at=frozen_at
+                provisional,
+                candidate,
+                openai,
+                jev,
+                config=observation_config,
+                frozen_at=frozen_at,
             )
             summaries.append(
                 _finish_book_unavailable(
@@ -1960,7 +2026,12 @@ def _observe_locked(
             }:
                 reason = "BOOK_UNAVAILABLE"
             values, decision, brief_hash, decision_hash, model_cost = _live_artifacts(
-                provisional, candidate, openai, jev, config=config, frozen_at=frozen_at
+                provisional,
+                candidate,
+                openai,
+                jev,
+                config=observation_config,
+                frozen_at=frozen_at,
             )
             summaries.append(
                 _finish_book_unavailable(
@@ -1981,7 +2052,12 @@ def _observe_locked(
             continue
         final = _identity(candidate, execution_book.source_sha256)
         values, decision, brief_hash, decision_hash, model_cost = _live_artifacts(
-            final, candidate, openai, jev, config=config, frozen_at=frozen_at
+            final,
+            candidate,
+            openai,
+            jev,
+            config=observation_config,
+            frozen_at=frozen_at,
         )
         values.append(
             (

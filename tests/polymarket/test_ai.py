@@ -250,6 +250,16 @@ def test_openai_request_uses_responses_text_format_and_frozen_input(
     )
 
 
+def test_bounded_live_request_preserves_frozen_evidence(
+    evidence: EvidencePacket,
+) -> None:
+    legacy = load_strict_json(build_openai_request(evidence, OPENAI_MODEL_ID))
+    live = load_strict_json(
+        build_openai_request(evidence, OPENAI_MODEL_ID, bounded_live=True)
+    )
+    assert live == {**legacy, "reasoning": {"effort": "minimal"}, "store": False}
+
+
 def test_openai_raw_responses_fixture_maps_one_output_text_to_brief(
     cycle: dict[str, Any], evidence: EvidencePacket, brief: ResearchBrief
 ) -> None:
@@ -344,6 +354,106 @@ def test_jev_fixture_confidences_use_official_provider_formulas(
             )
             assert isinstance(result, AdapterFailure)
             assert result.code == "PARSE_ERROR"
+
+
+@pytest.mark.parametrize(
+    ("confidence", "accepted"),
+    [(0.32, True), (0.33, True), (0.31, False), (0.34, False), (0.321, False)],
+)
+def test_jev_action_confidence_allows_only_wire_rounding(
+    cycle: dict[str, Any],
+    evidence: EvidencePacket,
+    brief: ResearchBrief,
+    confidence: float,
+    accepted: bool,
+) -> None:
+    response = _jev_body(cycle)
+    response["answers"]["action"].update(
+        choice="ABSTAIN",
+        probabilities={"BUY_YES": 0.25, "BUY_NO": 0.2, "ABSTAIN": 0.55},
+        confidence=confidence,
+    )
+    result = call_jev(
+        brief,
+        evidence,
+        JEV_MODEL_ID,
+        FixtureTransport(_wire_json(response)),
+        normalize_confidence=True,
+    )
+    if accepted:
+        assert isinstance(result, JevSuccess)
+        assert result.decision.confidence_micros == 325_000
+    else:
+        assert isinstance(result, AdapterFailure) and result.code == "PARSE_ERROR"
+
+
+@pytest.mark.parametrize(
+    ("maximum", "reported", "expected"),
+    [(0.341033, 0.011549499, 11549), (0.333334, 1.0010000000287555e-06, 1)],
+)
+def test_jev_legacy_confidence_preserves_persisted_micros(
+    cycle: dict[str, Any],
+    evidence: EvidencePacket,
+    brief: ResearchBrief,
+    maximum: float,
+    reported: float,
+    expected: int,
+) -> None:
+    response = _jev_body(cycle)
+    other = (1 - maximum) / 2
+    response["answers"]["action"].update(
+        choice="BUY_YES",
+        probabilities={"BUY_YES": maximum, "BUY_NO": other, "ABSTAIN": other},
+        confidence=reported,
+    )
+    result = call_jev(
+        brief,
+        evidence,
+        JEV_MODEL_ID,
+        FixtureTransport(_wire_json(response)),
+        normalize_confidence=False,
+    )
+    assert isinstance(result, JevSuccess)
+    assert result.decision.confidence_micros == expected
+
+
+@pytest.mark.parametrize(
+    ("maximum", "reported", "expected"),
+    [
+        (0.731, 0.5965, 596_500),
+        (0.731, 0.60, 596_500),
+        (0.733333, 0.5999994999999999, 600_000),
+        (0.733333, 0.60, 600_000),
+    ],
+)
+def test_jev_action_confidence_is_independent_of_wire_precision(
+    cycle: dict[str, Any],
+    evidence: EvidencePacket,
+    brief: ResearchBrief,
+    maximum: float,
+    reported: float,
+    expected: int,
+) -> None:
+    response = _jev_body(cycle)
+    other = (1 - maximum) / 2
+    response["answers"]["action"].update(
+        choice="BUY_YES",
+        probabilities={"BUY_YES": maximum, "BUY_NO": other, "ABSTAIN": other},
+        confidence=reported,
+    )
+    result = call_jev(
+        brief,
+        evidence,
+        JEV_MODEL_ID,
+        FixtureTransport(_wire_json(response)),
+        normalize_confidence=True,
+    )
+    assert isinstance(result, JevSuccess)
+    assert result.decision.confidence_micros == expected
+    assert (
+        load_strict_json(result.response_bytes)["answers"]["action"]["confidence"]
+        == reported
+    )
 
 
 @pytest.mark.parametrize(
@@ -1215,7 +1325,7 @@ def test_openai_rejects_missing_required_cache_write_tokens(
     assert result.code == "PARSE_ERROR"
 
 
-@pytest.mark.parametrize("synthetic", ("store", "output_text"))
+@pytest.mark.parametrize("synthetic", ("output_text",))
 def test_openai_rejects_synthetic_sdk_only_response_fields(
     cycle: dict[str, Any], evidence: EvidencePacket, synthetic: str
 ) -> None:
@@ -1708,7 +1818,16 @@ def test_openai_response_covers_all_current_official_generated_fields() -> None:
         "user",
     }
 
-    assert official_fields == OpenAIResponse.model_fields.keys()
+    observed_additions = {
+        "billing",
+        "frequency_penalty",
+        "image",
+        "input_transformations",
+        "presence_penalty",
+        "store",
+        "tool_usage",
+    }
+    assert official_fields | observed_additions == OpenAIResponse.model_fields.keys()
 
 
 def test_openai_current_optional_envelope_fields_default_to_none() -> None:
@@ -1744,6 +1863,113 @@ def test_openai_semantically_scans_access_programs_for_credential_reflection(
 
     assert isinstance(result, AdapterFailure)
     assert result.code == "CREDENTIAL_REFLECTION"
+
+
+def test_openai_accepts_observed_no_tool_envelope(
+    cycle: dict[str, Any], evidence: EvidencePacket
+) -> None:
+    response = _official_openai_response(cycle)
+    response.update(
+        {
+            "billing": {"payer": "developer"},
+            "frequency_penalty": 0.0,
+            "image": {"context_compression": "disabled"},
+            "input_transformations": [],
+            "presence_penalty": 0.0,
+            "store": False,
+            "tool_usage": {
+                "image_gen": {
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "total_tokens": 0,
+                    "input_tokens_details": {"image_tokens": 0, "text_tokens": 0},
+                    "output_tokens_details": {"image_tokens": 0, "text_tokens": 0},
+                },
+                "web_search": {"num_requests": 0},
+            },
+        }
+    )
+    response["reasoning"] = {
+        "effort": "minimal",
+        "mode": "standard",
+        "context": "fixture",
+    }
+    response["usage"]["input_tokens_details"]["cache_write_tokens_details"] = {
+        "ttl_12h_tokens": 0,
+        "ttl_30m_tokens": 0,
+    }
+    assert isinstance(
+        call_openai(evidence, OPENAI_MODEL_ID, FixtureTransport(_wire_json(response))),
+        OpenAISuccess,
+    )
+    response["tool_usage"]["web_search"]["num_requests"] = 1
+    rejected = call_openai(
+        evidence, OPENAI_MODEL_ID, FixtureTransport(_wire_json(response))
+    )
+    assert isinstance(rejected, AdapterFailure) and rejected.code == "PARSE_ERROR"
+
+
+@pytest.mark.parametrize(
+    "contradiction", [{"store": True}, {"reasoning": {"effort": "high"}}]
+)
+def test_bounded_openai_rejects_contradictory_settings(
+    cycle: dict[str, Any], evidence: EvidencePacket, contradiction: dict[str, Any]
+) -> None:
+    response = _official_openai_response(cycle) | contradiction
+    result = call_openai(
+        evidence,
+        OPENAI_MODEL_ID,
+        FixtureTransport(_wire_json(response)),
+        bounded_live=True,
+    )
+    assert isinstance(result, AdapterFailure) and result.code == "PARSE_ERROR"
+
+
+def test_bounded_openai_journal_rejects_contradictory_success(
+    cycle: dict[str, Any], evidence: EvidencePacket
+) -> None:
+    from dataclasses import replace
+
+    from jev_trading_lab.polymarket.call_journal import (
+        adapter_from_outcome,
+        adapter_outcome,
+    )
+
+    response = _official_openai_response(cycle) | {"store": True}
+    legacy = call_openai(
+        evidence, OPENAI_MODEL_ID, FixtureTransport(_wire_json(response))
+    )
+    assert isinstance(legacy, OpenAISuccess)
+    assert adapter_from_outcome("openai", adapter_outcome(legacy)) == legacy
+    bounded = replace(
+        legacy,
+        request_bytes=build_openai_request(
+            evidence, OPENAI_MODEL_ID, bounded_live=True
+        ),
+    )
+    with pytest.raises(ValueError):
+        adapter_from_outcome("openai", adapter_outcome(bounded))
+
+
+@pytest.mark.parametrize("counter", [False, 0.0])
+def test_openai_rejects_non_integer_tool_usage(
+    cycle: dict[str, Any], evidence: EvidencePacket, counter: bool | float
+) -> None:
+    response = _official_openai_response(cycle)
+    response["tool_usage"] = {
+        "image_gen": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "input_tokens_details": {"image_tokens": 0, "text_tokens": 0},
+            "output_tokens_details": {"image_tokens": 0, "text_tokens": 0},
+        },
+        "web_search": {"num_requests": counter},
+    }
+    result = call_openai(
+        evidence, OPENAI_MODEL_ID, FixtureTransport(_wire_json(response))
+    )
+    assert isinstance(result, AdapterFailure) and result.code == "PARSE_ERROR"
 
 
 def test_openai_accepts_current_ultrafast_service_tier(
