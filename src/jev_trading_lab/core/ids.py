@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Mapping
 
 type CanonicalValue = (
-    None | bool | int | str | list[CanonicalValue] | dict[str, CanonicalValue]
+    None | bool | int | float | str | list[CanonicalValue] | dict[str, CanonicalValue]
 )
 
 
 def _canonical_value(value: object) -> CanonicalValue:
-    if type(value) is int:
+    if type(value) is int and not isinstance(value, bool):
         if not -(2**63) <= value <= 2**63 - 1:
             raise ValueError("canonical JSON integers must fit signed 64-bit range")
+        return value
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise ValueError("canonical JSON floats must be finite")
         return value
     if value is None or type(value) in {bool, str}:
         return value  # type: ignore[return-value]
@@ -28,7 +33,8 @@ def _canonical_value(value: object) -> CanonicalValue:
             normalized[key] = _canonical_value(item)
         return normalized
     raise TypeError(
-        "canonical JSON values must be null, bool, built-in int, str, list, or mapping"
+        "canonical JSON values must be null, bool, built-in int, finite float, "
+        "str, list, or mapping"
     )
 
 

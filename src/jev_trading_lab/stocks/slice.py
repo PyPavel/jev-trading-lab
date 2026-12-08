@@ -174,15 +174,42 @@ def _aware_utc(symbol: str, timestamp: object) -> datetime:
 
 
 def _freshness_reasons(ts_utc: datetime, now: datetime) -> list[str]:
+    # After the close, regularMarketTime stays at 16:00 ET. Do not also mark
+    # every evening and weekend run stale.
+    if not _inside_regular_session(now):
+        return ["outside_session"]
     age = (now - ts_utc).total_seconds()
     reasons: list[str] = []
     if age > _max_quote_age_s():
         reasons.append("stale")
     if age < -MAX_FUTURE_SKEW_S:
         reasons.append("future")
-    if not _inside_regular_session(now):
-        reasons.append("outside_session")
     return reasons
+
+
+def _age_seconds_or_none(timestamp: object, now: datetime) -> float | None:
+    if type(timestamp) is not str or not timestamp:
+        return None
+    text = timestamp[:-1] + "+00:00" if timestamp.endswith("Z") else timestamp
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return (now - parsed.astimezone(UTC)).total_seconds()
+
+
+def _quote_ages(
+    symbols: tuple[str, ...], quotes: list[SnapshotQuote], now: datetime
+) -> dict[str, float | None]:
+    found: dict[str, float | None] = {}
+    for quote in quotes:
+        symbol = quote.get("symbol")
+        if type(symbol) is not str:
+            continue
+        found[symbol] = _age_seconds_or_none(quote.get("timestamp"), now)
+    return {symbol: found.get(symbol) for symbol in symbols}
 
 
 def _microdollars(value: int | float) -> int:
@@ -1012,8 +1039,8 @@ def _write_metrics(path: Path, rows: list[dict[str, object]]) -> None:
     for reason, total in sorted(rejections.items()):
         lines.append(
             _metric(
-                "jev_stocks_stale_quote_rejections_total",
-                {"reason": reason},
+                "trader_quote_rejections_total",
+                {"venue": "stocks", "reason": reason},
                 total,
             )
         )
@@ -1163,6 +1190,7 @@ def _run(
     started_ns: int,
     source_mode: str,
     stages: list[Decision] | None = None,
+    quote_age_seconds: dict[str, float | None] | None = None,
 ) -> dict[str, object]:
     snapshot = canonical_json_bytes({"observed_at": observed_at, "quotes": quotes})
     digest = hashlib.sha256(snapshot).hexdigest()
@@ -1179,6 +1207,9 @@ def _run(
         )
         for arm, decision in decisions.items()
     ]
+    if quote_age_seconds is not None:
+        for row in rows:
+            row["quote_age_seconds"] = quote_age_seconds
     if stages is not None:
         ai_row = next(row for row in rows if row["arm"] == "ai")
         ai_row["provider_stages"] = [
@@ -1259,6 +1290,7 @@ def _market_data_failure_row(
     *,
     rejection_reasons: list[str] | None = None,
     terminal_status: str = "failed",
+    quote_age_seconds: dict[str, float | None] | None = None,
 ) -> dict[str, object]:
     row: dict[str, object] = {
         "schema_version": 1,
@@ -1281,6 +1313,8 @@ def _market_data_failure_row(
     }
     if rejection_reasons is not None:
         row["rejection_reasons"] = rejection_reasons
+    if quote_age_seconds is not None:
+        row["quote_age_seconds"] = quote_age_seconds
     return row
 
 
@@ -1292,6 +1326,7 @@ def _record_cycle_stop(
     *,
     terminal_status: str,
     rejection_reasons: list[str] | None = None,
+    quote_age_seconds: dict[str, float | None] | None = None,
 ) -> dict[str, object]:
     observed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     observation_id = (
@@ -1312,6 +1347,7 @@ def _record_cycle_stop(
             elapsed,
             rejection_reasons=rejection_reasons,
             terminal_status=terminal_status,
+            quote_age_seconds=quote_age_seconds,
         )
     ]
     result_path = output_dir / "results.jsonl"
@@ -1334,11 +1370,12 @@ def observe_public(symbols: str, output_dir: Path) -> dict[str, object]:
     selected = _symbols(symbols)
     quotes: list[SnapshotQuote] = []
     request_count = 0
+    now = _utc_now()
     try:
         for symbol in selected:
             request_count += 1
             quotes.append(_fetch_quote(symbol))
-        quotes = _validate_quotes(quotes, selected, clock=_utc_now)
+        quotes = _validate_quotes(quotes, selected, clock=lambda: now)
     except QuoteRejected as rejected:
         outside = "outside_session" in rejected.reasons
         return _record_cycle_stop(
@@ -1348,6 +1385,7 @@ def observe_public(symbols: str, output_dir: Path) -> dict[str, object]:
             output_dir,
             terminal_status="skipped" if outside else "failed",
             rejection_reasons=rejected.reasons,
+            quote_age_seconds=_quote_ages(selected, quotes, now),
         )
     except (OSError, ValueError, urllib.error.URLError):
         return _record_cycle_stop(
@@ -1367,4 +1405,5 @@ def observe_public(symbols: str, output_dir: Path) -> dict[str, object]:
         started,
         "live_public",
         stages,
+        _quote_ages(selected, quotes, now),
     )

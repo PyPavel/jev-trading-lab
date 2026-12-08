@@ -12,7 +12,15 @@ import pytest
 from jev_trading_lab.core.manifest import parse_manifest_bytes
 from jev_trading_lab.stocks import slice as stock_slice
 
-FIXTURE = Path(__file__).parents[1] / "fixtures/stocks/yahoo-aapl-2026-12-08.json"
+FIXTURE = (
+    Path(__file__).parents[1] / "fixtures/stocks/yahoo-aapl-chart-v8-2026-12-08.json"
+)
+# Synthetic: today's bar close is 100.0 while regularMarketPrice is 351.55.
+# The captured chart has both at 351.75, so it cannot prove the price source.
+SYNTHETIC = (
+    Path(__file__).parents[1]
+    / "fixtures/stocks/yahoo-aapl-synthetic-divergent-close.json"
+)
 EXAMPLE = Path(__file__).parents[2] / "config/phase1.example.json"
 CLOCK = datetime(2026, 12, 8, 16, 52, 40, tzinfo=UTC)
 LAST_TRADE = datetime(2026, 12, 8, 16, 52, 39, tzinfo=UTC)
@@ -76,34 +84,67 @@ def _snapshot(timestamp: datetime | None, *, symbol: str = "AAPL") -> dict[str, 
     }
 
 
+def _meta(payload: dict[str, object]) -> dict[str, object]:
+    chart = payload["chart"]
+    assert isinstance(chart, dict)
+    result = chart["result"]
+    assert isinstance(result, list)
+    item = result[0]
+    assert isinstance(item, dict)
+    meta = item["meta"]
+    assert isinstance(meta, dict)
+    return meta
+
+
 def test_recorded_aapl_uses_regular_market_price_and_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _install_chart(monkeypatch, _chart())
+    payload = _chart()
+    _install_chart(monkeypatch, payload)
+    meta = _meta(payload)
+    expected_ts = datetime.fromtimestamp(int(meta["regularMarketTime"]), UTC)
+
+    quote = stock_slice._fetch_quote("AAPL")
+
+    assert quote["price_micros"] == stock_slice._microdollars(
+        float(meta["regularMarketPrice"])
+    )
+    assert quote["timestamp"] == expected_ts.isoformat().replace("+00:00", "Z")
+    trade = stock_slice._last_trade_quote("AAPL", payload["chart"]["result"][0])
+    assert trade.ts_utc == expected_ts
+    assert trade.source == "yahoo_chart_v8.regularMarket"
+    assert trade.ts_utc != BAR_OPEN
+
+
+def test_synthetic_bar_close_is_not_the_quote_price(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Synthetic fixture: bar close 100.0, regularMarketPrice 351.55."""
+    payload = json.loads(SYNTHETIC.read_text())
+    assert isinstance(payload, dict)
+    _install_chart(monkeypatch, payload)
 
     quote = stock_slice._fetch_quote("AAPL")
 
     assert quote["price_micros"] == 351_550_000
-    assert quote["timestamp"] == "2026-12-08T16:52:39Z"
-    trade = stock_slice._last_trade_quote("AAPL", _chart()["chart"]["result"][0])
-    assert trade == stock_slice.Quote(
-        price=351_550_000,
-        ts_utc=LAST_TRADE,
-        source="yahoo_chart_v8.regularMarket",
-    )
-    assert trade.ts_utc != BAR_OPEN
+    assert quote["price_micros"] != 100_000_000
 
 
 def test_recorded_last_trade_passes_gate_at_observed_clock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _install_chart(monkeypatch, _chart())
+    payload = _chart()
+    _install_chart(monkeypatch, payload)
     quote = stock_slice._fetch_quote("AAPL")
+    meta = _meta(payload)
+    observed = datetime.fromtimestamp(int(meta["regularMarketTime"]), UTC) + timedelta(
+        seconds=1
+    )
 
-    validated = stock_slice._validate_quotes([quote], ("AAPL",), clock=lambda: CLOCK)
+    validated = stock_slice._validate_quotes([quote], ("AAPL",), clock=lambda: observed)
 
-    assert validated[0]["timestamp"] == "2026-12-08T16:52:39Z"
-    assert validated[0]["price_micros"] == 351_550_000
+    assert validated[0]["timestamp"] == quote["timestamp"]
+    assert validated[0]["price_micros"] == quote["price_micros"]
 
 
 @pytest.mark.parametrize("stamp", [None, 0])
@@ -237,11 +278,10 @@ def test_outside_session_blocks_a_fresh_quote() -> None:
 def test_off_session_stale_quote_reports_age_and_session() -> None:
     quote = _snapshot(BAR_OPEN)
 
-    with pytest.raises(ValueError, match="stale") as caught:
+    with pytest.raises(ValueError, match="outside_session") as caught:
         stock_slice._validate_quotes([quote], clock=lambda: AFTER_CLOSE)
 
-    message = str(caught.value)
-    assert "outside_session" in message
+    assert "stale" not in str(caught.value)
 
 
 def _rejecting_fetch(monkeypatch: pytest.MonkeyPatch, quote: dict[str, object]) -> None:
@@ -255,8 +295,6 @@ def test_rejection_counter_accumulates_across_runs(
     _rejecting_fetch(monkeypatch, _snapshot(CLOCK - timedelta(seconds=61)))
 
     stock_slice.observe_public("AAPL", tmp_path)
-    if hasattr(stock_slice, "_QUOTE_REJECTIONS"):
-        stock_slice._QUOTE_REJECTIONS.clear()
     stock_slice.observe_public("AAPL", tmp_path)
 
     prom = (tmp_path / "stocks.prom").read_text()
@@ -265,7 +303,7 @@ def test_rejection_counter_accumulates_across_runs(
         for line in (tmp_path / "results.jsonl").read_text().splitlines()
     ]
     assert [row["rejection_reasons"] for row in rows] == [["stale"], ["stale"]]
-    assert 'jev_stocks_stale_quote_rejections_total{reason="stale"} 2' in prom
+    assert 'trader_quote_rejections_total{venue="stocks",reason="stale"} 2' in prom
 
 
 def test_in_session_stale_quote_is_a_failure(
@@ -282,7 +320,7 @@ def test_in_session_stale_quote_is_a_failure(
     assert row["rejection_reasons"] == ["stale"]
     assert 'jev_stocks_failures_total{arm="cycle"} 1' in prom
     assert 'jev_stocks_cycle_status{status="failure"} 1' in prom
-    assert 'jev_stocks_stale_quote_rejections_total{reason="stale"} 1' in prom
+    assert 'trader_quote_rejections_total{venue="stocks",reason="stale"} 1' in prom
 
 
 def test_outside_session_is_skipped_and_not_a_failure(
@@ -305,7 +343,60 @@ def test_outside_session_is_skipped_and_not_a_failure(
     assert 'jev_stocks_failures_total{arm="cycle"} 0' in prom
     assert 'jev_stocks_cycle_status{status="skipped"} 1' in prom
     assert 'jev_stocks_cycle_status{status="failure"}' not in prom
-    assert 'jev_stocks_stale_quote_rejections_total{reason="outside_session"} 1' in prom
+    assert (
+        'trader_quote_rejections_total{venue="stocks",reason="outside_session"} 1'
+        in prom
+    )
+
+
+def test_closed_session_last_trade_is_outside_session_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """16:00 ET close print, clock 20:00 ET. Age is not also labeled stale."""
+    close = datetime(2026, 12, 8, 21, 0, tzinfo=UTC)
+    evening = datetime(2026, 12, 9, 1, 0, tzinfo=UTC)
+    monkeypatch.setattr(stock_slice, "_fetch_quote", lambda _symbol: _snapshot(close))
+    monkeypatch.setattr(stock_slice, "_utc_now", lambda: evening)
+
+    stock_slice.observe_public("AAPL", tmp_path)
+
+    row = json.loads((tmp_path / "results.jsonl").read_text().splitlines()[0])
+    prom = (tmp_path / "stocks.prom").read_text()
+    assert row["rejection_reasons"] == ["outside_session"]
+    assert 'reason="stale"' not in prom
+
+
+def test_quote_age_seconds_on_accepted_and_rejected_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fresh = tmp_path / "fresh"
+    rejected = tmp_path / "rejected"
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.setattr(stock_slice, "_utc_now", lambda: CLOCK)
+    monkeypatch.setattr(
+        stock_slice,
+        "_fetch_quote",
+        lambda _symbol: _snapshot(CLOCK - timedelta(milliseconds=1500)),
+    )
+
+    stock_slice.observe_public("AAPL", fresh)
+
+    fresh_rows = [
+        json.loads(line) for line in (fresh / "results.jsonl").read_text().splitlines()
+    ]
+    assert fresh_rows
+    assert all(row["quote_age_seconds"] == {"AAPL": 1.5} for row in fresh_rows)
+
+    monkeypatch.setattr(
+        stock_slice,
+        "_fetch_quote",
+        lambda _symbol: _snapshot(CLOCK) | {"timestamp": "not-a-timestamp"},
+    )
+    stock_slice.observe_public("AAPL", rejected)
+    rejected_row = json.loads((rejected / "results.jsonl").read_text().splitlines()[0])
+    assert rejected_row["quote_age_seconds"] == {"AAPL": None}
+    assert "quote_age_seconds" not in (rejected / "stocks.prom").read_text()
 
 
 def test_manifest_rejects_exchange_date_quote_semantics() -> None:
