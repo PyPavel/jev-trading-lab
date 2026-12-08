@@ -13,7 +13,7 @@ from typing import Any
 
 ROOT = Path(__file__).absolute().parent.parent
 SCRIPT = ROOT / "scripts/policy_preflight.py"
-EXPECTED_LOCK_HASH = "4535dbd779b3c903f57235bb5f3a5c5ce12e3bf13f1b8e01da0576f97df212ac"
+EXPECTED_LOCK_HASH = "310a9850924ca3aae7c37bfa25988f0cfc01db85d238e6da1f7357873cd516f8"
 PYPI_SOURCE = {"registry": "https://pypi.org/simple"}
 EXPECTED_SOURCE_DIRS = frozenset(
     {
@@ -30,7 +30,7 @@ EXPECTED_SOURCE_DIRS = frozenset(
 EXPECTED_CONFIG_DIRS = frozenset({"config"})
 EXPECTED_CONFIG_HASHES = {
     "config/phase1.example.json": (
-        "091c49428f15eb99fcea3a54b444b9fde929681e5ddfeaaadc4d4ebfa94438db"
+        "a00a946de70981b76ac3766218599f8f10b85833e1b53be00a3c2a0c6bd43f1b"
     )
 }
 EXPECTED_OPERATIONAL_HASHES = {
@@ -142,7 +142,7 @@ EXPECTED_SOURCE_HASHES = {
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
     "src/jev_trading_lab/stocks/calendar.py": (
-        "5b8e55eb1cbf55de40c8df5fb85e56a1976f3db8d6a75a13c57006a61b8b49ca"
+        "2ed012a93885d6928065fa4b859bac77159e24e1cf9fa2cb66a67cbc60131ae1"
     ),
     "src/jev_trading_lab/stocks/control.py": (
         "e944d619e5553bf22cc8d0b48cfbc2b6c3efa2616d3a9948c2435b81a24d5741"

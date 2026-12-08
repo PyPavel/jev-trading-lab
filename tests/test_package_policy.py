@@ -158,7 +158,7 @@ _APPROVED_SOURCE_DIRS = frozenset(
 _APPROVED_CONFIG_DIRS = frozenset({"config"})
 _APPROVED_CONFIG_HASHES = {
     "config/phase1.example.json": (
-        "091c49428f15eb99fcea3a54b444b9fde929681e5ddfeaaadc4d4ebfa94438db"
+        "a00a946de70981b76ac3766218599f8f10b85833e1b53be00a3c2a0c6bd43f1b"
     )
 }
 _APPROVED_OPERATIONAL_HASHES = {
@@ -270,7 +270,7 @@ _APPROVED_SOURCE_HASHES = {
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
     "src/jev_trading_lab/stocks/calendar.py": (
-        "5b8e55eb1cbf55de40c8df5fb85e56a1976f3db8d6a75a13c57006a61b8b49ca"
+        "2ed012a93885d6928065fa4b859bac77159e24e1cf9fa2cb66a67cbc60131ae1"
     ),
     "src/jev_trading_lab/stocks/control.py": (
         "e944d619e5553bf22cc8d0b48cfbc2b6c3efa2616d3a9948c2435b81a24d5741"
@@ -341,10 +341,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "b98bbe23f05bff33a876de16a4456451ab109af58a410710e76ee057b313a7b7"
+    "093a5aa1919e66e80568f0fed9249a22f41952a708d0e30329ab1389e85883c0"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "5307755e2797608ae261c160527a18f0f1dcf32a5b993fe62ca514f62e90e8ab"
+    "8467f5f2c85e7da0a45da410b640a9a0a72a06c0baed72b089ffed288d1bb405"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",
