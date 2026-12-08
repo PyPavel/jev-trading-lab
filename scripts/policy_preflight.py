@@ -30,7 +30,7 @@ EXPECTED_SOURCE_DIRS = frozenset(
 EXPECTED_CONFIG_DIRS = frozenset({"config"})
 EXPECTED_CONFIG_HASHES = {
     "config/phase1.example.json": (
-        "091c49428f15eb99fcea3a54b444b9fde929681e5ddfeaaadc4d4ebfa94438db"
+        "51f39df0e8fa70ed096ce3f061dc53d0ce7dd0c627516eed090a124f71d83f09"
     )
 }
 EXPECTED_OPERATIONAL_HASHES = {
@@ -52,7 +52,7 @@ EXPECTED_SOURCE_HASHES = {
         "0e73742a406e112f269e7b8d5fd205c448eb4fbf49541cab3c669bf7b4dc0dd4"
     ),
     "src/jev_trading_lab/core/manifest.py": (
-        "43c98f3eb07039c7ad6581dd23a533e60e078e65c3e24d6963f686c8f6ff70ba"
+        "705b9c29ae7fc5249b272b38b9b44cae3b1ad585e816fe6187221163d37474c9"
     ),
     "src/jev_trading_lab/core/run_window.py": (
         "f90c328655cec51fafcb9850f8a9a8ccecf24f78398ff746814118614e277e51"
@@ -154,13 +154,13 @@ EXPECTED_SOURCE_HASHES = {
         "da51b4d7273004ee8eaeed5950a53874539f687c48375ee09a90fda92f7f41b1"
     ),
     "src/jev_trading_lab/stocks/swing_live.py": (
-        "471d85b344723e7a5937d897b7e8143c614ffe81e20761b21f4075b48d3bfde7"
+        "3e7d978ccc31a45b7637751fbe5e8ae02dabbd95610441a99899b126f75c10b9"
     ),
     "src/jev_trading_lab/stocks/swing_replay.py": (
         "9da5b7958988b100e12f1d97a1048088d1d258e149f21c45f95b9117176c24e1"
     ),
     "src/jev_trading_lab/stocks/slice.py": (
-        "f89b366f08ac03d05f9ce2677a9b6457d760978cedd92537ffc49715357d043e"
+        "f8c852a6eb31e8790c554df46ef22fb58a9bc41e12e82a864cba34423092dc73"
     ),
 }
 EXPECTED_PROJECT = {

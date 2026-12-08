@@ -8,7 +8,7 @@ from typer.testing import CliRunner
 from jev_trading_lab.cli import app
 from jev_trading_lab.core.time import utc_us_to_datetime
 from jev_trading_lab.stocks.calendar import XnysCalendar
-from jev_trading_lab.stocks.slice import Decision, Quote
+from jev_trading_lab.stocks.slice import Decision, SnapshotQuote
 from tests.stocks.test_swing_replay import bars
 
 
@@ -30,7 +30,9 @@ def test_real_paper_book_reopens_and_fills_on_next_session(
     db = tmp_path / "swing.sqlite3"
     calls = []
 
-    def decide(snapshot: bytes, quotes: list[Quote]) -> tuple[Decision, list[Decision]]:
+    def decide(
+        snapshot: bytes, quotes: list[SnapshotQuote]
+    ) -> tuple[Decision, list[Decision]]:
         calls.append((snapshot, quotes))
         decision: Decision = {
             "provider": "jev",

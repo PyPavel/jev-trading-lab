@@ -4,17 +4,24 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import math
 import os
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import ROUND_HALF_EVEN, Decimal
 from http.client import HTTPException, IncompleteRead
 from pathlib import Path
-from typing import Any, Final, Literal, NotRequired, TypedDict, cast
+from typing import Any, Final, Literal, NoReturn, NotRequired, TypedDict, cast
+from zoneinfo import ZoneInfo
 
 from jev_trading_lab.core.ids import canonical_json_bytes
+from jev_trading_lab.core.time import datetime_to_utc_us
+from jev_trading_lab.stocks.calendar import CALENDAR_TIMEZONE, XnysCalendar
 
 DEFAULT_SYMBOLS: Final = ("AAPL", "MSFT", "NVDA")
 _ALLOWED_SYMBOLS = frozenset(DEFAULT_SYMBOLS)
@@ -24,7 +31,7 @@ _OPENAI_MODEL = "gpt-5-2025-08-07"
 _JEV_MODEL = "jev-1.13.0"
 
 
-class Quote(TypedDict):
+class SnapshotQuote(TypedDict):
     symbol: str
     timestamp: str
     price_micros: int
@@ -32,6 +39,24 @@ class Quote(TypedDict):
     request_status: str
     request_latency_ms: int
     age_seconds: int
+
+
+@dataclass(frozen=True, slots=True)
+class Quote:
+    """Last-trade quote. ``price`` and ``ts_utc`` come from one provider source."""
+
+    price: int
+    ts_utc: datetime
+    source: str
+
+
+class QuoteRejected(ValueError):
+    """A paper quote was refused before an entry could be sized."""
+
+
+_QUOTE_REJECTIONS: dict[str, int] = {}
+_LOGGER = logging.getLogger(__name__)
+_XNYS: XnysCalendar | None = None
 
 
 class Decision(TypedDict):
@@ -91,13 +116,111 @@ def _symbols(value: str) -> tuple[str, ...]:
     return symbols
 
 
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _reject_quote(symbol: str, reasons: list[str]) -> NoReturn:
+    for reason in reasons:
+        _LOGGER.warning("rejected quote ticker=%s reason=%s", symbol, reason)
+        _QUOTE_REJECTIONS[reason] = _QUOTE_REJECTIONS.get(reason, 0) + 1
+    raise QuoteRejected(f"quote rejected: {symbol}: {','.join(reasons)}")
+
+
+def _max_quote_age_s() -> float:
+    raw = os.environ.get("max_quote_age_s", "60")
+    try:
+        value = float(raw)
+    except ValueError as error:
+        raise ValueError("max_quote_age_s is invalid") from error
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("max_quote_age_s is invalid")
+    return value
+
+
+def _xnys() -> XnysCalendar:
+    global _XNYS
+    if _XNYS is None:
+        _XNYS = XnysCalendar()
+    return _XNYS
+
+
+def _inside_regular_session(moment: datetime) -> bool:
+    moment = moment.astimezone(UTC)
+    session = moment.astimezone(ZoneInfo(CALENDAR_TIMEZONE)).date()
+    try:
+        opened = _xnys().official_open_us(session)
+        closed = _xnys().official_close_us(session)
+    except ValueError:
+        return False
+    micros = datetime_to_utc_us(moment)
+    return opened <= micros <= closed
+
+
+def _aware_utc(symbol: str, timestamp: object) -> datetime:
+    if type(timestamp) is not str or not timestamp:
+        _reject_quote(symbol, ["missing_timestamp"])
+    text = timestamp[:-1] + "+00:00" if timestamp.endswith("Z") else timestamp
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        _reject_quote(symbol, ["missing_timestamp"])
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        _reject_quote(symbol, ["naive_timestamp"])
+    return parsed.astimezone(UTC)
+
+
+def _freshness_reasons(ts_utc: datetime, now: datetime) -> list[str]:
+    age = (now - ts_utc).total_seconds()
+    reasons: list[str] = []
+    if age > _max_quote_age_s():
+        reasons.append("stale")
+    if age < -2:
+        reasons.append("future")
+    if not _inside_regular_session(now):
+        reasons.append("outside_session")
+    return reasons
+
+
+def _microdollars(value: int | float) -> int:
+    number = Decimal(str(value))
+    if not number.is_finite() or not 0 < number <= 1_000_000:
+        raise ValueError("invalid regularMarketPrice")
+    price = int((number * 1_000_000).to_integral_value(rounding=ROUND_HALF_EVEN))
+    if price <= 0:
+        raise ValueError("invalid regularMarketPrice")
+    return price
+
+
+def _last_trade_quote(symbol: str, chart: object) -> Quote:
+    """Build a quote from regularMarketPrice and regularMarketTime only."""
+    meta = chart.get("meta") if isinstance(chart, dict) else None
+    if not isinstance(meta, dict) or "regularMarketTime" not in meta:
+        _reject_quote(symbol, ["missing_regular_market_time"])
+    stamp = meta.get("regularMarketTime")
+    if type(stamp) is not int or stamp <= 0:
+        _reject_quote(symbol, ["missing_regular_market_time"])
+    price = meta.get("regularMarketPrice")
+    if type(price) is not int and type(price) is not float:
+        _reject_quote(symbol, ["missing_regular_market_price"])
+    return Quote(
+        price=_microdollars(price),
+        ts_utc=datetime.fromtimestamp(stamp, UTC),
+        source="yahoo_chart_v8.regularMarket",
+    )
+
+
 def _validate_quotes(
-    value: object, symbols: tuple[str, ...] | None = None
-) -> list[Quote]:
+    value: object,
+    symbols: tuple[str, ...] | None = None,
+    *,
+    clock: Callable[[], datetime] | None = None,
+) -> list[SnapshotQuote]:
     if not isinstance(value, list) or not value:
         raise ValueError("quotes must be a non-empty list")
-    quotes: list[Quote] = []
+    quotes: list[SnapshotQuote] = []
     expected = set(symbols) if symbols is not None else None
+    now = clock() if clock is not None else None
     for raw in value:
         if not isinstance(raw, dict):
             raise ValueError("quote must be an object")
@@ -118,6 +241,14 @@ def _validate_quotes(
         latency = raw.get("request_latency_ms")
         age = raw.get("age_seconds")
         status = raw.get("request_status")
+        if now is not None:
+            ticker = symbol if type(symbol) is str else "unknown"
+            observed = _aware_utc(ticker, timestamp)
+            reasons = _freshness_reasons(observed, now)
+            if reasons:
+                _reject_quote(ticker, reasons)
+            raw["age_seconds"] = max(0, int((now - observed).total_seconds()))
+            age = raw["age_seconds"]
         if (
             type(symbol) is not str
             or symbol not in _ALLOWED_SYMBOLS
@@ -133,8 +264,9 @@ def _validate_quotes(
             or status != "success"
         ):
             raise ValueError("quote fields are invalid")
-        datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-        quotes.append(cast(Quote, raw))
+        if now is None:
+            datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        quotes.append(cast(SnapshotQuote, raw))
     if len({quote["symbol"] for quote in quotes}) != len(quotes):
         raise ValueError("quote symbols must be unique")
     if expected is not None and {quote["symbol"] for quote in quotes} != expected:
@@ -142,7 +274,7 @@ def _validate_quotes(
     return sorted(quotes, key=lambda quote: quote["symbol"])
 
 
-def _fetch_quote(symbol: str) -> Quote:
+def _fetch_quote(symbol: str) -> SnapshotQuote:
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range=5d"
     request = urllib.request.Request(url, headers={"User-Agent": "jev-trading-lab/0.1"})
     started = time.perf_counter_ns()
@@ -158,29 +290,25 @@ def _fetch_quote(symbol: str) -> Quote:
         raise ValueError("Yahoo chart response exceeded byte limit")
     try:
         chart = json.loads(body)["chart"]["result"][0]
-        timestamps = chart["timestamp"]
+        trade = _last_trade_quote(symbol, chart)
         closes = chart["indicators"]["quote"][0]["close"]
-        points = [
-            (stamp, close)
-            for stamp, close in zip(timestamps, closes)
-            if close is not None
-        ]
-        (previous_stamp, previous_close), (stamp, close) = points[-2:]
-        del previous_stamp
-        observed = datetime.fromtimestamp(stamp, UTC)
-        now = datetime.now(UTC)
-        price = round(float(close) * 1_000_000)
-        previous = round(float(previous_close) * 1_000_000)
+        previous_points = [close for close in closes if close is not None]
+        if len(previous_points) < 2 or type(previous_points[-2]) not in (int, float):
+            raise ValueError("Yahoo chart response was invalid")
+        previous = round(float(previous_points[-2]) * 1_000_000)
+    except QuoteRejected:
+        raise
     except (KeyError, IndexError, TypeError, ValueError) as error:
         raise ValueError("Yahoo chart response was invalid") from error
+    now = _utc_now()
     return {
         "symbol": symbol,
-        "timestamp": observed.isoformat().replace("+00:00", "Z"),
-        "price_micros": price,
+        "timestamp": trade.ts_utc.isoformat().replace("+00:00", "Z"),
+        "price_micros": trade.price,
         "previous_close_micros": previous,
         "request_status": "success",
         "request_latency_ms": latency,
-        "age_seconds": max(0, int((now - observed).total_seconds())),
+        "age_seconds": max(0, int((now - trade.ts_utc).total_seconds())),
     }
 
 
@@ -234,7 +362,7 @@ def _provider_cost(
 def _provider_decision(
     arm: Literal["openai", "jev"],
     snapshot: bytes,
-    quotes: list[Quote],
+    quotes: list[SnapshotQuote],
     *,
     research_only: bool = False,
     research_brief: dict[str, str] | None = None,
@@ -520,7 +648,7 @@ def _missed_deadline(provider: Literal["openai", "jev"]) -> Decision:
 
 def _chained_decision(
     snapshot: bytes,
-    quotes: list[Quote],
+    quotes: list[SnapshotQuote],
     *,
     before_deadline: Callable[[], bool] | None = None,
 ) -> tuple[Decision, list[Decision]]:
@@ -638,7 +766,7 @@ def _validate_fixture_decision(
     return cast(Decision, value)
 
 
-def _control(quotes: list[Quote]) -> Decision:
+def _control(quotes: list[SnapshotQuote]) -> Decision:
     winner = max(
         quotes, key=lambda quote: quote["price_micros"] / quote["previous_close_micros"]
     )
@@ -665,7 +793,7 @@ def _row(
     observation_id: str,
     observed_at: str,
     snapshot_sha256: str,
-    quotes: list[Quote],
+    quotes: list[SnapshotQuote],
     arm: str,
     decision: Decision,
     cycle_duration_ms: int,
@@ -842,7 +970,7 @@ def _write_metrics(path: Path, rows: list[dict[str, object]]) -> None:
     if latest_market is not None:
         market_provider = str(latest_market["provider"])
         labels = {"provider": market_provider}
-        quotes = cast(list[Quote], latest_market["quotes"])
+        quotes = cast(list[SnapshotQuote], latest_market["quotes"])
         if quotes:
             lines.extend(
                 [
@@ -866,6 +994,14 @@ def _write_metrics(path: Path, rows: list[dict[str, object]]) -> None:
                     latest_market["request_latency_ms"],
                 )
             )
+    for reason, total in sorted(_QUOTE_REJECTIONS.items()):
+        lines.append(
+            _metric(
+                "jev_stocks_stale_quote_rejections_total",
+                {"reason": reason},
+                total,
+            )
+        )
     lines.append(_metric("jev_stocks_cycle_status", {"status": latest_cycle_status}, 1))
 
     for arm, row in sorted(latest_by_arm.items()):
@@ -1006,7 +1142,7 @@ def _write_metrics(path: Path, rows: list[dict[str, object]]) -> None:
 def _run(
     observation_id: str,
     observed_at: str,
-    quotes: list[Quote],
+    quotes: list[SnapshotQuote],
     decisions: dict[str, Decision],
     output_dir: Path,
     started_ns: int,
@@ -1131,13 +1267,13 @@ def observe_public(symbols: str, output_dir: Path) -> dict[str, object]:
     """Fetch one Yahoo snapshot and make paper-only decisions; never place orders."""
     started = time.perf_counter_ns()
     selected = _symbols(symbols)
-    quotes: list[Quote] = []
+    quotes: list[SnapshotQuote] = []
     request_count = 0
     try:
         for symbol in selected:
             request_count += 1
             quotes.append(_fetch_quote(symbol))
-        quotes = _validate_quotes(quotes, selected)
+        quotes = _validate_quotes(quotes, selected, clock=_utc_now)
     except (OSError, ValueError, urllib.error.URLError):
         observed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         observation_id = (
