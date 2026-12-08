@@ -882,7 +882,7 @@ def test_model_input_policy_is_required_content_addressed_and_identity_bound() -
 def test_required_review_contract_fields_and_exact_design_literals() -> None:
     expected: dict[str, object] = {
         "calendar.lock_sha256": (
-            "4535dbd779b3c903f57235bb5f3a5c5ce12e3bf13f1b8e01da0576f97df212ac"
+            "310a9850924ca3aae7c37bfa25988f0cfc01db85d238e6da1f7357873cd516f8"
         ),
         "calendar.artifact_sha256": (
             "ade5009ba938836a5d17e298b0e704fc3635b8b1eef329ba4b43cba5c40fc978"

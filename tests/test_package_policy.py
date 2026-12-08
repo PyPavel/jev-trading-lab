@@ -158,7 +158,7 @@ _APPROVED_SOURCE_DIRS = frozenset(
 _APPROVED_CONFIG_DIRS = frozenset({"config"})
 _APPROVED_CONFIG_HASHES = {
     "config/phase1.example.json": (
-        "51f39df0e8fa70ed096ce3f061dc53d0ce7dd0c627516eed090a124f71d83f09"
+        "5f562b01a8961382392fd784d51cc4c34667a17fd0e625e16bb91d491d469d3d"
     )
 }
 _APPROVED_OPERATIONAL_HASHES = {
@@ -270,7 +270,7 @@ _APPROVED_SOURCE_HASHES = {
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
     "src/jev_trading_lab/stocks/calendar.py": (
-        "5b8e55eb1cbf55de40c8df5fb85e56a1976f3db8d6a75a13c57006a61b8b49ca"
+        "2ed012a93885d6928065fa4b859bac77159e24e1cf9fa2cb66a67cbc60131ae1"
     ),
     "src/jev_trading_lab/stocks/control.py": (
         "e944d619e5553bf22cc8d0b48cfbc2b6c3efa2616d3a9948c2435b81a24d5741"
@@ -288,7 +288,7 @@ _APPROVED_SOURCE_HASHES = {
         "9da5b7958988b100e12f1d97a1048088d1d258e149f21c45f95b9117176c24e1"
     ),
     "src/jev_trading_lab/stocks/slice.py": (
-        "931a63046463d803cbfeaa2965e17caa94955dfdb27841fc7c1dc00a1d6f7b01"
+        "2562f0bac6c6618e671d207b30fafc671591933ccb090786e6ab96eb68ed4bcb"
     ),
 }
 _ALLOWED_TOOL_CONFIG = {
@@ -341,10 +341,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "ee1ea5383b5426d7ead4058022eca1408f279d4e1cc99137f57709bedd5f968c"
+    "3fe98996c7b57a128682aa999b2cc5c3b4d29899cfcb6fa6d652700a3e5ca55c"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "0ec611fc282a7ff9c286e5bcf1fb0163384d3f90bf39e7d7194e41996e54da4e"
+    "5d3e58436d2003699a404e5ee8046a7c22b8e78f5d02ea8e86a65dbfa074c396"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",

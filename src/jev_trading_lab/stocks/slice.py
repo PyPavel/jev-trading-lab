@@ -282,7 +282,7 @@ def _validate_quotes(
             ticker = symbol if type(symbol) is str else "unknown"
             now = fetched_at.get(ticker)
             if now is None:
-                _reject_quote(ticker, ["missing_timestamp"])
+                _reject_quote(ticker, ["missing_fetch_time"])
             observed = _aware_utc(ticker, timestamp)
             reasons = _freshness_reasons(observed, now)
             if reasons:

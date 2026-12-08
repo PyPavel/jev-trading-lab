@@ -261,6 +261,15 @@ def test_naive_timestamp_is_rejected() -> None:
         stock_slice._validate_quotes([quote], fetched_at={"AAPL": CLOCK})
 
 
+def test_absent_fetch_time_is_not_a_missing_timestamp() -> None:
+    quote = _snapshot(CLOCK)
+
+    with pytest.raises(ValueError, match="missing_fetch_time") as caught:
+        stock_slice._validate_quotes([quote], ("AAPL",), fetched_at={})
+
+    assert "missing_timestamp" not in str(caught.value)
+
+
 def test_missing_timestamp_is_rejected() -> None:
     quote = _snapshot(None)
 
