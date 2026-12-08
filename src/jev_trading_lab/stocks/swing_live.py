@@ -158,6 +158,10 @@ def observe_session(
                 )
         if clock is not None and datetime_to_utc_us(clock()) >= deadline:
             raise ValueError("snapshot not reserved before next open")
+        # Swing decides after the official close and fills at the next open.
+        # The quote is that daily bar's close, not a last-trade tick. The
+        # intraday freshness gate in slice._validate_quotes applies only to
+        # observe_public; do not route this path through it.
         quote_stamp = (
             source_stamp * 1_000_000
             if source_stamp is not None

@@ -53,8 +53,12 @@ class Quote:
 class QuoteRejected(ValueError):
     """A paper quote was refused before an entry could be sized."""
 
+    def __init__(self, symbol: str, reasons: list[str]) -> None:
+        self.reasons = reasons
+        super().__init__(f"quote rejected: {symbol}: {','.join(reasons)}")
 
-_QUOTE_REJECTIONS: dict[str, int] = {}
+
+MAX_FUTURE_SKEW_S: Final = 2.0
 _LOGGER = logging.getLogger(__name__)
 _XNYS: XnysCalendar | None = None
 
@@ -123,18 +127,17 @@ def _utc_now() -> datetime:
 def _reject_quote(symbol: str, reasons: list[str]) -> NoReturn:
     for reason in reasons:
         _LOGGER.warning("rejected quote ticker=%s reason=%s", symbol, reason)
-        _QUOTE_REJECTIONS[reason] = _QUOTE_REJECTIONS.get(reason, 0) + 1
-    raise QuoteRejected(f"quote rejected: {symbol}: {','.join(reasons)}")
+    raise QuoteRejected(symbol, reasons)
 
 
 def _max_quote_age_s() -> float:
-    raw = os.environ.get("max_quote_age_s", "60")
+    raw = os.environ.get("JEV_MAX_QUOTE_AGE_S", "60")
     try:
         value = float(raw)
     except ValueError as error:
-        raise ValueError("max_quote_age_s is invalid") from error
+        raise ValueError("JEV_MAX_QUOTE_AGE_S is invalid") from error
     if not math.isfinite(value) or value < 0:
-        raise ValueError("max_quote_age_s is invalid")
+        raise ValueError("JEV_MAX_QUOTE_AGE_S is invalid")
     return value
 
 
@@ -164,7 +167,7 @@ def _aware_utc(symbol: str, timestamp: object) -> datetime:
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError:
-        _reject_quote(symbol, ["missing_timestamp"])
+        _reject_quote(symbol, ["invalid_timestamp"])
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         _reject_quote(symbol, ["naive_timestamp"])
     return parsed.astimezone(UTC)
@@ -175,7 +178,7 @@ def _freshness_reasons(ts_utc: datetime, now: datetime) -> list[str]:
     reasons: list[str] = []
     if age > _max_quote_age_s():
         reasons.append("stale")
-    if age < -2:
+    if age < -MAX_FUTURE_SKEW_S:
         reasons.append("future")
     if not _inside_regular_session(now):
         reasons.append("outside_session")
@@ -923,9 +926,17 @@ def _write_metrics(path: Path, rows: list[dict[str, object]]) -> None:
     latest_by_arm: dict[str, dict[str, object]] = {}
     latest_provider: dict[tuple[str, str], Decision] = {}
 
+    rejections: dict[str, int] = {}
+
     for row in rows:
         arm = str(row["arm"])
         market_data = cast(dict[str, object], row["market_data"])
+        terminal_status = str(row["terminal_status"])
+        raw_reasons = row.get("rejection_reasons")
+        if isinstance(raw_reasons, list):
+            for reason in raw_reasons:
+                if type(reason) is str:
+                    rejections[reason] = rejections.get(reason, 0) + 1
         if arm in {"ai", "openai", "cycle"}:
             market_provider = str(market_data["provider"])
             market_status = str(market_data.get("request_status", "success"))
@@ -934,8 +945,12 @@ def _write_metrics(path: Path, rows: list[dict[str, object]]) -> None:
                 cast(int, market_data["request_count"])
             )
             latest_market = market_data
-            latest_cycle_status = "failure" if arm == "cycle" else "success"
-        terminal_status = str(row["terminal_status"])
+            if arm == "cycle":
+                latest_cycle_status = (
+                    "skipped" if terminal_status == "skipped" else "failure"
+                )
+            else:
+                latest_cycle_status = "success"
         failures[arm] = failures.get(arm, 0) + int(terminal_status == "failed")
         abstentions[arm] = abstentions.get(arm, 0) + int(terminal_status == "abstained")
         latest_by_arm[arm] = row
@@ -994,7 +1009,7 @@ def _write_metrics(path: Path, rows: list[dict[str, object]]) -> None:
                     latest_market["request_latency_ms"],
                 )
             )
-    for reason, total in sorted(_QUOTE_REJECTIONS.items()):
+    for reason, total in sorted(rejections.items()):
         lines.append(
             _metric(
                 "jev_stocks_stale_quote_rejections_total",
@@ -1241,8 +1256,11 @@ def _market_data_failure_row(
     request_count: int,
     request_latency_ms: int,
     cycle_duration_ms: int,
+    *,
+    rejection_reasons: list[str] | None = None,
+    terminal_status: str = "failed",
 ) -> dict[str, object]:
-    return {
+    row: dict[str, object] = {
         "schema_version": 1,
         "source_mode": "live_public",
         "observation_id": observation_id,
@@ -1256,10 +1274,57 @@ def _market_data_failure_row(
             "request_latency_ms": request_latency_ms,
             "quotes": [],
         },
-        "failure": "market_data_failure",
+        "failure": None if terminal_status == "skipped" else "market_data_failure",
         "abstention": False,
-        "terminal_status": "failed",
+        "terminal_status": terminal_status,
         "process": {"cycle_duration_ms": cycle_duration_ms},
+    }
+    if rejection_reasons is not None:
+        row["rejection_reasons"] = rejection_reasons
+    return row
+
+
+def _record_cycle_stop(
+    selected: tuple[str, ...],
+    started: int,
+    request_count: int,
+    output_dir: Path,
+    *,
+    terminal_status: str,
+    rejection_reasons: list[str] | None = None,
+) -> dict[str, object]:
+    observed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    observation_id = (
+        "stocks-failed-"
+        + hashlib.sha256(
+            canonical_json_bytes(
+                {"observed_at": observed_at, "symbols": list(selected)}
+            )
+        ).hexdigest()[:20]
+    )
+    elapsed = (time.perf_counter_ns() - started) // 1_000_000
+    rows = [
+        _market_data_failure_row(
+            observation_id,
+            observed_at,
+            request_count,
+            elapsed,
+            elapsed,
+            rejection_reasons=rejection_reasons,
+            terminal_status=terminal_status,
+        )
+    ]
+    result_path = output_dir / "results.jsonl"
+    metrics_path = output_dir / "stocks.prom"
+    _append_rows(result_path, rows)
+    _write_metrics(metrics_path, _result_rows(result_path))
+    cycle = "skipped" if terminal_status == "skipped" else "failed"
+    return {
+        "arms": {"cycle": cycle},
+        "metrics_path": str(metrics_path),
+        "observation_id": observation_id,
+        "result_path": str(result_path),
+        "terminal_rows": 1,
     }
 
 
@@ -1274,36 +1339,20 @@ def observe_public(symbols: str, output_dir: Path) -> dict[str, object]:
             request_count += 1
             quotes.append(_fetch_quote(symbol))
         quotes = _validate_quotes(quotes, selected, clock=_utc_now)
-    except (OSError, ValueError, urllib.error.URLError):
-        observed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        observation_id = (
-            "stocks-failed-"
-            + hashlib.sha256(
-                canonical_json_bytes(
-                    {"observed_at": observed_at, "symbols": list(selected)}
-                )
-            ).hexdigest()[:20]
+    except QuoteRejected as rejected:
+        outside = "outside_session" in rejected.reasons
+        return _record_cycle_stop(
+            selected,
+            started,
+            request_count,
+            output_dir,
+            terminal_status="skipped" if outside else "failed",
+            rejection_reasons=rejected.reasons,
         )
-        rows = [
-            _market_data_failure_row(
-                observation_id,
-                observed_at,
-                request_count,
-                (time.perf_counter_ns() - started) // 1_000_000,
-                (time.perf_counter_ns() - started) // 1_000_000,
-            )
-        ]
-        result_path = output_dir / "results.jsonl"
-        metrics_path = output_dir / "stocks.prom"
-        _append_rows(result_path, rows)
-        _write_metrics(metrics_path, _result_rows(result_path))
-        return {
-            "arms": {"cycle": "failed"},
-            "metrics_path": str(metrics_path),
-            "observation_id": observation_id,
-            "result_path": str(result_path),
-            "terminal_rows": 1,
-        }
+    except (OSError, ValueError, urllib.error.URLError):
+        return _record_cycle_stop(
+            selected, started, request_count, output_dir, terminal_status="failed"
+        )
     observed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     snapshot = canonical_json_bytes({"observed_at": observed_at, "quotes": quotes})
     observation_id = "stocks-" + hashlib.sha256(snapshot).hexdigest()[:20]

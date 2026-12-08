@@ -12,6 +12,57 @@ from jev_trading_lab.stocks.slice import Decision, SnapshotQuote
 from tests.stocks.test_swing_replay import bars
 
 
+def test_swing_uses_daily_bar_close_and_not_the_freshness_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jev_trading_lab.stocks import slice as stock_slice
+    from jev_trading_lab.stocks.swing_live import observe_session
+
+    def gate_must_not_run(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("intraday freshness gate must not run for swing")
+
+    monkeypatch.setattr(stock_slice, "_validate_quotes", gate_must_not_run)
+    calendar = XnysCalendar()
+    sessions = calendar.session_dates_strictly_after(date(2026, 6, 1), count=51)
+    observed = bars(sessions)
+    session = sessions[49]
+    at = utc_us_to_datetime(calendar.official_close_us(session))
+
+    def decide(
+        snapshot: bytes, quotes: list[SnapshotQuote]
+    ) -> tuple[Decision, list[Decision]]:
+        del snapshot, quotes
+        decision: Decision = {
+            "provider": "jev",
+            "model": "fixture",
+            "action": "HOLD",
+            "symbol": None,
+            "status": "success",
+            "called": False,
+            "confidence_micros": 0,
+            "latency_ms": 0,
+            "input_tokens": None,
+            "output_tokens": None,
+            "cost_microdollars": 0,
+        }
+        return decision, [decision]
+
+    observe_session(tmp_path / "swing.sqlite3", calendar, observed[:-1], at, decide)
+
+    import json
+    import sqlite3
+
+    snapshot = json.loads(
+        sqlite3.connect(tmp_path / "swing.sqlite3")
+        .execute("SELECT snapshot FROM cycles")
+        .fetchone()[0]
+    )
+    quote = snapshot["quotes"][0]
+    assert quote["timestamp"] == at.isoformat()
+    assert quote["price_micros"] == observed[49].close_micros
+    assert "regularMarket" not in json.dumps(quote)
+
+
 def test_observe_swing_command_is_available() -> None:
     result = CliRunner().invoke(app, ["stocks", "observe-swing", "--help"])
     assert result.exit_code == 0, result.output

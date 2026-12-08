@@ -145,13 +145,11 @@ def test_age_one_second_past_threshold_is_rejected(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     quote = _snapshot(CLOCK - timedelta(seconds=61))
-    before = stock_slice._QUOTE_REJECTIONS.get("stale", 0)
     caplog.set_level(logging.WARNING, logger="jev_trading_lab.stocks.slice")
 
     with pytest.raises(ValueError, match="stale"):
         stock_slice._validate_quotes([quote], clock=lambda: CLOCK)
 
-    assert stock_slice._QUOTE_REJECTIONS["stale"] == before + 1
     assert any(
         "AAPL" in record.message and "stale" in record.message
         for record in caplog.records
@@ -161,13 +159,13 @@ def test_age_one_second_past_threshold_is_rejected(
 def test_max_quote_age_s_override_changes_threshold(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("max_quote_age_s", "30")
+    monkeypatch.setenv("JEV_MAX_QUOTE_AGE_S", "30")
     quote = _snapshot(CLOCK - timedelta(seconds=45))
 
     with pytest.raises(ValueError, match="stale"):
         stock_slice._validate_quotes([quote], clock=lambda: CLOCK)
 
-    monkeypatch.setenv("max_quote_age_s", "120")
+    monkeypatch.setenv("JEV_MAX_QUOTE_AGE_S", "120")
     stock_slice._validate_quotes([quote], clock=lambda: CLOCK)
 
 
@@ -182,6 +180,35 @@ def test_more_than_two_seconds_in_the_future_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="future"):
         stock_slice._validate_quotes([quote], clock=lambda: CLOCK)
+
+
+def test_future_skew_constant_is_two_seconds() -> None:
+    assert stock_slice.MAX_FUTURE_SKEW_S == 2.0
+
+
+def test_future_skew_at_limit_is_accepted() -> None:
+    quote = _snapshot(CLOCK + timedelta(seconds=2))
+
+    stock_slice._validate_quotes([quote], clock=lambda: CLOCK)
+
+
+def test_future_skew_just_past_limit_is_rejected() -> None:
+    quote = _snapshot(CLOCK + timedelta(milliseconds=2001))
+
+    with pytest.raises(ValueError, match="future") as caught:
+        stock_slice._validate_quotes([quote], clock=lambda: CLOCK)
+
+    assert "stale" not in str(caught.value)
+
+
+def test_unparseable_timestamp_is_invalid_not_missing() -> None:
+    quote = _snapshot(CLOCK)
+    quote["timestamp"] = "not-a-timestamp"
+
+    with pytest.raises(ValueError, match="invalid_timestamp") as caught:
+        stock_slice._validate_quotes([quote], clock=lambda: CLOCK)
+
+    assert "missing_timestamp" not in str(caught.value)
 
 
 def test_naive_timestamp_is_rejected() -> None:
@@ -209,16 +236,76 @@ def test_outside_session_blocks_a_fresh_quote() -> None:
 
 def test_off_session_stale_quote_reports_age_and_session() -> None:
     quote = _snapshot(BAR_OPEN)
-    before_stale = stock_slice._QUOTE_REJECTIONS.get("stale", 0)
-    before_session = stock_slice._QUOTE_REJECTIONS.get("outside_session", 0)
 
     with pytest.raises(ValueError, match="stale") as caught:
         stock_slice._validate_quotes([quote], clock=lambda: AFTER_CLOSE)
 
     message = str(caught.value)
     assert "outside_session" in message
-    assert stock_slice._QUOTE_REJECTIONS["stale"] == before_stale + 1
-    assert stock_slice._QUOTE_REJECTIONS["outside_session"] == before_session + 1
+
+
+def _rejecting_fetch(monkeypatch: pytest.MonkeyPatch, quote: dict[str, object]) -> None:
+    monkeypatch.setattr(stock_slice, "_fetch_quote", lambda _symbol: quote)
+    monkeypatch.setattr(stock_slice, "_utc_now", lambda: CLOCK)
+
+
+def test_rejection_counter_accumulates_across_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _rejecting_fetch(monkeypatch, _snapshot(CLOCK - timedelta(seconds=61)))
+
+    stock_slice.observe_public("AAPL", tmp_path)
+    if hasattr(stock_slice, "_QUOTE_REJECTIONS"):
+        stock_slice._QUOTE_REJECTIONS.clear()
+    stock_slice.observe_public("AAPL", tmp_path)
+
+    prom = (tmp_path / "stocks.prom").read_text()
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "results.jsonl").read_text().splitlines()
+    ]
+    assert [row["rejection_reasons"] for row in rows] == [["stale"], ["stale"]]
+    assert 'jev_stocks_stale_quote_rejections_total{reason="stale"} 2' in prom
+
+
+def test_in_session_stale_quote_is_a_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _rejecting_fetch(monkeypatch, _snapshot(CLOCK - timedelta(seconds=61)))
+
+    summary = stock_slice.observe_public("AAPL", tmp_path)
+
+    prom = (tmp_path / "stocks.prom").read_text()
+    row = json.loads((tmp_path / "results.jsonl").read_text().splitlines()[0])
+    assert summary["arms"] == {"cycle": "failed"}
+    assert row["terminal_status"] == "failed"
+    assert row["rejection_reasons"] == ["stale"]
+    assert 'jev_stocks_failures_total{arm="cycle"} 1' in prom
+    assert 'jev_stocks_cycle_status{status="failure"} 1' in prom
+    assert 'jev_stocks_stale_quote_rejections_total{reason="stale"} 1' in prom
+
+
+def test_outside_session_is_skipped_and_not_a_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        stock_slice,
+        "_fetch_quote",
+        lambda _symbol: _snapshot(AFTER_CLOSE - timedelta(seconds=1)),
+    )
+    monkeypatch.setattr(stock_slice, "_utc_now", lambda: AFTER_CLOSE)
+
+    summary = stock_slice.observe_public("AAPL", tmp_path)
+
+    prom = (tmp_path / "stocks.prom").read_text()
+    row = json.loads((tmp_path / "results.jsonl").read_text().splitlines()[0])
+    assert summary["arms"] == {"cycle": "skipped"}
+    assert row["terminal_status"] == "skipped"
+    assert row["rejection_reasons"] == ["outside_session"]
+    assert 'jev_stocks_failures_total{arm="cycle"} 0' in prom
+    assert 'jev_stocks_cycle_status{status="skipped"} 1' in prom
+    assert 'jev_stocks_cycle_status{status="failure"}' not in prom
+    assert 'jev_stocks_stale_quote_rejections_total{reason="outside_session"} 1' in prom
 
 
 def test_manifest_rejects_exchange_date_quote_semantics() -> None:
