@@ -49,7 +49,7 @@ EXPECTED_SOURCE_HASHES = {
         "d9eb6fa1e48e8b67bd1f279da3aac102c24e97e9c14c79f8baeb53f085649d4a"
     ),
     "src/jev_trading_lab/core/ids.py": (
-        "aab7c51e4dd3cc5b0ed3354f2d1b3aeb36f0c2ab11475b543e8add6761a2b382"
+        "0e73742a406e112f269e7b8d5fd205c448eb4fbf49541cab3c669bf7b4dc0dd4"
     ),
     "src/jev_trading_lab/core/manifest.py": (
         "705b9c29ae7fc5249b272b38b9b44cae3b1ad585e816fe6187221163d37474c9"
@@ -160,7 +160,7 @@ EXPECTED_SOURCE_HASHES = {
         "9da5b7958988b100e12f1d97a1048088d1d258e149f21c45f95b9117176c24e1"
     ),
     "src/jev_trading_lab/stocks/slice.py": (
-        "772d802916ad7bd7c7b8d145bce7eb0fc87d5baeb9064548f9b69f56d297c1aa"
+        "931a63046463d803cbfeaa2965e17caa94955dfdb27841fc7c1dc00a1d6f7b01"
     ),
 }
 EXPECTED_PROJECT = {

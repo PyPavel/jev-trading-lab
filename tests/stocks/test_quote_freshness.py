@@ -141,7 +141,9 @@ def test_recorded_last_trade_passes_gate_at_observed_clock(
         seconds=1
     )
 
-    validated = stock_slice._validate_quotes([quote], ("AAPL",), clock=lambda: observed)
+    validated = stock_slice._validate_quotes(
+        [quote], ("AAPL",), fetched_at={"AAPL": observed}
+    )
 
     assert validated[0]["timestamp"] == quote["timestamp"]
     assert validated[0]["price_micros"] == quote["price_micros"]
@@ -177,7 +179,7 @@ def test_absent_regular_market_time_does_not_fall_back_to_bar_open(
 def test_age_exactly_at_threshold_is_accepted() -> None:
     quote = _snapshot(CLOCK - timedelta(seconds=60))
 
-    validated = stock_slice._validate_quotes([quote], clock=lambda: CLOCK)
+    validated = stock_slice._validate_quotes([quote], fetched_at={"AAPL": CLOCK})
 
     assert validated[0]["symbol"] == "AAPL"
 
@@ -189,7 +191,7 @@ def test_age_one_second_past_threshold_is_rejected(
     caplog.set_level(logging.WARNING, logger="jev_trading_lab.stocks.slice")
 
     with pytest.raises(ValueError, match="stale"):
-        stock_slice._validate_quotes([quote], clock=lambda: CLOCK)
+        stock_slice._validate_quotes([quote], fetched_at={"AAPL": CLOCK})
 
     assert any(
         "AAPL" in record.message and "stale" in record.message
@@ -204,23 +206,23 @@ def test_max_quote_age_s_override_changes_threshold(
     quote = _snapshot(CLOCK - timedelta(seconds=45))
 
     with pytest.raises(ValueError, match="stale"):
-        stock_slice._validate_quotes([quote], clock=lambda: CLOCK)
+        stock_slice._validate_quotes([quote], fetched_at={"AAPL": CLOCK})
 
     monkeypatch.setenv("JEV_MAX_QUOTE_AGE_S", "120")
-    stock_slice._validate_quotes([quote], clock=lambda: CLOCK)
+    stock_slice._validate_quotes([quote], fetched_at={"AAPL": CLOCK})
 
 
 def test_two_seconds_in_the_future_is_accepted() -> None:
     quote = _snapshot(CLOCK + timedelta(seconds=2))
 
-    stock_slice._validate_quotes([quote], clock=lambda: CLOCK)
+    stock_slice._validate_quotes([quote], fetched_at={"AAPL": CLOCK})
 
 
 def test_more_than_two_seconds_in_the_future_is_rejected() -> None:
     quote = _snapshot(CLOCK + timedelta(seconds=3))
 
     with pytest.raises(ValueError, match="future"):
-        stock_slice._validate_quotes([quote], clock=lambda: CLOCK)
+        stock_slice._validate_quotes([quote], fetched_at={"AAPL": CLOCK})
 
 
 def test_future_skew_constant_is_two_seconds() -> None:
@@ -230,14 +232,14 @@ def test_future_skew_constant_is_two_seconds() -> None:
 def test_future_skew_at_limit_is_accepted() -> None:
     quote = _snapshot(CLOCK + timedelta(seconds=2))
 
-    stock_slice._validate_quotes([quote], clock=lambda: CLOCK)
+    stock_slice._validate_quotes([quote], fetched_at={"AAPL": CLOCK})
 
 
 def test_future_skew_just_past_limit_is_rejected() -> None:
     quote = _snapshot(CLOCK + timedelta(milliseconds=2001))
 
     with pytest.raises(ValueError, match="future") as caught:
-        stock_slice._validate_quotes([quote], clock=lambda: CLOCK)
+        stock_slice._validate_quotes([quote], fetched_at={"AAPL": CLOCK})
 
     assert "stale" not in str(caught.value)
 
@@ -247,7 +249,7 @@ def test_unparseable_timestamp_is_invalid_not_missing() -> None:
     quote["timestamp"] = "not-a-timestamp"
 
     with pytest.raises(ValueError, match="invalid_timestamp") as caught:
-        stock_slice._validate_quotes([quote], clock=lambda: CLOCK)
+        stock_slice._validate_quotes([quote], fetched_at={"AAPL": CLOCK})
 
     assert "missing_timestamp" not in str(caught.value)
 
@@ -256,21 +258,21 @@ def test_naive_timestamp_is_rejected() -> None:
     quote = _snapshot(datetime(2026, 12, 8, 16, 52, 40))
 
     with pytest.raises(ValueError, match="naive_timestamp"):
-        stock_slice._validate_quotes([quote], clock=lambda: CLOCK)
+        stock_slice._validate_quotes([quote], fetched_at={"AAPL": CLOCK})
 
 
 def test_missing_timestamp_is_rejected() -> None:
     quote = _snapshot(None)
 
     with pytest.raises(ValueError, match="missing_timestamp"):
-        stock_slice._validate_quotes([quote], clock=lambda: CLOCK)
+        stock_slice._validate_quotes([quote], fetched_at={"AAPL": CLOCK})
 
 
 def test_outside_session_blocks_a_fresh_quote() -> None:
     quote = _snapshot(AFTER_CLOSE - timedelta(seconds=1))
 
     with pytest.raises(ValueError, match="outside_session") as caught:
-        stock_slice._validate_quotes([quote], clock=lambda: AFTER_CLOSE)
+        stock_slice._validate_quotes([quote], fetched_at={"AAPL": AFTER_CLOSE})
 
     assert "stale" not in str(caught.value)
 
@@ -279,7 +281,7 @@ def test_off_session_stale_quote_reports_age_and_session() -> None:
     quote = _snapshot(BAR_OPEN)
 
     with pytest.raises(ValueError, match="outside_session") as caught:
-        stock_slice._validate_quotes([quote], clock=lambda: AFTER_CLOSE)
+        stock_slice._validate_quotes([quote], fetched_at={"AAPL": AFTER_CLOSE})
 
     assert "stale" not in str(caught.value)
 
@@ -366,7 +368,34 @@ def test_closed_session_last_trade_is_outside_session_only(
     assert 'reason="stale"' not in prom
 
 
-def test_quote_age_seconds_on_accepted_and_rejected_rows(
+def test_each_symbol_is_aged_at_its_own_fetch_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin = datetime(2026, 12, 8, 16, 52, 40, tzinfo=UTC)
+    state = {"at": origin}
+
+    def clock() -> datetime:
+        return state["at"]
+
+    def fetch(symbol: str) -> dict[str, object]:
+        state["at"] = state["at"] + timedelta(seconds=5)
+        return _snapshot(state["at"], symbol=symbol)
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.setattr(stock_slice, "_utc_now", clock)
+    monkeypatch.setattr(stock_slice, "_fetch_quote", fetch)
+
+    stock_slice.observe_public("AAPL,MSFT,NVDA", tmp_path)
+
+    text = (tmp_path / "results.jsonl").read_text()
+    assert "future" not in text
+    assert "stale" not in text
+    row = json.loads(text.splitlines()[0])
+    assert row["quote_age_ms"] == {"AAPL": 0, "MSFT": 0, "NVDA": 0}
+
+
+def test_quote_age_ms_on_accepted_and_rejected_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fresh = tmp_path / "fresh"
@@ -386,7 +415,7 @@ def test_quote_age_seconds_on_accepted_and_rejected_rows(
         json.loads(line) for line in (fresh / "results.jsonl").read_text().splitlines()
     ]
     assert fresh_rows
-    assert all(row["quote_age_seconds"] == {"AAPL": 1.5} for row in fresh_rows)
+    assert all(row["quote_age_ms"] == {"AAPL": 1500} for row in fresh_rows)
 
     monkeypatch.setattr(
         stock_slice,
@@ -395,8 +424,8 @@ def test_quote_age_seconds_on_accepted_and_rejected_rows(
     )
     stock_slice.observe_public("AAPL", rejected)
     rejected_row = json.loads((rejected / "results.jsonl").read_text().splitlines()[0])
-    assert rejected_row["quote_age_seconds"] == {"AAPL": None}
-    assert "quote_age_seconds" not in (rejected / "stocks.prom").read_text()
+    assert rejected_row["quote_age_ms"] == {"AAPL": None}
+    assert "quote_age_ms" not in (rejected / "stocks.prom").read_text()
 
 
 def test_manifest_rejects_exchange_date_quote_semantics() -> None:

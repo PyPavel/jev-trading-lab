@@ -45,6 +45,7 @@ def test_canonical_hash_preserves_list_order() -> None:
 @pytest.mark.parametrize(
     "unsupported",
     (
+        1.0,
         Decimal("1"),
         b"bytes",
         datetime(2026, 1, 1, tzinfo=UTC),

@@ -187,7 +187,7 @@ def _freshness_reasons(ts_utc: datetime, now: datetime) -> list[str]:
     return reasons
 
 
-def _age_seconds_or_none(timestamp: object, now: datetime) -> float | None:
+def _age_ms_or_none(timestamp: object, now: datetime) -> int | None:
     if type(timestamp) is not str or not timestamp:
         return None
     text = timestamp[:-1] + "+00:00" if timestamp.endswith("Z") else timestamp
@@ -197,19 +197,27 @@ def _age_seconds_or_none(timestamp: object, now: datetime) -> float | None:
         return None
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         return None
-    return (now - parsed.astimezone(UTC)).total_seconds()
+    seconds = (now - parsed.astimezone(UTC)).total_seconds()
+    return round(seconds * 1000)
 
 
-def _quote_ages(
-    symbols: tuple[str, ...], quotes: list[SnapshotQuote], now: datetime
-) -> dict[str, float | None]:
-    found: dict[str, float | None] = {}
-    for quote in quotes:
-        symbol = quote.get("symbol")
-        if type(symbol) is not str:
+def _quote_age_ms(
+    symbols: tuple[str, ...],
+    quotes: list[SnapshotQuote],
+    fetched_at: Mapping[str, datetime],
+) -> dict[str, int | None]:
+    found = {
+        quote["symbol"]: quote for quote in quotes if type(quote.get("symbol")) is str
+    }
+    ages: dict[str, int | None] = {}
+    for symbol in symbols:
+        quote = found.get(symbol)
+        moment = fetched_at.get(symbol)
+        if quote is None or moment is None:
+            ages[symbol] = None
             continue
-        found[symbol] = _age_seconds_or_none(quote.get("timestamp"), now)
-    return {symbol: found.get(symbol) for symbol in symbols}
+        ages[symbol] = _age_ms_or_none(quote.get("timestamp"), moment)
+    return ages
 
 
 def _microdollars(value: int | float) -> int:
@@ -244,13 +252,12 @@ def _validate_quotes(
     value: object,
     symbols: tuple[str, ...] | None = None,
     *,
-    clock: Callable[[], datetime] | None = None,
+    fetched_at: Mapping[str, datetime] | None = None,
 ) -> list[SnapshotQuote]:
     if not isinstance(value, list) or not value:
         raise ValueError("quotes must be a non-empty list")
     quotes: list[SnapshotQuote] = []
     expected = set(symbols) if symbols is not None else None
-    now = clock() if clock is not None else None
     for raw in value:
         if not isinstance(raw, dict):
             raise ValueError("quote must be an object")
@@ -271,8 +278,11 @@ def _validate_quotes(
         latency = raw.get("request_latency_ms")
         age = raw.get("age_seconds")
         status = raw.get("request_status")
-        if now is not None:
+        if fetched_at is not None:
             ticker = symbol if type(symbol) is str else "unknown"
+            now = fetched_at.get(ticker)
+            if now is None:
+                _reject_quote(ticker, ["missing_timestamp"])
             observed = _aware_utc(ticker, timestamp)
             reasons = _freshness_reasons(observed, now)
             if reasons:
@@ -294,7 +304,7 @@ def _validate_quotes(
             or status != "success"
         ):
             raise ValueError("quote fields are invalid")
-        if now is None:
+        if fetched_at is None:
             datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
         quotes.append(cast(SnapshotQuote, raw))
     if len({quote["symbol"] for quote in quotes}) != len(quotes):
@@ -1190,7 +1200,7 @@ def _run(
     started_ns: int,
     source_mode: str,
     stages: list[Decision] | None = None,
-    quote_age_seconds: dict[str, float | None] | None = None,
+    quote_age_ms: dict[str, int | None] | None = None,
 ) -> dict[str, object]:
     snapshot = canonical_json_bytes({"observed_at": observed_at, "quotes": quotes})
     digest = hashlib.sha256(snapshot).hexdigest()
@@ -1207,9 +1217,9 @@ def _run(
         )
         for arm, decision in decisions.items()
     ]
-    if quote_age_seconds is not None:
+    if quote_age_ms is not None:
         for row in rows:
-            row["quote_age_seconds"] = quote_age_seconds
+            row["quote_age_ms"] = quote_age_ms
     if stages is not None:
         ai_row = next(row for row in rows if row["arm"] == "ai")
         ai_row["provider_stages"] = [
@@ -1290,7 +1300,7 @@ def _market_data_failure_row(
     *,
     rejection_reasons: list[str] | None = None,
     terminal_status: str = "failed",
-    quote_age_seconds: dict[str, float | None] | None = None,
+    quote_age_ms: dict[str, int | None] | None = None,
 ) -> dict[str, object]:
     row: dict[str, object] = {
         "schema_version": 1,
@@ -1313,8 +1323,8 @@ def _market_data_failure_row(
     }
     if rejection_reasons is not None:
         row["rejection_reasons"] = rejection_reasons
-    if quote_age_seconds is not None:
-        row["quote_age_seconds"] = quote_age_seconds
+    if quote_age_ms is not None:
+        row["quote_age_ms"] = quote_age_ms
     return row
 
 
@@ -1326,7 +1336,7 @@ def _record_cycle_stop(
     *,
     terminal_status: str,
     rejection_reasons: list[str] | None = None,
-    quote_age_seconds: dict[str, float | None] | None = None,
+    quote_age_ms: dict[str, int | None] | None = None,
 ) -> dict[str, object]:
     observed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     observation_id = (
@@ -1347,7 +1357,7 @@ def _record_cycle_stop(
             elapsed,
             rejection_reasons=rejection_reasons,
             terminal_status=terminal_status,
-            quote_age_seconds=quote_age_seconds,
+            quote_age_ms=quote_age_ms,
         )
     ]
     result_path = output_dir / "results.jsonl"
@@ -1370,12 +1380,13 @@ def observe_public(symbols: str, output_dir: Path) -> dict[str, object]:
     selected = _symbols(symbols)
     quotes: list[SnapshotQuote] = []
     request_count = 0
-    now = _utc_now()
+    fetched_at: dict[str, datetime] = {}
     try:
         for symbol in selected:
             request_count += 1
             quotes.append(_fetch_quote(symbol))
-        quotes = _validate_quotes(quotes, selected, clock=lambda: now)
+            fetched_at[symbol] = _utc_now()
+        quotes = _validate_quotes(quotes, selected, fetched_at=fetched_at)
     except QuoteRejected as rejected:
         outside = "outside_session" in rejected.reasons
         return _record_cycle_stop(
@@ -1385,7 +1396,7 @@ def observe_public(symbols: str, output_dir: Path) -> dict[str, object]:
             output_dir,
             terminal_status="skipped" if outside else "failed",
             rejection_reasons=rejected.reasons,
-            quote_age_seconds=_quote_ages(selected, quotes, now),
+            quote_age_ms=_quote_age_ms(selected, quotes, fetched_at),
         )
     except (OSError, ValueError, urllib.error.URLError):
         return _record_cycle_stop(
@@ -1405,5 +1416,5 @@ def observe_public(symbols: str, output_dir: Path) -> dict[str, object]:
         started,
         "live_public",
         stages,
-        _quote_ages(selected, quotes, now),
+        _quote_age_ms(selected, quotes, fetched_at),
     )
