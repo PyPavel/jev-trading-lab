@@ -144,3 +144,9 @@
 - Reproduced count overflow, impossible bucket sums, empty provider histograms, and low-precision boundary misclassification; added regression coverage. Verified export on retained journal (3,037 Gamma observations).
 - First CI-equivalent test run: 4,141 passed, 6 skipped, 1 policy failure from stale reviewed source digests. Updated only the affected source, preflight, and workflow SHA-256 pins; no change to paper-only policy logic.
 - Final independent review: no blockers or major findings. Final CI-equivalent test run: 4,142 passed, 6 skipped; isolated preflight, Ruff, and mypy passed.
+
+## Stock quote freshness vs swing
+
+- `observe_public` gates last-trade quotes (`regularMarketTime` / `regularMarketPrice`) with `JEV_MAX_QUOTE_AGE_S`.
+- `observe_swing` / `observe_session` keeps the daily-bar close and does not call that gate. Swing decides after the official close and fills at the next open, so a 60s intraday gate would reject every decision.
+- Off-session `observe_public` stops are `terminal_status=skipped` and are not `failures_total`. They record only `outside_session`. Rejection counts are summed from `rejection_reasons` into `trader_quote_rejections_total{venue="stocks",reason}`.

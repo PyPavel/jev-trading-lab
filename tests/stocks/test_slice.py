@@ -4,6 +4,7 @@ import copy
 import json
 import re
 import urllib.error
+from datetime import UTC, datetime
 from email.message import Message
 from http.client import HTTPResponse, IncompleteRead
 from io import BytesIO
@@ -559,6 +560,9 @@ def test_observe_one_chained_ai_arm(
     fixture = json.loads(FIXTURE.read_text())
     by_symbol = {quote["symbol"]: quote for quote in fixture["quotes"]}
     monkeypatch.setattr(stock_slice, "_fetch_quote", by_symbol.__getitem__)
+    monkeypatch.setattr(
+        stock_slice, "_utc_now", lambda: datetime(2026, 10, 9, 20, 0, tzinfo=UTC)
+    )
     monkeypatch.setenv("OPENAI_API_KEY", "test")
     monkeypatch.setenv("TYPESAFE_API_KEY", "test")
     for name in (
@@ -722,6 +726,9 @@ def test_observe_without_keys_fails_model_arms_closed(
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     monkeypatch.setattr(stock_slice, "_fetch_quote", by_symbol.__getitem__)
+    monkeypatch.setattr(
+        stock_slice, "_utc_now", lambda: datetime(2026, 10, 9, 20, 0, tzinfo=UTC)
+    )
 
     summary = stock_slice.observe_public("AAPL,MSFT,NVDA", tmp_path)
 
