@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "exchange-calendars==4.11.2",
+    "prometheus-client>=0.21,<1",
     "pydantic>=2.12,<3",
     "typer>=0.19,<1",
 ]
@@ -26,6 +27,7 @@ jev-lab = "jev_trading_lab.cli:app"
 dev = [
     "hatchling==1.27.0",
     "hypothesis>=6.140,<7",
+    "mlflow>=3.18,<4",
     "mypy>=1.18,<2",
     "pip-audit>=2.9,<3",
     "pytest>=9.0.3,<10",
@@ -66,6 +68,9 @@ include = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "integration: end-to-end checks that the default CI pytest run includes",
+]
 
 [tool.ruff]
 target-version = "py312"

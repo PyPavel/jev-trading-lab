@@ -158,7 +158,7 @@ _APPROVED_SOURCE_DIRS = frozenset(
 _APPROVED_CONFIG_DIRS = frozenset({"config"})
 _APPROVED_CONFIG_HASHES = {
     "config/phase1.example.json": (
-        "5f562b01a8961382392fd784d51cc4c34667a17fd0e625e16bb91d491d469d3d"
+        "7835c5f64dee83753860d472ca500171af178759afbfc2abe99593c5d74ae63c"
     )
 }
 _APPROVED_OPERATIONAL_HASHES = {
@@ -273,7 +273,7 @@ _APPROVED_SOURCE_HASHES = {
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
     "src/jev_trading_lab/stocks/calendar.py": (
-        "2ed012a93885d6928065fa4b859bac77159e24e1cf9fa2cb66a67cbc60131ae1"
+        "923108d9f848a002c15112810defd2758383d4d89b01f9c0320fbfaa8b697790"
     ),
     "src/jev_trading_lab/stocks/control.py": (
         "e944d619e5553bf22cc8d0b48cfbc2b6c3efa2616d3a9948c2435b81a24d5741"
@@ -301,6 +301,9 @@ _APPROVED_SOURCE_HASHES = {
     ),
     "src/jev_trading_lab/mlflow_params.py": (
         "959eadae287eddf1fcbfeb0e41122f04d853b42505d1bbe480792a82e33a3e6e"
+    ),
+    "src/jev_trading_lab/exporter.py": (
+        "9011775b03556cf5e180ea964ee26180227ef715d4953c609789ad6fd60addf7"
     ),
 }
 _ALLOWED_TOOL_CONFIG = {
@@ -338,7 +341,14 @@ _ALLOWED_TOOL_CONFIG = {
             },
         }
     },
-    "pytest": {"ini_options": {"testpaths": ["tests"]}},
+    "pytest": {
+        "ini_options": {
+            "testpaths": ["tests"],
+            "markers": [
+                "integration: end-to-end checks that the default CI pytest run includes"
+            ],
+        }
+    },
     "ruff": {
         "target-version": "py312",
         "line-length": 88,
@@ -353,13 +363,14 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "a7a9c8f360d00493e956c8f550bedffe0a09ca629bc92eef6c87204a4082ed76"
+    "62252ce48a1e7b003422da30e8e1d432809535edb9dc5b0eacc9a244b83d7de3"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "1802b90c7fc8a3950139e7d32eeb5ab69574d23cb7b5479d80ee39c62695bc2e"
+    "f5b908d7a5ee60ae60c44e25e35b42a2bbea6ff7776824a03f0b1c65d2e628e4"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",
+    "prometheus-client>=0.21,<1",
     "pydantic>=2.12,<3",
     "typer>=0.19,<1",
 ]
@@ -367,6 +378,7 @@ _ALLOWED_DEPENDENCY_GROUPS = {
     "dev": [
         "hatchling==1.27.0",
         "hypothesis>=6.140,<7",
+        "mlflow>=3.18,<4",
         "mypy>=1.18,<2",
         "pip-audit>=2.9,<3",
         "pytest>=9.0.3,<10",
@@ -657,7 +669,7 @@ def _operational_policy_violations(root: Path) -> list[str]:
 def _runtime_policy_violations(root: Path) -> list[str]:
     project_data = _project_data(root)
     project = project_data.get("project", {})
-    allowed_runtime = {"exchange-calendars", "pydantic", "typer"}
+    allowed_runtime = {"exchange-calendars", "prometheus-client", "pydantic", "typer"}
     runtime_requirements = project.get("dependencies", [])
     runtime_names = _dependency_names(runtime_requirements)
     violations = [
@@ -1702,6 +1714,7 @@ def test_built_artifacts_exclude_repository_and_host_junk(tmp_path: Path) -> Non
         "jev_trading_lab/stocks/swing_replay.py",
         "jev_trading_lab/stocks/slice.py",
         "jev_trading_lab/metrics.py",
+        "jev_trading_lab/exporter.py",
         "jev_trading_lab/mlflow_params.py",
         "jev_trading_lab/trial_registry.py",
     }

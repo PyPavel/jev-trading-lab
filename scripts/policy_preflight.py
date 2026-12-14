@@ -13,7 +13,7 @@ from typing import Any
 
 ROOT = Path(__file__).absolute().parent.parent
 SCRIPT = ROOT / "scripts/policy_preflight.py"
-EXPECTED_LOCK_HASH = "310a9850924ca3aae7c37bfa25988f0cfc01db85d238e6da1f7357873cd516f8"
+EXPECTED_LOCK_HASH = "595b6e34942204c631c5b71829f80f0dc656fcb19d22dee149384a47e799dee5"
 PYPI_SOURCE = {"registry": "https://pypi.org/simple"}
 EXPECTED_SOURCE_DIRS = frozenset(
     {
@@ -30,7 +30,7 @@ EXPECTED_SOURCE_DIRS = frozenset(
 EXPECTED_CONFIG_DIRS = frozenset({"config"})
 EXPECTED_CONFIG_HASHES = {
     "config/phase1.example.json": (
-        "5f562b01a8961382392fd784d51cc4c34667a17fd0e625e16bb91d491d469d3d"
+        "7835c5f64dee83753860d472ca500171af178759afbfc2abe99593c5d74ae63c"
     )
 }
 EXPECTED_OPERATIONAL_HASHES = {
@@ -145,7 +145,7 @@ EXPECTED_SOURCE_HASHES = {
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
     "src/jev_trading_lab/stocks/calendar.py": (
-        "2ed012a93885d6928065fa4b859bac77159e24e1cf9fa2cb66a67cbc60131ae1"
+        "923108d9f848a002c15112810defd2758383d4d89b01f9c0320fbfaa8b697790"
     ),
     "src/jev_trading_lab/stocks/control.py": (
         "e944d619e5553bf22cc8d0b48cfbc2b6c3efa2616d3a9948c2435b81a24d5741"
@@ -174,6 +174,9 @@ EXPECTED_SOURCE_HASHES = {
     "src/jev_trading_lab/mlflow_params.py": (
         "959eadae287eddf1fcbfeb0e41122f04d853b42505d1bbe480792a82e33a3e6e"
     ),
+    "src/jev_trading_lab/exporter.py": (
+        "9011775b03556cf5e180ea964ee26180227ef715d4953c609789ad6fd60addf7"
+    ),
 }
 EXPECTED_PROJECT = {
     "name": "jev-trading-lab",
@@ -183,6 +186,7 @@ EXPECTED_PROJECT = {
     "requires-python": ">=3.12",
     "dependencies": [
         "exchange-calendars==4.11.2",
+        "prometheus-client>=0.21,<1",
         "pydantic>=2.12,<3",
         "typer>=0.19,<1",
     ],
@@ -197,6 +201,7 @@ EXPECTED_DEPENDENCY_GROUPS = {
     "dev": [
         "hatchling==1.27.0",
         "hypothesis>=6.140,<7",
+        "mlflow>=3.18,<4",
         "mypy>=1.18,<2",
         "pip-audit>=2.9,<3",
         "pytest>=9.0.3,<10",
@@ -240,7 +245,14 @@ EXPECTED_TOOL = {
             },
         }
     },
-    "pytest": {"ini_options": {"testpaths": ["tests"]}},
+    "pytest": {
+        "ini_options": {
+            "testpaths": ["tests"],
+            "markers": [
+                "integration: end-to-end checks that the default CI pytest run includes"
+            ],
+        }
+    },
     "ruff": {
         "target-version": "py312",
         "line-length": 88,
@@ -255,6 +267,7 @@ EXPECTED_PROJECT_PACKAGE = {
     "source": {"editable": "."},
     "dependencies": [
         {"name": "exchange-calendars"},
+        {"name": "prometheus-client"},
         {"name": "pydantic"},
         {"name": "typer"},
     ],
@@ -262,6 +275,7 @@ EXPECTED_PROJECT_PACKAGE = {
         "dev": [
             {"name": "hatchling"},
             {"name": "hypothesis"},
+            {"name": "mlflow"},
             {"name": "mypy"},
             {"name": "pip-audit"},
             {"name": "pytest"},
@@ -273,6 +287,7 @@ EXPECTED_PROJECT_PACKAGE = {
     "metadata": {
         "requires-dist": [
             {"name": "exchange-calendars", "specifier": "==4.11.2"},
+            {"name": "prometheus-client", "specifier": ">=0.21,<1"},
             {"name": "pydantic", "specifier": ">=2.12,<3"},
             {"name": "typer", "specifier": ">=0.19,<1"},
         ],
@@ -280,6 +295,7 @@ EXPECTED_PROJECT_PACKAGE = {
             "dev": [
                 {"name": "hatchling", "specifier": "==1.27.0"},
                 {"name": "hypothesis", "specifier": ">=6.140,<7"},
+                {"name": "mlflow", "specifier": ">=3.18,<4"},
                 {"name": "mypy", "specifier": ">=1.18,<2"},
                 {"name": "pip-audit", "specifier": ">=2.9,<3"},
                 {"name": "pytest", "specifier": ">=9.0.3,<10"},
