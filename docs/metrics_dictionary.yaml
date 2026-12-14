@@ -1,0 +1,48 @@
+# Metric dictionary v1.0 (Analyst, 2026-12-13) — single source of names for metrics.py.
+# Rules:
+#  - Computed only in metrics.py; MLflow key = name, Prometheus = "trader_" + name (+ unit suffix rule below).
+#  - Market/venue/reason/strategy go in labels, never in the name. Labels: venue in {stocks, kalshi}.
+#  - Money inside the system is int micros (canonical hashing forbids float); exported as float USD only at the exporter/MLflow boundary.
+#  - Fractions are 0..1 (not %). Returns use exchange-calendar trading days, NY close; annualisation factor 252.
+#  - Prometheus: counters end in _total, durations in _seconds, money in _usd.
+#  - phase = first phase where the metric must exist; golden = what QA checks against hand-computed data.
+
+offline:   # MLflow, one run per backtest / fold / paper period
+  - {name: net_return, unit: fraction, phase: 2, def: "(end_equity - start_equity)/start_equity after fees, slippage and live LLM cost", golden: "5-10 hand trades to the cent"}
+  - {name: excess_return, labels: [baseline], unit: fraction, phase: 2, def: "net_return - baseline net_return, same period, data and costs"}
+  - {name: excess_return_ci95_low, unit: fraction, phase: 2, def: "2.5th pct of block bootstrap of daily excess returns, annualised; G1 gate"}
+  - {name: sharpe, unit: ratio, phase: 2, def: "mean(daily net ret)/std(daily net ret)*sqrt(252), rf=0"}
+  - {name: deflated_sharpe, unit: prob, phase: 2, def: "Bailey & Lopez de Prado DSR; N trials = trial_registry rows for the experiment incl. failed; G2"}
+  - {name: max_drawdown, unit: fraction, phase: 2, def: "max_t (peak_equity - equity_t)/peak_equity, positive; G4"}
+  - {name: trades, unit: int, phase: 2, def: "filled round-trips OOS; G3"}
+  - {name: hit_rate, unit: fraction, phase: 2, def: "winning round-trips / trades"}
+  - {name: turnover, unit: ratio, phase: 2, def: "sum(abs traded notional)/mean equity, per year"}
+  - {name: fees_total_usd, unit: usd, phase: 2, def: "sum of commissions and venue fees"}
+  - {name: slippage_total_usd, unit: usd, phase: 2, def: "sum(abs(fill - reference px) * qty)"}
+  - {name: llm_cost_total_usd, labels: [budget], unit: usd, phase: 3, def: "LLM spend; budget in {research, live}; only live counts in strategy PnL"}
+  - {name: llm_signal_agreement, unit: fraction, phase: 3, def: "share of decisions where all N uncached reruns give the same direction; G6"}
+  - {name: brier, unit: score, phase: 1, def: "mean((p - outcome)^2) over resolved markets; PM only"}
+  - {name: brier_market, unit: score, phase: 1, def: "same with p = market mid at forecast time"}
+  - {name: delta_brier_ci95_high, unit: score, phase: 1, def: "97.5th pct of event-clustered bootstrap of brier - brier_market; G7 pass if < 0"}
+  - {name: log_loss, unit: score, phase: 1, def: "PM secondary"}
+  - {name: resolved_markets, unit: int, phase: 1, def: "resolved markets with a valid pre-resolution forecast; G7 N_min"}
+  - {name: fill_price_diff, unit: fraction, phase: 4, def: "abs(paper_fill - backtest_fill)/backtest_fill per trade"}
+  - {name: trade_match_rate, unit: fraction, phase: 4, def: "paper trades equal to backtest trades (side, size) / backtest trades"}
+
+runtime:   # Prometheus exporter, paper / shadow / live
+  - {name: equity_usd, type: gauge, labels: [venue, strategy], phase: 4}
+  - {name: daily_pnl_usd, type: gauge, labels: [venue, strategy], phase: 4, def: "realised + unrealised since NY open"}
+  - {name: drawdown, type: gauge, labels: [venue, strategy], phase: 4, def: "same formula as max_drawdown, current value"}
+  - {name: exposure, type: gauge, labels: [venue, instrument], phase: 4, def: "abs position notional / equity; mandate <= 0.10"}
+  - {name: position_mismatch, type: gauge, labels: [venue], phase: 4, def: "instruments where journal position != broker position; alert if > 0"}
+  - {name: halt_state, type: gauge, phase: 1, def: "1 if HALT active else 0"}
+  - {name: heartbeat_timestamp_seconds, type: gauge, phase: 1, def: "unix time of last successful loop"}
+  - {name: order_rejects_total, type: counter, labels: [venue, reason], phase: 4}
+  - {name: quote_rejections_total, type: counter, labels: [venue, reason], phase: 0, def: "reasons stale|future|naive_timestamp|missing_timestamp|invalid_timestamp|outside_session|missing_regular_market_time|missing_fetch_time; outside session = only outside_session; missing_fetch_time alert if > 0"}
+  - {name: quote_age_seconds, type: histogram, labels: [venue], buckets: [1,5,15,30,60,120,300], phase: 1, def: "fetched_at - quote ts, per symbol, all quotes incl. accepted; source JSONL quote_age_ms/1000"}
+  - {name: collector_errors_total, type: counter, labels: [venue, reason], phase: 1, def: "Kalshi collector failures (timeout, http_4xx, http_5xx, rate_limited, parse)"}
+  - {name: collector_last_success_timestamp_seconds, type: gauge, labels: [venue], phase: 1}
+  - {name: llm_calls_total, type: counter, labels: [model, outcome], phase: 3, def: "outcome in {ok, error, rate_limited, invalid_json, out_of_mandate}"}
+  - {name: llm_latency_seconds, type: histogram, labels: [model], phase: 3}
+  - {name: llm_cost_usd_total, type: counter, labels: [model, budget], phase: 1, def: "for the 80%/100% cap alerts vs monthly budget"}
+  - {name: trial_registry_rows_total, type: gauge, phase: 1, def: "row count; must never decrease (append-only check)"}

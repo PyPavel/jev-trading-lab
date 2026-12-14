@@ -293,6 +293,12 @@ _APPROVED_SOURCE_HASHES = {
     "src/jev_trading_lab/trial_registry.py": (
         "24fddbe7f4b2432e6b85d86479992e10a48743fba69befdaa5392463b8ff8eb2"
     ),
+    "src/jev_trading_lab/metrics.py": (
+        "0934811f248b2f51fc45ba93775930c85d53e4db54a2029e6df77a144b7b737d"
+    ),
+    "src/jev_trading_lab/mlflow_params.py": (
+        "3d464ea89e2222394d3e8cefaaa137f152cb5c65e7c0a84b2d212f036b651abb"
+    ),
 }
 _ALLOWED_TOOL_CONFIG = {
     "hatch": {
@@ -344,10 +350,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "541c3474ee21c53745e75d086aa44eff88d5b89db2237d408075308341084390"
+    "38dd997857c0b53c50382a55f8c8afeb8a7194939ac5324a4f349f8b3b169289"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "3dd30998c9e1a81052b11c2d77ddbdede773d62d6eaf4ce4a4e073ebeafedb5c"
+    "0f075cc9b842c6dbe9ac67da64fda62fe8d20e0799282aa938f131f619b780a9"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",
@@ -1692,6 +1698,9 @@ def test_built_artifacts_exclude_repository_and_host_junk(tmp_path: Path) -> Non
         "jev_trading_lab/stocks/swing_live.py",
         "jev_trading_lab/stocks/swing_replay.py",
         "jev_trading_lab/stocks/slice.py",
+        "jev_trading_lab/metrics.py",
+        "jev_trading_lab/mlflow_params.py",
+        "jev_trading_lab/trial_registry.py",
     }
     assert not _wheel_entry_point_violations(wheel)
 
