@@ -1,0 +1,12 @@
+# Gitleaks false positives, suppressed by exact fingerprint only
+# (<commit>:<file>:<rule>:<line>). Never add path- or rule-wide ignores here.
+
+# False positive: redaction-test fixture. Line 724 is a made-up sample string that
+# the test feeds to the secret redactor and asserts is replaced with [REDACTED].
+# The value is a fake placeholder, not a real credential.
+4a1a3c797ea6838059b5d31dc2590ca273519d17:tests/polymarket/test_client.py:generic-api-key:724
+
+# False positive: redaction-test fixture. Line 3326 is a made-up sample sentence used
+# to check that the live-boundary report redactor removes token values. The value is
+# a fake placeholder, not a real credential.
+3c5f40d4c0070e949db9458731a9cf47f5db312c:tests/integration/test_polymarket_live_boundary.py:generic-api-key:3326
