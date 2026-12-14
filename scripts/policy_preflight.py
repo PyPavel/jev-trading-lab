@@ -13,7 +13,7 @@ from typing import Any
 
 ROOT = Path(__file__).absolute().parent.parent
 SCRIPT = ROOT / "scripts/policy_preflight.py"
-EXPECTED_LOCK_HASH = "6a98087350f8d82ec745b2bc2fa4377b0035fa4be710470dbd964405f6dc2aba"
+EXPECTED_LOCK_HASH = "00082d4360e31d44dcaf5276dd918397462b43b783e2073aef96fe42fde72c3b"
 PYPI_SOURCE = {"registry": "https://pypi.org/simple"}
 EXPECTED_SOURCE_DIRS = frozenset(
     {
@@ -30,7 +30,7 @@ EXPECTED_SOURCE_DIRS = frozenset(
 EXPECTED_CONFIG_DIRS = frozenset({"config"})
 EXPECTED_CONFIG_HASHES = {
     "config/phase1.example.json": (
-        "ab2cf26a2d8a59e01757be4d3d39a965ba30427f13c20625e31a037f730ebaab"
+        "e07706b861551f8e40a8c09c4d8c825fa2a81cf1989402911dfb4dd3375a868a"
     )
 }
 EXPECTED_OPERATIONAL_HASHES = {
@@ -145,7 +145,7 @@ EXPECTED_SOURCE_HASHES = {
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
     "src/jev_trading_lab/stocks/calendar.py": (
-        "6c5276ea4efda33d387536efe81f7ea510ef39b1adcbc851c7dcd2c41ffd210d"
+        "e3d7ac5ce398011a2d9a955690a29ae3c30ff5cda9562d4aca52ff1b068be8ee"
     ),
     "src/jev_trading_lab/stocks/control.py": (
         "e944d619e5553bf22cc8d0b48cfbc2b6c3efa2616d3a9948c2435b81a24d5741"
@@ -183,7 +183,7 @@ EXPECTED_PROJECT = {
     "version": "0.1.0",
     "description": "Paper-only evidence-first market research lab",
     "readme": "README.md",
-    "requires-python": ">=3.12",
+    "requires-python": ">=3.12,<3.13",
     "dependencies": [
         "exchange-calendars==4.11.2",
         "prometheus-client>=0.21,<1",
