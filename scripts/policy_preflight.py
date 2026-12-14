@@ -34,9 +34,12 @@ EXPECTED_CONFIG_HASHES = {
     )
 }
 EXPECTED_OPERATIONAL_HASHES = {
+    "scripts/gitleaks_gate.sh": (
+        "76582dfe657b5c1631b12346cb345ae0c3cc7a327e54c287117dd0b58fd68674"
+    ),
     "scripts/wheel_migration_smoke.py": (
         "cc9789a277c503e229973cd2eca8662031a451cf3787a2e02143837366bfe68b"
-    )
+    ),
 }
 EXPECTED_SOURCE_HASHES = {
     "src/jev_trading_lab/artifacts/xnys-schedule-2020-2036.json": (
@@ -294,6 +297,20 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
+  secret-scan-negative-control:
+    runs-on: ubuntu-latest
+    steps:
+      # Negative control for the gitleaks gate. Checks out the repo, copies it
+      # (with .gitleaksignore and any gitleaks config) into temp dirs, commits a
+      # runtime-generated fake token in one copy, and runs the SAME gate script
+      # as the quality job. The clean copy must pass and the planted copy must
+      # fail on the planted commit. No secret-looking literal is committed.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Gate must fail on a runtime-generated fake secret committed to a copy
+        run: bash scripts/gitleaks_gate.sh --negative-control
   quality:
     runs-on: ubuntu-latest
     steps:
@@ -308,9 +325,10 @@ jobs:
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
         with:
           version: "0.11.7"
-      - uses: gitleaks/gitleaks-action@dcedce43c6f43de0b836d1fe38946645c9c638dc # v2
-        env:
-          GITHUB_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}
+      # Full-history secret scan with the same digest-pinned image the negative
+      # control uses (scripts/gitleaks_gate.sh).
+      - name: Gitleaks secret gate (full git history)
+        run: bash scripts/gitleaks_gate.sh
       - run: uv python install 3.12
       - run: uv lock --check
       - run: uv sync --frozen --all-groups

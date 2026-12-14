@@ -162,9 +162,12 @@ _APPROVED_CONFIG_HASHES = {
     )
 }
 _APPROVED_OPERATIONAL_HASHES = {
+    "scripts/gitleaks_gate.sh": (
+        "76582dfe657b5c1631b12346cb345ae0c3cc7a327e54c287117dd0b58fd68674"
+    ),
     "scripts/wheel_migration_smoke.py": (
         "cc9789a277c503e229973cd2eca8662031a451cf3787a2e02143837366bfe68b"
-    )
+    ),
 }
 _APPROVED_SOURCE_HASHES = {
     "src/jev_trading_lab/artifacts/xnys-schedule-2020-2036.json": (
@@ -341,10 +344,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "3fe98996c7b57a128682aa999b2cc5c3b4d29899cfcb6fa6d652700a3e5ca55c"
+    "629811eb324f94259ae91e33e54c7ea766e1590f7f0a8957d1842e5ba4e848a1"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "5d3e58436d2003699a404e5ee8046a7c22b8e78f5d02ea8e86a65dbfa074c396"
+    "bfdc50aff35a90a1aee0be5f14928a9c809bed8cdf9b77cee06fc44093238fa9"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",
@@ -799,7 +802,7 @@ def _initialize_approved_source_fixture(tmp_path: Path) -> Path:
     workflow.write_bytes((ROOT / ".github/workflows/ci.yml").read_bytes())
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    for name in ("policy_preflight.py", "wheel_migration_smoke.py"):
+    for name in ("policy_preflight.py", "wheel_migration_smoke.py", "gitleaks_gate.sh"):
         (scripts / name).write_bytes((ROOT / "scripts" / name).read_bytes())
     config = tmp_path / "config/phase1.example.json"
     config.parent.mkdir()
