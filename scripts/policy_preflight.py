@@ -165,6 +165,15 @@ EXPECTED_SOURCE_HASHES = {
     "src/jev_trading_lab/stocks/slice.py": (
         "2562f0bac6c6618e671d207b30fafc671591933ccb090786e6ab96eb68ed4bcb"
     ),
+    "src/jev_trading_lab/trial_registry.py": (
+        "7bfd612d44a47d02ef769b75dcc34cc400700fccd318280a705cfac41c77fcc8"
+    ),
+    "src/jev_trading_lab/metrics.py": (
+        "874c655d9e81cad93a110254da82a7d204ab43b4fad014fb3c118f57adffc66f"
+    ),
+    "src/jev_trading_lab/mlflow_params.py": (
+        "959eadae287eddf1fcbfeb0e41122f04d853b42505d1bbe480792a82e33a3e6e"
+    ),
 }
 EXPECTED_PROJECT = {
     "name": "jev-trading-lab",
@@ -346,6 +355,41 @@ jobs:
       - run: JEV_REQUIRE_BUILT_ARTIFACTS=1 uv run pytest tests/test_package_policy.py -q
       - run: uv run python -B scripts/wheel_migration_smoke.py
       # Clean-wheel render smoke becomes mandatory when those resources exist.
+  trial-registry:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_USER: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify policy preflight
+        run: echo "{script_hash}  scripts/policy_preflight.py" | sha256sum -c -
+      - name: Run policy preflight before dependency tooling
+        run: python3 -I -B scripts/policy_preflight.py
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.11.7"
+      - run: sudo apt-get update
+      - run: sudo apt-get install -y postgresql-client
+      - run: uv python install 3.12
+      - run: uv sync --frozen --all-groups
+      - name: Run trial registry guards against Postgres
+        run: >
+          TRADER_PG_DSN=postgresql://postgres@127.0.0.1:5432/postgres
+          uv run pytest tests/trial_registry/test_postgres_guards.py -q
 '''.encode()
 
 

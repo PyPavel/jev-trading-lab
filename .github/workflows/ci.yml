@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "bfdc50aff35a90a1aee0be5f14928a9c809bed8cdf9b77cee06fc44093238fa9  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "1802b90c7fc8a3950139e7d32eeb5ab69574d23cb7b5479d80ee39c62695bc2e  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
@@ -60,3 +60,38 @@ jobs:
       - run: JEV_REQUIRE_BUILT_ARTIFACTS=1 uv run pytest tests/test_package_policy.py -q
       - run: uv run python -B scripts/wheel_migration_smoke.py
       # Clean-wheel render smoke becomes mandatory when those resources exist.
+  trial-registry:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_USER: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify policy preflight
+        run: echo "1802b90c7fc8a3950139e7d32eeb5ab69574d23cb7b5479d80ee39c62695bc2e  scripts/policy_preflight.py" | sha256sum -c -
+      - name: Run policy preflight before dependency tooling
+        run: python3 -I -B scripts/policy_preflight.py
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.11.7"
+      - run: sudo apt-get update
+      - run: sudo apt-get install -y postgresql-client
+      - run: uv python install 3.12
+      - run: uv sync --frozen --all-groups
+      - name: Run trial registry guards against Postgres
+        run: >
+          TRADER_PG_DSN=postgresql://postgres@127.0.0.1:5432/postgres
+          uv run pytest tests/trial_registry/test_postgres_guards.py -q
