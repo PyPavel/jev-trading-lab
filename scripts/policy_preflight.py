@@ -163,7 +163,7 @@ EXPECTED_SOURCE_HASHES = {
         "f89b366f08ac03d05f9ce2677a9b6457d760978cedd92537ffc49715357d043e"
     ),
     "src/jev_trading_lab/trial_registry.py": (
-        "cbf98da77712acfdbec4cbbddf6ceffb28f2b666ae335075b821160eab94a6d3"
+        "32d9311bb43bbaf82475533f8a498c29beb343ffabce23b2c97b6892a5418be8"
     ),
     "src/jev_trading_lab/metrics.py": (
         "874c655d9e81cad93a110254da82a7d204ab43b4fad014fb3c118f57adffc66f"

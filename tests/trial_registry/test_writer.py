@@ -87,10 +87,15 @@ def test_app_role_appends_a_chain_that_verifies(database: str) -> None:
     assert session.query("SELECT current_user") == "trader_app"
     first = append_trial(session, _trial("key-a", 1))
     second = append_trial(session, _trial("key-b", 2))
+    quoted = _trial("key-c", 3)
+    quoted["experiment_id"] = 'exp "3"'
+    third = append_trial(session, quoted)
     assert second["prev_row_hash"] == first["row_hash"]
+    assert third["prev_row_hash"] == second["row_hash"]
     rows = read_trials(session)
     verify_trial_chain(rows)
-    assert [row["trial_key"] for row in rows] == ["key-a", "key-b"]
+    assert [row["trial_key"] for row in rows] == ["key-a", "key-b", "key-c"]
+    assert rows[2]["experiment_id"] == 'exp "3"'
     append_event(
         session,
         {"trial_id": first["trial_id"], "event": "finished", "detail": "done"},

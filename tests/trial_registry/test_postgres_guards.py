@@ -86,6 +86,39 @@ def database() -> str:
     _psql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
 
 
+def test_app_role_cannot_insert_a_chosen_id_or_timestamp(database: str) -> None:
+    _fail(
+        database,
+        """
+        SET ROLE trader_app;
+        INSERT INTO trial_registry (
+            trial_id, recorded_at, experiment_id, trial_key, kind, role,
+            strategy_id, strategy_version, git_commit, data_snapshot_hash,
+            model_name_version, prompt_hash, cost_model_version,
+            thresholds_version, seed, window_start, window_end, params_hash,
+            prev_row_hash, row_hash
+        ) OVERRIDING SYSTEM VALUE VALUES (
+            999999, '2020-01-01', 'e', 'k', 'backtest', 'candidate',
+            's', '1', 'g', 'd', 'm', 'p', 'c', 't',
+            1, '2026-01-01', '2026-06-01', 'params', 'prev', 'row'
+        )
+        """,
+        "permission denied",
+    )
+    _fail(
+        database,
+        """
+        SET ROLE trader_app;
+        INSERT INTO trial_registry_event (
+            event_id, trial_id, recorded_at, event, detail, prev_row_hash, row_hash
+        ) OVERRIDING SYSTEM VALUE VALUES (
+            999999, 1, '2020-01-01', 'finished', '', 'prev', 'row'
+        )
+        """,
+        "permission denied",
+    )
+
+
 @pytest.mark.parametrize("table", ("trial_registry", "trial_registry_event"))
 def test_app_role_cannot_update_delete_or_truncate(database: str, table: str) -> None:
     _fail(

@@ -2,8 +2,8 @@
 
 ``row_hash`` is ``canonical_hash`` over integers and strings. Timestamps enter
 the hash as UTC epoch microseconds. Naive datetimes are rejected. Nullable text
-(``mlflow_run_id``) is hashed as ``""``; the writer and the verifier both use
-``_hash_value`` for that mapping.
+(``mlflow_run_id``) is hashed as ``""`` by ``_hash_value``. The database append
+functions use the same mapping and the same canonical JSON bytes.
 """
 
 from __future__ import annotations
@@ -232,22 +232,16 @@ class PsqlSession:
 def append_trial(
     session: PsqlSession, fields: Mapping[str, object]
 ) -> dict[str, object]:
-    """Append one trial in a single transaction. The database assigns the chain fields.
+    """Append one trial by calling ``trial_registry_append``.
 
-    ``OVERRIDING SYSTEM VALUE`` works for ``trader_app`` with ``INSERT`` only on
-    PostgreSQL 16, so this does not use a security-definer function.
+    The security-definer function assigns ``trial_id``, ``recorded_at``, the
+    previous hash, and ``row_hash``. The caller cannot choose them.
     """
     values = _trial_values(fields)
-    return _append(
-        session,
-        lock=TRIAL_ADVISORY_LOCK,
-        sequence="trial_registry_trial_id_seq",
-        table="trial_registry",
-        id_column="trial_id",
-        hash_fields=TRIAL_HASH_FIELDS,
-        hash_row=trial_row_hash,
-        values=values,
+    arguments = ", ".join(
+        f"{name} => {_sql_literal(values[name])}" for name in _TRIAL_INPUTS
     )
+    return _json_row(session.query(f"SELECT trial_registry_append({arguments})::text"))
 
 
 def append_event(
@@ -255,15 +249,12 @@ def append_event(
 ) -> dict[str, object]:
     """Append one event. ``mlflow_run_id`` may be omitted and is stored as NULL."""
     values = _event_values(fields)
-    return _append(
-        session,
-        lock=EVENT_ADVISORY_LOCK,
-        sequence="trial_registry_event_event_id_seq",
-        table="trial_registry_event",
-        id_column="event_id",
-        hash_fields=EVENT_HASH_FIELDS,
-        hash_row=event_row_hash,
-        values=values,
+    arguments = ", ".join(
+        f"{name} => {_sql_literal(values[name])}"
+        for name in ("trial_id", "event", "mlflow_run_id", "detail")
+    )
+    return _json_row(
+        session.query(f"SELECT trial_registry_event_append({arguments})::text")
     )
 
 
@@ -304,42 +295,11 @@ def read_events(session: PsqlSession) -> list[dict[str, object]]:
     )
 
 
-def _append(
-    session: PsqlSession,
-    *,
-    lock: int,
-    sequence: str,
-    table: str,
-    id_column: str,
-    hash_fields: tuple[str, ...],
-    hash_row: HashRow,
-    values: dict[str, object],
-) -> dict[str, object]:
-    session.query("BEGIN")
-    session.query(f"SELECT pg_advisory_xact_lock({lock})")
-    tail = session.query(
-        f"SELECT row_hash FROM {table} ORDER BY {id_column} DESC LIMIT 1"
-    )
-    prev = "" if tail == "" else tail
-    assigned = int(session.query(f"SELECT nextval('{sequence}')"))
-    recorded = int(
-        session.query(
-            "SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000000)::bigint"
-        )
-    )
-    row: dict[str, object] = dict(values)
-    row[id_column] = assigned
-    row["recorded_at"] = recorded
-    row["prev_row_hash"] = prev
-    row["row_hash"] = hash_row(row)
-    columns = ", ".join(hash_fields + ("row_hash",))
-    written = hash_fields + ("row_hash",)
-    literals = ", ".join(_sql_expr(name, row[name]) for name in written)
-    session.query(
-        f"INSERT INTO {table} ({columns}) OVERRIDING SYSTEM VALUE VALUES ({literals})"
-    )
-    session.query("COMMIT")
-    return row
+def _json_row(raw: str) -> dict[str, object]:
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("registry append did not return an object")
+    return parsed
 
 
 def _read_json(session: PsqlSession, sql: str) -> list[dict[str, object]]:
@@ -416,15 +376,11 @@ def _date_text(value: object, name: str) -> str:
     raise ValueError(f"{name} must be a date")
 
 
-def _sql_expr(name: str, value: object) -> str:
-    if name == "recorded_at":
-        if type(value) is not int:
-            raise ValueError("recorded_at must be epoch microseconds")
-        return f"timestamptz 'epoch' + ({value} * interval '1 microsecond')"
-    if name in _NULLABLE_TEXT and value is None:
+def _sql_literal(value: object) -> str:
+    if value is None:
         return "NULL"
     if type(value) is int:
         return str(value)
     if type(value) is str:
         return "'" + value.replace("'", "''") + "'"
-    raise ValueError(f"{name} cannot be written")
+    raise ValueError("unsupported SQL value")

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from jev_trading_lab.trial_registry import EVENT_ADVISORY_LOCK, TRIAL_ADVISORY_LOCK
+
 SQL = (Path(__file__).parents[2] / "migrations" / "001_trial_registry.sql").read_text()
 
 
@@ -40,24 +42,34 @@ def test_sql_declares_both_tables_and_the_hash_columns() -> None:
     assert "DEFAULT clock_timestamp()" in SQL
     assert "CHECK (window_end >= window_start)" in SQL
     assert "UNIQUE (prev_row_hash)" in SQL
+    for column in (
+        "experiment_id",
+        "trial_key",
+        "strategy_id",
+        "git_commit",
+        "params_hash",
+        "row_hash",
+    ):
+        assert f"{column} <> ''" in SQL
 
 
 def test_sql_separates_owner_and_app_privileges() -> None:
     assert "OWNER TO trader_owner" in SQL
-    assert "GRANT SELECT, INSERT ON TABLE trial_registry TO trader_app" in SQL
-    assert "GRANT SELECT, INSERT ON TABLE trial_registry_event TO trader_app" in SQL
-    assert (
-        "REVOKE UPDATE, DELETE, TRUNCATE ON TABLE trial_registry FROM trader_app" in SQL
-    )
-    assert (
-        "REVOKE UPDATE, DELETE, TRUNCATE ON TABLE trial_registry_event FROM trader_app"
-        in SQL
-    )
-    assert "GRANT USAGE, SELECT ON SEQUENCE trial_registry_trial_id_seq" in SQL
-    assert "GRANT USAGE, SELECT ON SEQUENCE trial_registry_event_event_id_seq" in SQL
+    assert "GRANT SELECT ON TABLE trial_registry TO trader_app" in SQL
+    assert "GRANT SELECT ON TABLE trial_registry_event TO trader_app" in SQL
+    assert "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE trial_registry" in SQL
+    assert "SECURITY DEFINER" in SQL
+    assert "SET search_path = pg_catalog, public" in SQL
+    assert "REVOKE ALL ON FUNCTION trial_registry_append(" in SQL
+    assert "GRANT EXECUTE ON FUNCTION trial_registry_append(" in SQL
+    assert "GRANT EXECUTE ON FUNCTION trial_registry_event_append(" in SQL
+    assert f"pg_advisory_xact_lock({TRIAL_ADVISORY_LOCK})" in SQL
+    assert f"pg_advisory_xact_lock({EVENT_ADVISORY_LOCK})" in SQL
+    assert "GRANT INSERT" not in SQL
     assert "GRANT UPDATE" not in SQL
     assert "GRANT DELETE" not in SQL
     assert "GRANT TRUNCATE" not in SQL
+    assert "GRANT USAGE, SELECT ON SEQUENCE" not in SQL
 
 
 def test_sql_rejects_update_delete_and_truncate_on_both_tables() -> None:
