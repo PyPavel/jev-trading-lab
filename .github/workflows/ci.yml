@@ -11,6 +11,20 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
+  secret-scan-negative-control:
+    runs-on: ubuntu-latest
+    steps:
+      # Negative control for the gitleaks gate. Checks out the repo, copies it
+      # (with .gitleaksignore and any gitleaks config) into temp dirs, commits a
+      # runtime-generated fake token in one copy, and runs the SAME gate script
+      # as the quality job. The clean copy must pass and the planted copy must
+      # fail on the planted commit. No secret-looking literal is committed.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Gate must fail on a runtime-generated fake secret committed to a copy
+        run: bash scripts/gitleaks_gate.sh --negative-control
   quality:
     runs-on: ubuntu-latest
     steps:
@@ -19,15 +33,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "8467f5f2c85e7da0a45da410b640a9a0a72a06c0baed72b089ffed288d1bb405  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "bfdc50aff35a90a1aee0be5f14928a9c809bed8cdf9b77cee06fc44093238fa9  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
         with:
           version: "0.11.7"
-      - uses: gitleaks/gitleaks-action@dcedce43c6f43de0b836d1fe38946645c9c638dc # v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Full-history secret scan with the same digest-pinned image the negative
+      # control uses (scripts/gitleaks_gate.sh).
+      - name: Gitleaks secret gate (full git history)
+        run: bash scripts/gitleaks_gate.sh
       - run: uv python install 3.12
       - run: uv lock --check
       - run: uv sync --frozen --all-groups
