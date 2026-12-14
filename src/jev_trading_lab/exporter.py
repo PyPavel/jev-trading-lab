@@ -145,9 +145,10 @@ class MetricsExporter:
         if not callable(query):
             raise ValueError("query must be callable")
         raw = query(_TRIAL_ROWS_SQL)
-        if type(raw) is not str or not raw.strip().isdigit():
+        text = raw.strip() if type(raw) is str else ""
+        if type(raw) is not str or not text.isascii() or not text.isdigit():
             raise ValueError("trial registry count must be a decimal integer")
-        count = int(raw.strip())
+        count = int(text)
         previous = self._previous_trial_registry_rows
         if previous is not None and count < previous:
             self.trial_registry_rows_decrease_total.inc()
@@ -178,7 +179,7 @@ def serve(
 
 
 def _metrics_port(raw: str) -> int:
-    if type(raw) is not str or not raw.isdigit():
+    if type(raw) is not str or not raw.isascii() or not raw.isdigit():
         raise ValueError("TRADER_METRICS_PORT must be an integer from 1 to 65535")
     parsed = int(raw)
     if parsed < 1 or parsed > 65535:

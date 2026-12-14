@@ -9,6 +9,7 @@ functions use the same mapping and the same canonical JSON bytes.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime
@@ -371,12 +372,14 @@ def _text(value: object, name: str) -> str:
     return value
 
 
+_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
 def _date_text(value: object, name: str) -> str:
     if type(value) is date:
-        return value.strftime("%Y-%m-%d")
-    if type(value) is str:
-        date.fromisoformat(value)
-        return value
+        return value.isoformat()
+    if type(value) is str and _ISO_DATE.fullmatch(value):
+        return date.fromisoformat(value).isoformat()
     raise ValueError(f"{name} must be a date")
 
 

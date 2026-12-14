@@ -256,6 +256,23 @@ def test_rejected_labels_and_quote_ages_do_not_change_series() -> None:
     assert 'reason="Live"' not in rendered
 
 
+def test_non_ascii_digits_are_rejected_for_port_and_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exporter = MetricsExporter()
+    for raw in ("٨٠", "８０", "٣"):
+        monkeypatch.setenv("TRADER_METRICS_PORT", raw)
+        with pytest.raises(ValueError, match="TRADER_METRICS_PORT"):
+            serve(exporter)
+
+        def query(sql: str, value: str = raw) -> str:
+            assert sql.startswith("SELECT count(*)")
+            return value
+
+        with pytest.raises(ValueError, match="trial registry count"):
+            exporter.refresh_trial_registry_rows(query)
+
+
 def test_metrics_port_rejects_values_outside_1_to_65535(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

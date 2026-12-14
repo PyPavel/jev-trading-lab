@@ -294,7 +294,7 @@ _APPROVED_SOURCE_HASHES = {
         "2562f0bac6c6618e671d207b30fafc671591933ccb090786e6ab96eb68ed4bcb"
     ),
     "src/jev_trading_lab/trial_registry.py": (
-        "7bfd612d44a47d02ef769b75dcc34cc400700fccd318280a705cfac41c77fcc8"
+        "30d79c07ca65454e85c80c5da493fd143e956f2573640c6dcf2737449a543ada"
     ),
     "src/jev_trading_lab/metrics.py": (
         "874c655d9e81cad93a110254da82a7d204ab43b4fad014fb3c118f57adffc66f"
@@ -303,7 +303,7 @@ _APPROVED_SOURCE_HASHES = {
         "959eadae287eddf1fcbfeb0e41122f04d853b42505d1bbe480792a82e33a3e6e"
     ),
     "src/jev_trading_lab/exporter.py": (
-        "9011775b03556cf5e180ea964ee26180227ef715d4953c609789ad6fd60addf7"
+        "8521dacf4556f8501bc08e209022a3e487f4326503c53d4d905ec49e726b45fb"
     ),
 }
 _ALLOWED_TOOL_CONFIG = {
@@ -363,10 +363,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "62252ce48a1e7b003422da30e8e1d432809535edb9dc5b0eacc9a244b83d7de3"
+    "798923f190e87958b33c47459d028de5f4ee27addc2d2b048f3e6d8d5f906759"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "f5b908d7a5ee60ae60c44e25e35b42a2bbea6ff7776824a03f0b1c65d2e628e4"
+    "3dde96c0c44679c19054d791e69ee1f37e44c435df2514403e66d3f1274cb9bb"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",
