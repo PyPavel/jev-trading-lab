@@ -1548,18 +1548,22 @@ def test_group_writable_migration_file_is_rejected(
         load_migrations(package)
 
 
-def _wait_for_timestamp_tick(resource: Path) -> None:
+def _wait_for_timestamp_tick(
+    resource: Path, probe_directory: Path | None = None
+) -> None:
     """Block until the filesystem clock is later than the resource's timestamps.
 
     Filesystems with coarse-grained timestamps (for example ext4 before the
     multigrain timestamps of Linux 6.13) give two writes within one clock tick the
     same mtime/ctime, so an in-place rewrite would leave the stat snapshot
     unchanged. Wait, with a deadline, until a fresh write is stamped strictly
-    later so the rewrite below is observable through metadata.
+    later so the rewrite below is observable through metadata. The probe file is
+    created in probe_directory (default: the resource parent), which must not be
+    a directory that the code under test snapshots.
     """
     metadata = resource.stat()
     written = max(metadata.st_mtime_ns, metadata.st_ctime_ns)
-    probe = resource.parent / "clock-probe"
+    probe = (probe_directory or resource.parent) / "clock-probe"
     deadline = time.monotonic() + 5
     while True:
         probe.write_bytes(b"")
@@ -2208,6 +2212,7 @@ def test_migration_enumeration_uses_retained_directory_fd_during_injection(
         nonlocal swapped
         if isinstance(path, int) and not swapped:
             swapped = True
+            _wait_for_timestamp_tick(schema, tmp_path)
             schema.rename(parked)
             attacker.rename(schema)
             names = real_listdir(path)
@@ -2250,6 +2255,7 @@ def test_schema_directory_swap_restore_is_rejected_before_sql_executes(
         nonlocal replaced
         if path == migration.name and kwargs.get("dir_fd") is not None and not replaced:
             replaced = True
+            _wait_for_timestamp_tick(schema, tmp_path)
             schema.rename(parked)
             attacker.rename(schema)
             descriptor = real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
