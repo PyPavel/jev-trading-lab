@@ -19,12 +19,26 @@ chmod 600 .env
 # (use hex/alphanumeric: the passwords are embedded in connection URLs)
 docker compose config -q    # fails closed if any required variable is missing/empty
 docker compose up -d --build --wait
-deploy/verify.sh
+deploy/verify.sh    # applies the migrations (deploy/migrate.sh), then checks them
 ```
 
 Target: under 15 minutes on a clean machine (first start pulls images and builds two small ones).
 
 > The Postgres init script (`deploy/postgres/init/10-roles-and-databases.sh`) runs **only on an empty data volume**. Changing a password in `.env` later does not change the role's password; rotate it with `ALTER ROLE` (as `postgres`) or recreate the volume (destroys data).
+
+## Migrations
+
+`deploy/migrate.sh` applies `migrations/*.sql` in filename order to the `trader` database **as `trader_owner`**, inside the running `postgres` container (the stack must be up and healthy):
+
+```bash
+deploy/migrate.sh
+```
+
+- Each file runs in **one transaction** together with the `INSERT` that records it (`psql -1`, `ON_ERROR_STOP=1`): a failing file leaves nothing applied and nothing recorded.
+- Applied files are tracked in `schema_migrations(filename, sha256, applied_at)`, a table owned by `trader_owner` with no grant to `trader_app` or `PUBLIC`. Re-running skips applied files, so the script is safe to repeat even though the SQL itself (`CREATE TABLE`) is not idempotent. If an applied file's content changed, the script **fails** instead of silently skipping it: add a new numbered migration instead of editing an old one.
+- File names must match `NNN_name.sql` (three digits, lowercase).
+- The owner password is read **inside the container** from its own environment (`TRADER_OWNER_PASSWORD`, set by `compose.yaml`). It is never an argument of `docker`/`psql` and is never printed; the script does not read `.env`.
+- There is no automatic down-migration. To roll back, restore from a backup or recreate the volume (`docker compose down -v`, destroys data).
 
 ## Password rotation
 
@@ -61,21 +75,34 @@ Rotating `POSTGRES_SUPERUSER_PASSWORD` works the same way (`ALTER ROLE postgres 
 The init script only **creates** roles and databases. It runs no `GRANT`/`REVOKE`/`ALTER DEFAULT PRIVILEGES` on trader objects: **all trader grants come from the migrations (PR #5)**, the single source of truth for permissions. Do not add grants here.
 
 - `trader_owner` — owns the `trader` database and creates the trader objects. **For migrations only.** Not passed to the `trader` service.
-- `trader_app` — what the application uses (`TRADER_PG_DSN`). It has no privileges on trader objects until the migrations grant them; the intended design is SELECT + EXECUTE only, with writes through owner-owned `SECURITY DEFINER` functions created by PR #5's migrations.
+- `trader_app` — what the application uses (`TRADER_PG_DSN`). It has no privileges on trader objects until the migrations grant them. After `001_trial_registry.sql` it has `SELECT` on `trial_registry` and `trial_registry_event` and `EXECUTE` on `trial_registry_append` / `trial_registry_event_append` (owner-owned `SECURITY DEFINER` functions); nothing else.
 - `mlflow` — owns the separate `mlflow` database (not trader permissions).
 
 **Triggers and append-only guards do not protect against the owner role.** The owner can disable triggers, drop or rewrite tables. Keep `trader_owner` for migrations only, never hand its password to the running application, and treat any use of it as an audited operation.
 
 ## Verification
 
-`deploy/verify.sh` checks (secret values are never printed):
+`deploy/verify.sh` checks (secret values are never printed; every check prints `PASS`/`FAIL`, and the exit code is non-zero if any `FAIL`):
 
 1. all services are `healthy`;
-2. **baseline only**: as `trader_app`, INSERT, UPDATE, DELETE, TRUNCATE and CREATE TABLE against a probe table created by `trader_owner` fail with `permission denied` (no grants exist at init time; the probe table is dropped afterwards). This does not prove the privileges on `trial_registry`. The real check comes after the PR #5 migrations are applied: a direct INSERT into `trial_registry` as `trader_app` must get `permission denied`, and the write-function call must succeed;
-3. the MLflow API responds (and reads its Postgres backend);
-4. the Prometheus target `trader` is up;
-5. Grafana's provisioned datasource reports health `OK` (the placeholder trader serves no series yet, so dashboards are empty);
-6. no password value appears in `docker compose logs`.
+2. **baseline only**, before any migration: as `trader_app`, INSERT, UPDATE, DELETE, TRUNCATE and CREATE TABLE against a probe table created by `trader_owner` fail with `permission denied` (init grants nothing; the probe table is dropped afterwards). This says nothing about `trial_registry`;
+3. **real `trial_registry` grants**, after `deploy/migrate.sh` has applied the migrations. As `trader_app`:
+   - `SELECT` on both registry tables works;
+   - INSERT / UPDATE / DELETE / TRUNCATE on `trial_registry` and `trial_registry_event` fail with `permission denied for table`; DROP TABLE and `ALTER TABLE ... DISABLE TRIGGER ALL` fail with `must be owner of table`; DROP FUNCTION on the append function fails with `must be owner`;
+   - `nextval` on both identity sequences, direct calls to `trial_registry_hash` and `trial_registry_json_string`, and CREATE TABLE in `public` fail with `permission denied`;
+   - `trial_registry_append` and `trial_registry_event_append` succeed and chain, including under `DateStyle='SQL, DMY'`, `TimeZone='Asia/Tokyo'`, `extra_float_digits=0` (dates are stored as ISO);
+   - the repository's Python `verify_trial_chain` / `verify_event_chain` (via `deploy/verify_trial_registry.py`) pass on the whole registry;
+   - **negative control**: as `trader_owner`, inside a transaction that is always rolled back, the row triggers are disabled and a stored field is changed; the verifier must then fail with `row hash does not match its fields`. Afterwards the triggers must be enabled again, the chains must verify and the counts must be unchanged;
+   - as `trader_owner`, UPDATE / DELETE / TRUNCATE are stopped by the reject triggers;
+   - row counts are unchanged by every denied statement and grow by exactly the appended rows (monotonic);
+4. the MLflow API responds (and reads its Postgres backend);
+5. the Prometheus target `trader` is up;
+6. Grafana's provisioned datasource reports health `OK` (the placeholder trader serves no series yet, so dashboards are empty);
+7. no password value appears in `docker compose logs`.
+
+The registry is append-only by design, so every run of `verify.sh` **adds 2 trials and 2 events** that it cannot remove. Use a throwaway stack (`docker compose down -v` afterwards), not a registry with real data. Denied statements and the owner checks run inside `BEGIN ... ROLLBACK`, so a missing guard cannot alter existing rows.
+
+Host requirements for check 3: `uv` (preferred) or Python >= 3.12, and GNU `stdbuf` (coreutils; used by the repo's `PsqlSession`). No Postgres client is needed on the host: `psql` runs inside the container. Use a unique `COMPOSE_PROJECT_NAME` and free `MLFLOW_HOST_PORT` / `PROMETHEUS_HOST_PORT` / `GRAFANA_HOST_PORT` in `.env` if another stack runs on the same machine.
 
 Manual checks: Grafana at `http://127.0.0.1:3000` (admin user `GRAFANA_ADMIN_USER`, password from `.env`), MLflow at `http://127.0.0.1:5000`.
 
@@ -125,3 +152,4 @@ Rollback of a bad change: `git checkout` the previous commit, then `docker compo
 
 - A clean-VM rehearsal of this stack under libvirt comes later; the timings and checks above were run on the developer PC.
 - The trader service and Prometheus exporter (placeholder only; the exporter from #8 is not wired into compose), Alertmanager, dashboards, TLS and reverse proxy, backups/restore drills.
+- A CI job that runs `deploy/verify.sh` against a compose stack (the `trial-registry` CI job only tests the migration against a plain Postgres service).
