@@ -20,6 +20,8 @@ chain tail, assigns `trial_id` or `event_id` with `nextval`, reads
 `clock_timestamp()`, and computes `row_hash`. The caller does not choose the id
 or the timestamp.
 
+Writers must use READ COMMITTED; under REPEATABLE READ, a race fails closed with a `prev_hash_unique` violation.
+
 The row triggers reject `UPDATE`, `DELETE`, and `TRUNCATE` while they are
 enabled, including for the table owner. They do not stop the owner or a
 superuser from running `ALTER TABLE ... DISABLE TRIGGER` and then changing a

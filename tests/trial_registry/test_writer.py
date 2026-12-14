@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import threading
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from jev_trading_lab.trial_registry import (
     append_trial,
     read_events,
     read_trials,
+    trial_row_hash,
     verify_event_chain,
     verify_trial_chain,
 )
@@ -109,6 +111,77 @@ def test_app_role_appends_a_chain_that_verifies(database: str) -> None:
     assert events[0]["mlflow_run_id"] is None
     verify_event_chain(events)
     session.close()
+
+
+def test_hostile_session_settings_still_verify(database: str) -> None:
+    session = PsqlSession(_target(database))
+    session.query("SET ROLE trader_app")
+    session.query("SET datestyle = 'SQL, DMY'")
+    session.query("SET TimeZone = 'Asia/Tokyo'")
+    session.query("SET extra_float_digits = 0")
+    append_trial(session, _trial("date-style", 11))
+    trial_id = int(
+        session.query(
+            "SELECT trial_id FROM trial_registry WHERE trial_key = 'date-style'"
+        )
+    )
+    append_event(
+        session,
+        {"trial_id": trial_id, "event": "finished", "detail": "done"},
+    )
+    rows = read_trials(session)
+    verify_trial_chain(rows)
+    verify_event_chain(read_events(session))
+    stored = next(row for row in rows if row["trial_key"] == "date-style")
+    assert stored["window_start"] == "2026-01-01"
+    assert stored["window_end"] == "2026-06-01"
+    assert type(stored["recorded_at"]) is int
+    session.close()
+
+
+def test_sql_hash_matches_the_python_golden(database: str) -> None:
+    fields = {
+        "trial_id": 1,
+        "recorded_at": 1_797_209_986_778_127,
+        "experiment_id": 'exp "1"',
+        "trial_key": "key",
+        "kind": "backtest",
+        "role": "candidate",
+        "strategy_id": "swing",
+        "strategy_version": "1",
+        "git_commit": "abc",
+        "data_snapshot_hash": "snap",
+        "model_name_version": "jev-1",
+        "prompt_hash": "prompt",
+        "cost_model_version": "cost",
+        "thresholds_version": "thr",
+        "seed": 7,
+        "window_start": date(2026, 1, 1),
+        "window_end": date(2026, 6, 1),
+        "params_hash": "params",
+        "prev_row_hash": "",
+    }
+    expected = "cf3037a41b3faa336cb923d3de2aee38b9bcbfec9aaa2e004e38f0ab58e3e53b"
+    assert trial_row_hash(fields) == expected
+    payload = (
+        '{"cost_model_version":"cost","data_snapshot_hash":"snap",'
+        '"experiment_id":"exp \\"1\\"","git_commit":"abc","kind":"backtest",'
+        '"model_name_version":"jev-1","params_hash":"params","prev_row_hash":"",'
+        '"prompt_hash":"prompt","recorded_at":1797209986778127,"role":"candidate",'
+        '"seed":7,"strategy_id":"swing","strategy_version":"1",'
+        '"thresholds_version":"thr","trial_id":1,"trial_key":"key",'
+        '"window_end":"2026-06-01","window_start":"2026-01-01"}'
+    )
+    session = PsqlSession(_target(database))
+    session.query("SET datestyle = 'SQL, DMY'")
+    session.query("SET TimeZone = 'Asia/Tokyo'")
+    session.query("SET extra_float_digits = 0")
+    quoted = payload.replace("'", "''")
+    sql_hash = session.query(
+        f"SELECT public.trial_registry_hash('trial_registry', '{quoted}')"
+    )
+    session.close()
+    assert sql_hash == expected
 
 
 def test_writer_rejects_a_caller_supplied_row_hash(database: str) -> None:

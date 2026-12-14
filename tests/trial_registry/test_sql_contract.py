@@ -59,7 +59,16 @@ def test_sql_separates_owner_and_app_privileges() -> None:
     assert "GRANT SELECT ON TABLE trial_registry_event TO trader_app" in SQL
     assert "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE trial_registry" in SQL
     assert "SECURITY DEFINER" in SQL
-    assert SQL.count("SET search_path = pg_catalog, pg_temp") == 2
+    assert SQL.count("SET search_path = pg_catalog, pg_temp") == 3
+    assert SQL.count("SET datestyle = 'ISO, YMD'") == 3
+    assert SQL.count("SET TimeZone = 'UTC'") == 3
+    assert SQL.count("SET extra_float_digits = 3") == 3
+    assert "pgcrypto" not in SQL
+    assert "pg_catalog.sha256" in SQL
+    assert "to_char(window_start, 'YYYY-MM-DD')" in SQL
+    assert "to_char(window_end, 'YYYY-MM-DD')" in SQL
+    assert "window_start::text" not in SQL
+    assert "window_end::text" not in SQL
     assert "pg_catalog, public" not in SQL
     assert "REVOKE CREATE ON SCHEMA public FROM PUBLIC" in SQL
     assert "GRANT EXECUTE ON FUNCTION trial_registry_append(" in SQL

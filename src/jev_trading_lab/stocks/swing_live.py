@@ -24,12 +24,12 @@ from jev_trading_lab.stocks.market_data import (
 from jev_trading_lab.stocks.slice import (
     DEFAULT_SYMBOLS,
     Decision,
-    Quote,
+    SnapshotQuote,
     _chained_decision,
 )
 from jev_trading_lab.stocks.swing_replay import _atr, replay
 
-Decider = Callable[[bytes, list[Quote]], tuple[Decision, list[Decision]]]
+Decider = Callable[[bytes, list[SnapshotQuote]], tuple[Decision, list[Decision]]]
 
 
 def _payload(bar: DailyBar) -> dict[str, str | int]:
@@ -158,12 +158,16 @@ def observe_session(
                 )
         if clock is not None and datetime_to_utc_us(clock()) >= deadline:
             raise ValueError("snapshot not reserved before next open")
+        # Swing decides after the official close and fills at the next open.
+        # The quote is that daily bar's close, not a last-trade tick. The
+        # intraday freshness gate in slice._validate_quotes applies only to
+        # observe_public; do not route this path through it.
         quote_stamp = (
             source_stamp * 1_000_000
             if source_stamp is not None
             else calendar.official_close_us(latest.session)
         )
-        quotes: list[Quote] = [
+        quotes: list[SnapshotQuote] = [
             {
                 "symbol": latest.symbol,
                 "timestamp": utc_us_to_datetime(quote_stamp).isoformat(),
@@ -303,7 +307,9 @@ def observe_swing(symbol: str, output_dir: Path) -> dict[str, Any]:
             raise ValueError("invalid dividend date")
         dividend_sessions.add(datetime.fromtimestamp(stamp, UTC).date())
 
-    def decide(snapshot: bytes, quotes: list[Quote]) -> tuple[Decision, list[Decision]]:
+    def decide(
+        snapshot: bytes, quotes: list[SnapshotQuote]
+    ) -> tuple[Decision, list[Decision]]:
         return _chained_decision(snapshot, quotes, before_deadline=before_deadline)
 
     (next_session,) = cal.session_dates_strictly_after(latest.session, count=1)

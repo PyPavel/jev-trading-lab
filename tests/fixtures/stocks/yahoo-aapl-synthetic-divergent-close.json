@@ -1,0 +1,27 @@
+{
+  "chart": {
+    "error": null,
+    "result": [
+      {
+        "meta": {
+          "currency": "USD",
+          "symbol": "AAPL",
+          "exchangeName": "NMS",
+          "instrumentType": "EQUITY",
+          "regularMarketTime": 1796748759,
+          "regularMarketPrice": 351.55,
+          "exchangeTimezoneName": "America/New_York",
+          "dataGranularity": "1d"
+        },
+        "timestamp": [1796653800, 1796740200],
+        "indicators": {
+          "quote": [
+            {
+              "close": [349.46, 100.0]
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

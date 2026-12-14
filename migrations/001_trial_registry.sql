@@ -90,8 +90,6 @@ BEFORE TRUNCATE ON trial_registry_event
 FOR EACH STATEMENT
 EXECUTE FUNCTION trial_registry_reject_write();
 
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
-
 -- JSON text matching Python json.dumps(ensure_ascii=False, separators=(",", ":")).
 -- NULL is hashed as "" , the same mapping as trial_registry._hash_value.
 CREATE FUNCTION trial_registry_json_string(value text)
@@ -142,19 +140,21 @@ CREATE FUNCTION trial_registry_hash(namespace text, payload text)
 RETURNS text
 LANGUAGE sql
 IMMUTABLE
-SET search_path = pg_catalog
+SET search_path = pg_catalog, pg_temp
+SET datestyle = 'ISO, YMD'
+SET TimeZone = 'UTC'
+SET extra_float_digits = 3
 AS $fn$
-    SELECT encode(
-        public.digest(
-            convert_to(
+    SELECT pg_catalog.encode(
+        pg_catalog.sha256(
+            pg_catalog.convert_to(
                 '{"namespace":'
                     || public.trial_registry_json_string(namespace)
                     || ',"payload":'
                     || payload
                     || '}',
                 'UTF8'
-            ),
-            'sha256'
+            )
         ),
         'hex'
     );
@@ -184,6 +184,9 @@ RETURNS json
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
+SET datestyle = 'ISO, YMD'
+SET TimeZone = 'UTC'
+SET extra_float_digits = 3
 AS $fn$
 #variable_conflict use_variable
 DECLARE
@@ -227,9 +230,14 @@ BEGIN
         || public.trial_registry_json_string(thresholds_version)
         || ',"trial_id":' || assigned::text
         || ',"trial_key":' || public.trial_registry_json_string(trial_key)
-        || ',"window_end":' || public.trial_registry_json_string(window_end::text)
+        || ',"window_end":'
+        || public.trial_registry_json_string(
+            pg_catalog.to_char(window_end, 'YYYY-MM-DD')
+        )
         || ',"window_start":'
-        || public.trial_registry_json_string(window_start::text)
+        || public.trial_registry_json_string(
+            pg_catalog.to_char(window_start, 'YYYY-MM-DD')
+        )
         || '}';
     digest := public.trial_registry_hash('trial_registry', payload);
     INSERT INTO public.trial_registry (
@@ -285,6 +293,9 @@ RETURNS json
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
+SET datestyle = 'ISO, YMD'
+SET TimeZone = 'UTC'
+SET extra_float_digits = 3
 AS $fn$
 #variable_conflict use_variable
 DECLARE

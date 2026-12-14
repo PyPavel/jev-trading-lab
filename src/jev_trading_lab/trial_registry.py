@@ -162,7 +162,7 @@ def _hash_value(name: str, value: object) -> int | str:
             "recorded_at must be a timezone-aware datetime or epoch microseconds"
         )
     if name in {"window_start", "window_end"} and type(value) is date:
-        return value.isoformat()
+        return value.strftime("%Y-%m-%d")
     if name in _INT_FIELDS:
         if type(value) is not int:
             raise ValueError(f"{name} must be an integer")
@@ -265,12 +265,14 @@ def read_trials(session: PsqlSession) -> list[dict[str, object]]:
         """
         SELECT row_to_json(q)::text FROM (
             SELECT trial_id,
-                   ((EXTRACT(EPOCH FROM recorded_at) * 1000000)::bigint) AS recorded_at,
+                   (
+                       (EXTRACT(EPOCH FROM recorded_at) * 1000000)::bigint
+                   ) AS recorded_at,
                    experiment_id, trial_key, kind, role, strategy_id, strategy_version,
                    git_commit, data_snapshot_hash, model_name_version, prompt_hash,
                    cost_model_version, thresholds_version, seed,
-                   window_start::text AS window_start,
-                   window_end::text AS window_end,
+                   pg_catalog.to_char(window_start, 'YYYY-MM-DD') AS window_start,
+                   pg_catalog.to_char(window_end, 'YYYY-MM-DD') AS window_end,
                    params_hash, prev_row_hash, row_hash
             FROM trial_registry
             ORDER BY trial_id
@@ -286,7 +288,9 @@ def read_events(session: PsqlSession) -> list[dict[str, object]]:
         """
         SELECT row_to_json(q)::text FROM (
             SELECT event_id, trial_id,
-                   ((EXTRACT(EPOCH FROM recorded_at) * 1000000)::bigint) AS recorded_at,
+                   (
+                       (EXTRACT(EPOCH FROM recorded_at) * 1000000)::bigint
+                   ) AS recorded_at,
                    event, mlflow_run_id, detail, prev_row_hash, row_hash
             FROM trial_registry_event
             ORDER BY event_id
@@ -369,7 +373,7 @@ def _text(value: object, name: str) -> str:
 
 def _date_text(value: object, name: str) -> str:
     if type(value) is date:
-        return value.isoformat()
+        return value.strftime("%Y-%m-%d")
     if type(value) is str:
         date.fromisoformat(value)
         return value

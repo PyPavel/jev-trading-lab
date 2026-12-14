@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 import pytest
 
@@ -98,6 +98,35 @@ def test_event_hash_uses_empty_string_for_a_missing_mlflow_id() -> None:
     }
     fields["row_hash"] = event_row_hash(fields)
     verify_event_chain((fields,))
+
+
+def test_date_window_hashes_as_ymd_and_recorded_at_as_micros() -> None:
+    # Compact sorted JSON. Dates are strftime %Y-%m-%d. recorded_at is the
+    # decimal int of UTC epoch microseconds. Independent of DateStyle.
+    fields: dict[str, object] = {
+        "trial_id": 1,
+        "recorded_at": 1_797_209_986_778_127,
+        "experiment_id": 'exp "1"',
+        "trial_key": "key",
+        "kind": "backtest",
+        "role": "candidate",
+        "strategy_id": "swing",
+        "strategy_version": "1",
+        "git_commit": "abc",
+        "data_snapshot_hash": "snap",
+        "model_name_version": "jev-1",
+        "prompt_hash": "prompt",
+        "cost_model_version": "cost",
+        "thresholds_version": "thr",
+        "seed": 7,
+        "window_start": date(2026, 1, 1),
+        "window_end": date(2026, 6, 1),
+        "params_hash": "params",
+        "prev_row_hash": "",
+    }
+    assert trial_row_hash(fields) == (
+        "cf3037a41b3faa336cb923d3de2aee38b9bcbfec9aaa2e004e38f0ab58e3e53b"
+    )
 
 
 def test_dsr_count_is_distinct_candidate_backtest_and_llm_eval_keys() -> None:

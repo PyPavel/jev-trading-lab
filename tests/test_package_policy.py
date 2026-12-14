@@ -158,13 +158,16 @@ _APPROVED_SOURCE_DIRS = frozenset(
 _APPROVED_CONFIG_DIRS = frozenset({"config"})
 _APPROVED_CONFIG_HASHES = {
     "config/phase1.example.json": (
-        "a00a946de70981b76ac3766218599f8f10b85833e1b53be00a3c2a0c6bd43f1b"
+        "5f562b01a8961382392fd784d51cc4c34667a17fd0e625e16bb91d491d469d3d"
     )
 }
 _APPROVED_OPERATIONAL_HASHES = {
+    "scripts/gitleaks_gate.sh": (
+        "76582dfe657b5c1631b12346cb345ae0c3cc7a327e54c287117dd0b58fd68674"
+    ),
     "scripts/wheel_migration_smoke.py": (
         "cc9789a277c503e229973cd2eca8662031a451cf3787a2e02143837366bfe68b"
-    )
+    ),
 }
 _APPROVED_SOURCE_HASHES = {
     "src/jev_trading_lab/artifacts/xnys-schedule-2020-2036.json": (
@@ -180,7 +183,7 @@ _APPROVED_SOURCE_HASHES = {
         "0e73742a406e112f269e7b8d5fd205c448eb4fbf49541cab3c669bf7b4dc0dd4"
     ),
     "src/jev_trading_lab/core/manifest.py": (
-        "43c98f3eb07039c7ad6581dd23a533e60e078e65c3e24d6963f686c8f6ff70ba"
+        "705b9c29ae7fc5249b272b38b9b44cae3b1ad585e816fe6187221163d37474c9"
     ),
     "src/jev_trading_lab/core/run_window.py": (
         "f90c328655cec51fafcb9850f8a9a8ccecf24f78398ff746814118614e277e51"
@@ -282,16 +285,16 @@ _APPROVED_SOURCE_HASHES = {
         "da51b4d7273004ee8eaeed5950a53874539f687c48375ee09a90fda92f7f41b1"
     ),
     "src/jev_trading_lab/stocks/swing_live.py": (
-        "471d85b344723e7a5937d897b7e8143c614ffe81e20761b21f4075b48d3bfde7"
+        "f9fffd9fd0c6729c4997a54b03124f2a98b4e35a4218458b923743095445d695"
     ),
     "src/jev_trading_lab/stocks/swing_replay.py": (
         "9da5b7958988b100e12f1d97a1048088d1d258e149f21c45f95b9117176c24e1"
     ),
     "src/jev_trading_lab/stocks/slice.py": (
-        "f89b366f08ac03d05f9ce2677a9b6457d760978cedd92537ffc49715357d043e"
+        "2562f0bac6c6618e671d207b30fafc671591933ccb090786e6ab96eb68ed4bcb"
     ),
     "src/jev_trading_lab/trial_registry.py": (
-        "32d9311bb43bbaf82475533f8a498c29beb343ffabce23b2c97b6892a5418be8"
+        "7bfd612d44a47d02ef769b75dcc34cc400700fccd318280a705cfac41c77fcc8"
     ),
     "src/jev_trading_lab/metrics.py": (
         "874c655d9e81cad93a110254da82a7d204ab43b4fad014fb3c118f57adffc66f"
@@ -350,10 +353,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "70685a59bc05755d98591a2f7b8faf5177510f25eb3e43edf8bbee95f9dff65f"
+    "a7a9c8f360d00493e956c8f550bedffe0a09ca629bc92eef6c87204a4082ed76"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "77d945740e020b0f95506a229b36bb8d2a772d6dd65a05e51eecfc8743751e2f"
+    "1802b90c7fc8a3950139e7d32eeb5ab69574d23cb7b5479d80ee39c62695bc2e"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",
@@ -808,7 +811,7 @@ def _initialize_approved_source_fixture(tmp_path: Path) -> Path:
     workflow.write_bytes((ROOT / ".github/workflows/ci.yml").read_bytes())
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    for name in ("policy_preflight.py", "wheel_migration_smoke.py"):
+    for name in ("policy_preflight.py", "wheel_migration_smoke.py", "gitleaks_gate.sh"):
         (scripts / name).write_bytes((ROOT / "scripts" / name).read_bytes())
     config = tmp_path / "config/phase1.example.json"
     config.parent.mkdir()

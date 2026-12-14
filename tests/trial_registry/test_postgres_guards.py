@@ -131,7 +131,12 @@ def test_app_role_cannot_update_delete_or_truncate(database: str, table: str) ->
 
 
 def test_role_without_grants_cannot_call_the_append_functions(database: str) -> None:
-    created = _psql(database, "CREATE ROLE trader_nogrant NOLOGIN")
+    created = _psql(
+        database,
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles "
+        "WHERE rolname = 'trader_nogrant') THEN "
+        "CREATE ROLE trader_nogrant NOLOGIN; END IF; END $$",
+    )
     assert created.returncode == 0, created.stderr
     _fail(
         database,

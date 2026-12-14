@@ -16,3 +16,4 @@ __pycache__/
 .venv/
 dist/
 build/
+.rotate-pw
