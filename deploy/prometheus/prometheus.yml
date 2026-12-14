@@ -1,0 +1,17 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # Trader metrics port. Until the real Prometheus exporter lands, the trader
+  # container serves an empty placeholder /metrics on 9108 (target is up, no series).
+  - job_name: trader
+    # The placeholder server sends no text/plain content type; the real exporter will.
+    fallback_scrape_protocol: PrometheusText1.0.0
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["trader:9108"]
