@@ -72,6 +72,7 @@ services:
       context: .
       dockerfile: Dockerfile
     image: jev-trading-lab/trader:dev
+    command: ["python", "-m", "jev_trading_lab.exporter"]
     read_only: true
     tmpfs:
       - /tmp

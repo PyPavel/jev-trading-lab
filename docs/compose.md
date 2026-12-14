@@ -1,6 +1,6 @@
 # Docker Compose stack (P1 skeleton)
 
-Local stack for the trading lab: **postgres 16**, **mlflow**, **prometheus**, **grafana** and a **trader** placeholder. Everything is defined in `compose.yaml`; configuration is **environment only** (no defaults for any secret).
+Local stack for the trading lab: **postgres 16**, **mlflow**, **prometheus**, **grafana** and the **trader** metrics process. Everything is defined in `compose.yaml`; configuration is **environment only** (no defaults for any secret).
 
 | Service | Purpose | Host port (127.0.0.1 only) |
 |---|---|---|
@@ -75,7 +75,7 @@ Rotating `POSTGRES_SUPERUSER_PASSWORD` works the same way (`ALTER ROLE postgres 
 The init script only **creates** roles and databases. It runs no `GRANT`/`REVOKE`/`ALTER DEFAULT PRIVILEGES` on trader objects: **all trader grants come from the migrations (PR #5)**, the single source of truth for permissions. Do not add grants here.
 
 - `trader_owner` — owns the `trader` database and creates the trader objects. **For migrations only.** Not passed to the `trader` service.
-- `trader_app` — what the application uses (`TRADER_PG_DSN`). It has no privileges on trader objects until the migrations grant them. After `001_trial_registry.sql` it has `SELECT` on `trial_registry` and `trial_registry_event` and `EXECUTE` on `trial_registry_append` / `trial_registry_event_append` (owner-owned `SECURITY DEFINER` functions); nothing else.
+- `trader_app` — what the application uses. The exporter reads `TRADER_APP_PASSWORD` from the environment, the same way `deploy/migrate.sh` reads `TRADER_OWNER_PASSWORD`, and opens the database from `TRADER_PG_HOST`, `TRADER_PG_PORT`, and `TRADER_PG_DATABASE`. The password is not written into compose, CI, or this document. `trader_app` has no privileges on trader objects until the migrations grant them. After `001_trial_registry.sql` it has `SELECT` on `trial_registry` and `trial_registry_event` and `EXECUTE` on `trial_registry_append` / `trial_registry_event_append` (owner-owned `SECURITY DEFINER` functions); nothing else.
 - `mlflow` — owns the separate `mlflow` database (not trader permissions).
 
 **Triggers and append-only guards do not protect against the owner role.** The owner can disable triggers, drop or rewrite tables. Keep `trader_owner` for migrations only, never hand its password to the running application, and treat any use of it as an audited operation.
@@ -97,7 +97,7 @@ The init script only **creates** roles and databases. It runs no `GRANT`/`REVOKE
    - row counts are unchanged by every denied statement and grow by exactly the appended rows (monotonic);
 4. the MLflow API responds (and reads its Postgres backend);
 5. the Prometheus target `trader` is up;
-6. Grafana's provisioned datasource reports health `OK` (the placeholder trader serves no series yet, so dashboards are empty);
+6. Grafana's provisioned datasource reports health `OK` (no dashboard panels are provisioned yet);
 7. no password value appears in `docker compose logs`.
 
 The registry is append-only by design, so every run of `verify.sh` **adds 2 trials and 2 events** that it cannot remove. Use a throwaway stack (`docker compose down -v` afterwards), not a registry with real data. Denied statements and the owner checks run inside `BEGIN ... ROLLBACK`, so a missing guard cannot alter existing rows.
@@ -126,5 +126,5 @@ Rollback of a bad change: `git checkout` the previous commit, then `docker compo
 ## Not yet covered
 
 - A clean-VM rehearsal of this stack under libvirt comes later; the timings and checks above were run on the developer PC.
-- The trader service and Prometheus exporter (placeholder only), dashboards, TLS and reverse proxy, backups/restore drills.
+- Dashboard panels, TLS and reverse proxy, backups/restore drills. The trader process serves `/metrics` on 9108.
 - A CI job that runs `deploy/verify.sh` against a compose stack (the `trial-registry` CI job only tests the migration against a plain Postgres service).

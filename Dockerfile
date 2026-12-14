@@ -20,9 +20,7 @@ ENV PATH=/opt/venv/bin:$PATH \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 COPY --from=build /opt/venv /opt/venv
-RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin trader \
-    && mkdir -p /srv/placeholder \
-    && : > /srv/placeholder/metrics
+RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin trader
 USER 10001:10001
 EXPOSE 9108
 CMD ["python", "-m", "jev_trading_lab.exporter"]
