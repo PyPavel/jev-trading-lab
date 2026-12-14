@@ -122,10 +122,12 @@ Manual checks: Grafana at `http://127.0.0.1:3000` (admin user `GRAFANA_ADMIN_USE
 | `TrialRegistryRowsBelowMax` | `trader_trial_registry_rows < max_over_time(trader_trial_registry_rows[30d])` | 1m | **Main.** The registry only grows, so any count below its 30 day maximum means rows were deleted or lost. It also catches a drop that happened during a scrape gap of any length under 30 days, and keeps firing until the count is back at the earlier maximum. |
 | `TrialRegistryRowsDropped` | `delta(trader_trial_registry_rows[10m]) < 0` | 0m | Fast secondary signal. Blind spot: a drop across a gap longer than 10 minutes. |
 | `TrialRegistryRowsDecreaseObserved` | `increase(trader_trial_registry_rows_decrease_total[1h]) > 0` | 0m | Fast secondary signal from the exporter's drop counter (+1 per observed drop). Blind spots: drops while the exporter was down or across an exporter restart. |
+| `TrialRegistryRowsAbsent` | `absent(trader_trial_registry_rows) or absent(trader_trial_registry_rows_decrease_total)` | 5m | The registry is not observed: the gauge or the drop counter is missing (exporter dead, not wired, or target down). While it fires, the three rules above cannot see deletions. **Fires on the current stack**, because the exporter is not wired into compose yet; this is expected until the exporter PR lands. |
+| `TraderTargetDown` | `up{job="trader"} == 0` | 2m | The Prometheus scrape of the `trader` target fails. A target that answers without the registry series stays `up`, which is what `TrialRegistryRowsAbsent` covers. |
 
 - Metric names come from `docs/metrics_dictionary.yaml` v1.1 and `src/jev_trading_lab/exporter.py` (`trader_` + dictionary name).
 - `for: 1m` on the main rule ignores a single bad evaluation; a real drop is still reported within about 75 s (1m plus one 15 s evaluation). The secondary rules fire on the first evaluation.
-- Retention is `--storage.tsdb.retention.time=30d` (was 90d), which matches the 30d window of the main rule. Samples older than 30 days are not available to `max_over_time`.
+- Retention stays `--storage.tsdb.retention.time=90d`, longer than the 30d window of the main rule, so the window is fully covered and metric history is kept for 90 days.
 - Unit tests: `deploy/prometheus/tests/trial_registry_test.yml`, run by the CI job `prometheus-rules` with `promtool` from the same digest-pinned `prom/prometheus:v3.5.0` image as compose:
 
   ```bash
@@ -135,7 +137,7 @@ Manual checks: Grafana at `http://127.0.0.1:3000` (admin user `GRAFANA_ADMIN_USE
   ```
 
 - Loaded rules: `curl -s http://127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}/api/v1/rules`.
-- **Known gap:** the `trader` container still serves an empty placeholder `/metrics`, because the phase-1 exporter is not wired into compose. Prometheus therefore does not scrape `trader_trial_registry_rows` yet, and these alerts cannot fire until the exporter runs in the stack.
+- **Known gap:** the `trader` container still serves an empty placeholder `/metrics`, because the phase-1 exporter is not wired into compose. Prometheus therefore does not scrape `trader_trial_registry_rows` yet, so the three drop alerts cannot fire until the exporter runs in the stack. `TrialRegistryRowsAbsent` fires instead, so the stack does not look healthy while the registry is unobserved.
 - **Alertmanager is not included yet.** Firing alerts are visible in the Prometheus UI (`/alerts`) and API only; there is no notification routing.
 
 ## Teardown and rollback

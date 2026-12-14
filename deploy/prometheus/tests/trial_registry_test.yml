@@ -64,6 +64,10 @@ tests:
                 1 in the last hour. The append-only registry
                 lost rows. Check the hash chain.
 
+      - eval_time: 9m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts: []
+
   # 2. Drop 4 -> 3 across a 2 hour scrape gap (stale marker at 5m, nothing
   #    until 2h05m). delta[10m] cannot see it once the gap is over; the main
   #    max_over_time rule still fires. The exporter restart resets its counter,
@@ -112,6 +116,28 @@ tests:
         alertname: TrialRegistryRowsDecreaseObserved
         exp_alerts: []
 
+      - eval_time: 9m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts: []
+      - eval_time: 2h4m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: trial_registry metrics are missing from Prometheus
+              description: >-
+                trader_trial_registry_rows or
+                trader_trial_registry_rows_decrease_total has been absent for 5
+                minutes. The exporter is dead, not wired, or its target is down, so
+                the registry is not observed and deletions would go unnoticed.
+      - eval_time: 2h5m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts: []
+      - eval_time: 2h16m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts: []
+
   # 3. Monotonic growth: nothing fires.
   - interval: 1m
     input_series:
@@ -128,6 +154,10 @@ tests:
         exp_alerts: []
       - eval_time: 9m
         alertname: TrialRegistryRowsDecreaseObserved
+        exp_alerts: []
+
+      - eval_time: 9m
+        alertname: TrialRegistryRowsAbsent
         exp_alerts: []
 
   # 4. Counter increment alone (the gauge already recovered to its maximum,
@@ -159,3 +189,181 @@ tests:
       - eval_time: 3m
         alertname: TrialRegistryRowsDropped
         exp_alerts: []
+
+  # 5. Series absent from the start (exporter not wired, as on the current
+  #    compose stack): TrialRegistryRowsAbsent is pending before 5m and fires
+  #    from 5m. The three drop rules cannot see anything and stay silent.
+  - interval: 1m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts: [] # pending: for: 5m
+      - eval_time: 5m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: trial_registry metrics are missing from Prometheus
+              description: >-
+                trader_trial_registry_rows or
+                trader_trial_registry_rows_decrease_total has been absent for 5
+                minutes. The exporter is dead, not wired, or its target is down, so
+                the registry is not observed and deletions would go unnoticed.
+      - eval_time: 10m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: trial_registry metrics are missing from Prometheus
+              description: >-
+                trader_trial_registry_rows or
+                trader_trial_registry_rows_decrease_total has been absent for 5
+                minutes. The exporter is dead, not wired, or its target is down, so
+                the registry is not observed and deletions would go unnoticed.
+      - eval_time: 10m
+        alertname: TrialRegistryRowsBelowMax
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: TrialRegistryRowsDropped
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: TrialRegistryRowsDecreaseObserved
+        exp_alerts: []
+
+  # 6. Series present and growing: TrialRegistryRowsAbsent does not fire.
+  - interval: 1m
+    input_series:
+      - series: trader_trial_registry_rows
+        values: 0 1 2 3 4 5 6 7 8 9 10 11
+      - series: trader_trial_registry_rows_decrease_total
+        values: 0 0 0 0 0 0 0 0 0 0 0 0
+      - series: up{job="trader", instance="trader:9108"}
+        values: 1 1 1 1 1 1 1 1 1 1 1 1
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: TraderTargetDown
+        exp_alerts: []
+
+  # 7. Series disappears: both series end with a stale marker at 5m. The absent
+  #    rule becomes pending at 5m and fires at 10m. The target itself stays up
+  #    (the placeholder answers /metrics without these series), so
+  #    TraderTargetDown stays silent: this is why the absent rule is needed.
+  - interval: 1m
+    input_series:
+      - series: trader_trial_registry_rows
+        values: 4 4 4 4 4 stale _ _ _ _ _ _ _ _ _
+      - series: trader_trial_registry_rows_decrease_total
+        values: 0 0 0 0 0 stale _ _ _ _ _ _ _ _ _
+      - series: up{job="trader", instance="trader:9108"}
+        values: 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts: [] # pending: absent since 5m, for: 5m
+      - eval_time: 10m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: trial_registry metrics are missing from Prometheus
+              description: >-
+                trader_trial_registry_rows or
+                trader_trial_registry_rows_decrease_total has been absent for 5
+                minutes. The exporter is dead, not wired, or its target is down, so
+                the registry is not observed and deletions would go unnoticed.
+      - eval_time: 14m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: trial_registry metrics are missing from Prometheus
+              description: >-
+                trader_trial_registry_rows or
+                trader_trial_registry_rows_decrease_total has been absent for 5
+                minutes. The exporter is dead, not wired, or its target is down, so
+                the registry is not observed and deletions would go unnoticed.
+      - eval_time: 14m
+        alertname: TraderTargetDown
+        exp_alerts: []
+
+  # 8. Only the drop counter disappears (gauge still exported): the "or" side
+  #    of the absent rule fires.
+  - interval: 1m
+    input_series:
+      - series: trader_trial_registry_rows
+        values: 4 4 4 4 4 4 4 4 4 4 4 4
+      - series: trader_trial_registry_rows_decrease_total
+        values: 0 0 0 0 0 stale _ _ _ _ _ _
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts: [] # pending
+      - eval_time: 10m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: trial_registry metrics are missing from Prometheus
+              description: >-
+                trader_trial_registry_rows or
+                trader_trial_registry_rows_decrease_total has been absent for 5
+                minutes. The exporter is dead, not wired, or its target is down, so
+                the registry is not observed and deletions would go unnoticed.
+
+  # 9. Target goes down: up{job="trader"} is 0 from 3m. TraderTargetDown is
+  #    pending at 4m and fires at 5m. A failed scrape also makes the series
+  #    stale, so TrialRegistryRowsAbsent fires at 8m. up of another job being 0
+  #    must not trigger TraderTargetDown.
+  - interval: 1m
+    input_series:
+      - series: up{job="trader", instance="trader:9108"}
+        values: 1 1 1 0 0 0 0 0 0 0 0 0
+      - series: up{job="prometheus", instance="localhost:9090"}
+        values: 0 0 0 0 0 0 0 0 0 0 0 0
+      - series: trader_trial_registry_rows
+        values: 4 4 4 stale _ _ _ _ _ _ _ _
+      - series: trader_trial_registry_rows_decrease_total
+        values: 0 0 0 stale _ _ _ _ _ _ _ _
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: TraderTargetDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: TraderTargetDown
+        exp_alerts: [] # pending: for: 2m
+      - eval_time: 5m
+        alertname: TraderTargetDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: trader
+              instance: trader:9108
+            exp_annotations:
+              summary: Prometheus cannot scrape the trader metrics target
+              description: >-
+                The trader scrape target trader:9108 has been down for 2
+                minutes. Registry metrics are not collected while it is down.
+      - eval_time: 7m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts: [] # pending: absent since 3m, for: 5m
+      - eval_time: 8m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: trial_registry metrics are missing from Prometheus
+              description: >-
+                trader_trial_registry_rows or
+                trader_trial_registry_rows_decrease_total has been absent for 5
+                minutes. The exporter is dead, not wired, or its target is down, so
+                the registry is not observed and deletions would go unnoticed.
