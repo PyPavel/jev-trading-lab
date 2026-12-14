@@ -16,10 +16,10 @@ from jev_trading_lab.exporter import (
     P1_METRIC_NAMES,
     QUOTE_AGE_BUCKETS,
     MetricsExporter,
-    log_shared_metrics,
     serve,
 )
 from jev_trading_lab.mlflow_params import MlflowParams
+from tests.support.mlflow_logging import log_shared_metrics
 
 _YAML = Path(__file__).parents[2] / "docs" / "metrics_dictionary.yaml"
 _FORBIDDEN = (
@@ -181,8 +181,8 @@ def test_select_only_row_count_and_other_p1_samples() -> None:
         exporter.observe_quote_age("crypto", 1)
 
 
-def test_trial_registry_rows_never_decrease_across_scrapes() -> None:
-    counts = iter(["2", "5", "3"])
+def test_trial_registry_rows_reports_a_raw_drop_and_counts_it() -> None:
+    counts = iter(["4", "3"])
 
     def query(sql: str) -> str:
         assert sql.startswith("SELECT count(*)")
@@ -191,16 +191,13 @@ def test_trial_registry_rows_never_decrease_across_scrapes() -> None:
     exporter = MetricsExporter()
     port = _free_port()
     serve(exporter, host="127.0.0.1", port=port)
-    seen: list[float] = []
-    for _ in range(3):
-        exporter.refresh_trial_registry_rows(query)
-        body = _scrape(port)
-        match = re.search(r"^trader_trial_registry_rows (\S+)$", body, re.M)
-        assert match is not None
-        seen.append(float(match.group(1)))
-    assert seen == [2.0, 5.0, 5.0]
-    assert seen[1] >= seen[0]
-    assert seen[2] >= seen[1]
+    exporter.refresh_trial_registry_rows(query)
+    first = _scrape(port)
+    exporter.refresh_trial_registry_rows(query)
+    second = _scrape(port)
+    assert re.search(r"^trader_trial_registry_rows 4\.0$", first, re.M)
+    assert re.search(r"^trader_trial_registry_rows 3\.0$", second, re.M)
+    assert re.search(r"^trader_trial_registry_rows_decrease_total 1\.0$", second, re.M)
 
 
 def test_rejected_labels_and_quote_ages_do_not_change_series() -> None:
@@ -236,6 +233,16 @@ def test_rejected_labels_and_quote_ages_do_not_change_series() -> None:
     rendered = exporter.render()
     assert _sample_lines(rendered, "trader_collector_errors_total") == before_errors
     assert 'reason="Live"' not in rendered
+
+
+def test_metrics_port_rejects_values_outside_1_to_65535(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exporter = MetricsExporter()
+    for raw in ("0", "65536", "99999", "-1", "abc"):
+        monkeypatch.setenv("TRADER_METRICS_PORT", raw)
+        with pytest.raises(ValueError, match="TRADER_METRICS_PORT"):
+            serve(exporter)
 
 
 def test_metrics_http_binds_localhost() -> None:
