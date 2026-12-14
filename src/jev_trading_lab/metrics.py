@@ -14,11 +14,13 @@ import math
 import random
 from collections.abc import Callable, Sequence
 from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
+from statistics import NormalDist
 from typing import Final
 
 _TRADING_DAYS: Final = 252
 _CONTEXT: Final = Context(prec=50, rounding=ROUND_HALF_EVEN)
 _EULER: Final = 0.5772156649015329
+_NORM: Final = NormalDist()
 _CI_PROBABILITY: Final = Decimal("0.025")
 _MICROS_PER_USD: Final = 1_000_000
 
@@ -223,18 +225,27 @@ def excess_return_ci95_low(
     return _percentile(samples, _CI_PROBABILITY)
 
 
-def deflated_sharpe(daily_net_returns: Sequence[object], n_trials: int) -> Decimal:
+def deflated_sharpe(
+    daily_net_returns: Sequence[object],
+    n_trials: int,
+    *,
+    trial_sr_variance: Decimal,
+) -> Decimal:
     """Return the Bailey and López de Prado deflated Sharpe probability.
 
     The Sharpe ratio inside the formula is the non-annualised daily ratio.
     Skewness and kurtosis use the observed sample moments with divisor T.
-    ``n_trials`` is passed in; use ``dsr_trial_count`` for the registry definition.
+    Kurtosis is the raw fourth-moment ratio, not the excess kurtosis.
+    ``trial_sr_variance`` is the cross-trial variance of the candidate trials'
+    Sharpe estimates. It is not the variance of this return series. With one
+    trial the benchmark is 0, so the result is the probabilistic Sharpe ratio.
     """
     series = _decimals(daily_net_returns, name="daily net returns")
     if len(series) < 3:
         raise ValueError("deflated sharpe requires at least three daily returns")
-    if type(n_trials) is not int or n_trials < 2:
-        raise ValueError("n_trials must be an integer of at least 2")
+    if type(n_trials) is not int or n_trials < 1:
+        raise ValueError("n_trials must be an integer of at least 1")
+    variance = _nonnegative_decimal(trial_sr_variance, name="trial_sr_variance")
     data = tuple(float(item) for item in series)
     count = len(data)
     mean = sum(data) / count
@@ -249,20 +260,18 @@ def deflated_sharpe(daily_net_returns: Sequence[object], n_trials: int) -> Decim
     ratio = mean / deviation
     skewness = third / deviation**3
     kurtosis = fourth / deviation**4
-    variance = (1 / (count - 1)) * (
-        1 + 0.5 * ratio**2 - skewness * ratio + ((kurtosis - 3) / 4) * ratio**2
-    )
-    if variance <= 0.0:
-        raise ValueError("deflated sharpe variance estimate must be positive")
-    benchmark = math.sqrt(variance) * (
-        (1 - _EULER) * _norm_ppf(1 - 1 / n_trials)
-        + _EULER * _norm_ppf(1 - 1 / (n_trials * math.e))
-    )
-    scale = 1 - skewness * ratio + ((kurtosis - 3) / 4) * ratio**2
+    scale = 1 - skewness * ratio + ((kurtosis - 1) / 4) * ratio**2
     if scale <= 0.0:
         raise ValueError("deflated sharpe test scale must be positive")
+    if n_trials == 1:
+        benchmark = 0.0
+    else:
+        benchmark = math.sqrt(float(variance)) * (
+            (1 - _EULER) * _NORM.inv_cdf(1 - 1 / n_trials)
+            + _EULER * _NORM.inv_cdf(1 - 1 / (n_trials * math.e))
+        )
     statistic = (ratio - benchmark) * math.sqrt(count - 1) / math.sqrt(scale)
-    return Decimal(str(_norm_cdf(statistic)))
+    return Decimal(str(_NORM.cdf(statistic)))
 
 
 def llm_signal_agreement(reruns: Sequence[Sequence[str]]) -> Decimal:
@@ -345,6 +354,13 @@ def _decimals(values: Sequence[object], *, name: str) -> tuple[Decimal, ...]:
     return tuple(parsed)
 
 
+def _nonnegative_decimal(value: object, *, name: str) -> Decimal:
+    number = _ratio(value, name=name)
+    if number < 0:
+        raise ValueError(f"{name} must not be negative")
+    return number
+
+
 def _ratio(value: object, *, name: str) -> Decimal:
     if type(value) is int:
         return Decimal(value)
@@ -370,22 +386,3 @@ def _percentile(samples: Sequence[Decimal], probability: Decimal) -> Decimal:
     lower = int(position)
     upper = min(lower + 1, len(ordered) - 1)
     return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
-
-
-def _norm_cdf(value: float) -> float:
-    return 0.5 * (1.0 + math.erf(value / math.sqrt(2.0)))
-
-
-def _norm_ppf(probability: float) -> float:
-    if not 0.0 < probability < 1.0:
-        raise ValueError(
-            "normal quantile probability must lie strictly between 0 and 1"
-        )
-    lower, upper = -10.0, 10.0
-    for _ in range(200):
-        mid = (lower + upper) / 2.0
-        if _norm_cdf(mid) < probability:
-            lower = mid
-        else:
-            upper = mid
-    return (lower + upper) / 2.0

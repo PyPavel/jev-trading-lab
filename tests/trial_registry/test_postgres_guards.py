@@ -14,23 +14,30 @@ from pathlib import Path
 
 import pytest
 
+from jev_trading_lab.trial_registry import PsqlSession, append_event, append_trial
+
 DSN = os.environ.get("TRADER_PG_DSN")
 SQL = Path(__file__).parents[2] / "migrations" / "001_trial_registry.sql"
 pytestmark = pytest.mark.skipif(not DSN, reason="TRADER_PG_DSN is not set")
 
-_INSERT = """
-INSERT INTO trial_registry (
-    experiment_id, trial_key, kind, role, strategy_id, strategy_version,
-    git_commit, data_snapshot_hash, model_name_version, prompt_hash,
-    cost_model_version, thresholds_version, seed, window_start, window_end,
-    params_hash, prev_row_hash, row_hash
-) VALUES (
-    'exp', 'key', 'backtest', 'candidate', 'swing', '1',
-    'abc', 'snap', 'jev-1', 'prompt',
-    'cost', 'thr', 1, '2026-01-01', '2026-06-01',
-    'params', '', 'hash'
-)
-"""
+_TRIAL = {
+    "experiment_id": "exp",
+    "trial_key": "key",
+    "kind": "backtest",
+    "role": "candidate",
+    "strategy_id": "swing",
+    "strategy_version": "1",
+    "git_commit": "abc",
+    "data_snapshot_hash": "snap",
+    "model_name_version": "jev-1",
+    "prompt_hash": "prompt",
+    "cost_model_version": "cost",
+    "thresholds_version": "thr",
+    "seed": 1,
+    "window_start": "2026-01-01",
+    "window_end": "2026-06-01",
+    "params_hash": "params",
+}
 
 
 def _target(database: str) -> str:
@@ -67,16 +74,14 @@ def database() -> str:
         text=True,
     )
     assert applied.returncode == 0, applied.stderr
-    inserted = _psql(name, _INSERT)
-    assert inserted.returncode == 0, inserted.stderr
-    trial_id = _psql(name, "SELECT trial_id FROM trial_registry").stdout.strip()
-    event = _psql(
-        name,
-        "INSERT INTO trial_registry_event "
-        "(trial_id, event, detail, prev_row_hash, row_hash) "
-        f"VALUES ({trial_id}, 'finished', '', '', 'event-hash')",
+    session = PsqlSession(_target(name))
+    session.query("SET ROLE trader_app")
+    trial = append_trial(session, _TRIAL)
+    append_event(
+        session,
+        {"trial_id": trial["trial_id"], "event": "finished", "detail": ""},
     )
-    assert event.returncode == 0, event.stderr
+    session.close()
     yield name
     _psql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
 
@@ -111,6 +116,46 @@ def test_owner_triggers_reject_update_and_delete(database: str, table: str) -> N
     _fail(database, f"SET ROLE trader_owner; DELETE FROM {table}", "rejected")
     if table == "trial_registry_event":
         _fail(database, f"SET ROLE trader_owner; TRUNCATE {table}", "rejected")
+
+
+def test_second_empty_prev_hash_is_rejected(database: str) -> None:
+    _fail(
+        database,
+        """
+        INSERT INTO trial_registry (
+            experiment_id, trial_key, kind, role, strategy_id, strategy_version,
+            git_commit, data_snapshot_hash, model_name_version, prompt_hash,
+            cost_model_version, thresholds_version, seed, window_start, window_end,
+            params_hash, prev_row_hash, row_hash
+        ) VALUES (
+            'exp', 'other', 'backtest', 'candidate', 'swing', '1',
+            'abc', 'snap', 'jev-1', 'prompt',
+            'cost', 'thr', 2, '2026-01-01', '2026-06-01',
+            'params', '', 'row'
+        )
+        """,
+        "trial_registry_prev_hash_unique",
+    )
+
+
+def test_inverted_window_is_rejected(database: str) -> None:
+    _fail(
+        database,
+        """
+        INSERT INTO trial_registry (
+            experiment_id, trial_key, kind, role, strategy_id, strategy_version,
+            git_commit, data_snapshot_hash, model_name_version, prompt_hash,
+            cost_model_version, thresholds_version, seed, window_start, window_end,
+            params_hash, prev_row_hash, row_hash
+        ) VALUES (
+            'exp', 'other', 'backtest', 'candidate', 'swing', '1',
+            'abc', 'snap', 'jev-1', 'prompt',
+            'cost', 'thr', 1, '2026-06-01', '2026-01-01',
+            'params', 'not-genesis', 'row'
+        )
+        """,
+        "trial_registry_window_order",
+    )
 
 
 def test_owner_truncate_of_both_tables_hits_the_trigger(database: str) -> None:

@@ -5,8 +5,12 @@ Callers pass this object, never a raw config mapping or ``os.environ``.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from datetime import date
+
+_SECRET_PREFIXES = ("sk-", "ghp_", "github_pat_", "xox", "AKIA")
+_SECRET_ENV_SUFFIXES = ("KEY", "TOKEN", "SECRET", "PASSWORD")
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +43,7 @@ class MlflowParams:
             value = getattr(self, name)
             if type(value) is not str or value.strip() == "":
                 raise ValueError(f"{name} must be a non-empty string")
+            _reject_secret(value)
         if type(self.window_start) is not date or type(self.window_end) is not date:
             raise ValueError("window bounds must be dates")
         if self.window_end < self.window_start:
@@ -61,3 +66,11 @@ class MlflowParams:
             "window_end": self.window_end.isoformat(),
             "seed": str(self.seed),
         }
+
+
+def _reject_secret(value: str) -> None:
+    if value.startswith(_SECRET_PREFIXES):
+        raise ValueError("parameter looks like a secret")
+    for name, env_value in os.environ.items():
+        if env_value and name.endswith(_SECRET_ENV_SUFFIXES) and value == env_value:
+            raise ValueError("parameter matches a secret environment variable")

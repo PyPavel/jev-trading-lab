@@ -35,7 +35,9 @@ CREATE TABLE trial_registry (
     window_end date NOT NULL,
     params_hash text NOT NULL,
     prev_row_hash text NOT NULL,
-    row_hash text NOT NULL
+    row_hash text NOT NULL,
+    CONSTRAINT trial_registry_window_order CHECK (window_end >= window_start),
+    CONSTRAINT trial_registry_prev_hash_unique UNIQUE (prev_row_hash)
 );
 
 CREATE TABLE trial_registry_event (
@@ -48,7 +50,8 @@ CREATE TABLE trial_registry_event (
     mlflow_run_id text NULL,
     detail text NOT NULL DEFAULT '',
     prev_row_hash text NOT NULL,
-    row_hash text NOT NULL
+    row_hash text NOT NULL,
+    CONSTRAINT trial_registry_event_prev_hash_unique UNIQUE (prev_row_hash)
 );
 
 CREATE OR REPLACE FUNCTION trial_registry_reject_write()

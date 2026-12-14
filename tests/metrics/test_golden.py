@@ -106,9 +106,18 @@ def test_bootstrap_parameters_have_no_defaults() -> None:
         block_bootstrap(_SERIES, block_length=2, resamples=5, seed=7)  # type: ignore[call-arg]
 
 
-def test_deflated_sharpe_for_ten_trials() -> None:
-    # Non-annualised SR, moments with divisor T, Euler 0.5772156649015329,
-    # 200-iteration binary-search normal quantile. N=10.
+def test_deflated_sharpe_matches_an_independent_normal_cdf() -> None:
+    # Hand values from statistics.NormalDist, not from metrics.py.
+    # T=5, moments / T, raw kurtosis.
+    # SR = 0.2785430072655778
+    # skew = 0.40340711397083673
+    # raw kurtosis = 1.7636741973840662
+    # scale = 1 - skew*SR + (kurtosis-1)/4*SR^2 = 0.9024464153921851
+    # N=1 forces SR0=0, so DSR is PSR: Phi(SR*sqrt(T-1)/sqrt(scale))
+    # N=10 and trial_sr_variance=0.04:
+    # SR0 = sqrt(0.04) * ((1-γ)*Φ⁻¹(1-1/10) + γ*Φ⁻¹(1-1/(10*e)))
+    # γ = 0.5772156649015329
+    # The previous single-series benchmark on this fixture was 0.1562179590701696.
     series = (
         Decimal("0.01"),
         Decimal("-0.01"),
@@ -116,11 +125,21 @@ def test_deflated_sharpe_for_ten_trials() -> None:
         Decimal("0.00"),
         Decimal("-0.005"),
     )
-    assert deflated_sharpe(series, 10) == Decimal("0.1562179590701696")
-    with pytest.raises(ValueError, match="at least 2"):
-        deflated_sharpe(series, 1)
+    variance = Decimal("0.04")
+    psr = deflated_sharpe(series, 1, trial_sr_variance=variance)
+    assert psr == Decimal("0.7212046027422025")
+    assert deflated_sharpe(series, 1, trial_sr_variance=Decimal("0")) == psr
+    assert deflated_sharpe(series, 10, trial_sr_variance=variance) == Decimal(
+        "0.46947696503440683"
+    )
+    with pytest.raises(TypeError):
+        deflated_sharpe(series, 10)  # type: ignore[call-arg]
+    with pytest.raises(ValueError, match="at least 1"):
+        deflated_sharpe(series, 0, trial_sr_variance=variance)
     with pytest.raises(ValueError, match="three"):
-        deflated_sharpe(series[:2], 10)
+        deflated_sharpe(series[:2], 10, trial_sr_variance=variance)
+    with pytest.raises(ValueError, match="negative"):
+        deflated_sharpe(series, 10, trial_sr_variance=Decimal("-0.01"))
 
 
 def test_money_stays_integer_micros_until_the_export_boundary() -> None:

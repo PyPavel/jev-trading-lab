@@ -163,13 +163,13 @@ EXPECTED_SOURCE_HASHES = {
         "f89b366f08ac03d05f9ce2677a9b6457d760978cedd92537ffc49715357d043e"
     ),
     "src/jev_trading_lab/trial_registry.py": (
-        "24fddbe7f4b2432e6b85d86479992e10a48743fba69befdaa5392463b8ff8eb2"
+        "cbf98da77712acfdbec4cbbddf6ceffb28f2b666ae335075b821160eab94a6d3"
     ),
     "src/jev_trading_lab/metrics.py": (
-        "0934811f248b2f51fc45ba93775930c85d53e4db54a2029e6df77a144b7b737d"
+        "874c655d9e81cad93a110254da82a7d204ab43b4fad014fb3c118f57adffc66f"
     ),
     "src/jev_trading_lab/mlflow_params.py": (
-        "3d464ea89e2222394d3e8cefaaa137f152cb5c65e7c0a84b2d212f036b651abb"
+        "959eadae287eddf1fcbfeb0e41122f04d853b42505d1bbe480792a82e33a3e6e"
     ),
 }
 EXPECTED_PROJECT = {

@@ -59,3 +59,27 @@ def test_to_mlflow_params_is_strings_only() -> None:
 def test_invalid_params_are_rejected(overrides: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         _params(**overrides)
+
+
+@pytest.mark.parametrize(
+    "value",
+    (
+        "sk-live-secret",
+        "ghp_abcdefghijklmnopqrstuvwxyz",
+        "github_pat_abcdefghijklmnopqrstuvwxyz",
+        "xoxb-123-secret",
+        "AKIAIOSFODNN7EXAMPLE",
+    ),
+)
+def test_secret_prefixes_are_rejected(value: str) -> None:
+    with pytest.raises(ValueError, match="secret"):
+        _params(git_commit=value)
+
+
+def test_value_equal_to_a_secret_env_var_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("JEV_TEST_TOKEN", "plain-looking-value")
+    with pytest.raises(ValueError, match="secret"):
+        _params(prompt_hash="plain-looking-value")
+    _params(prompt_hash="some-other-value")

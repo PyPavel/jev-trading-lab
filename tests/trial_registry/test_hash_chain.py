@@ -69,6 +69,23 @@ def test_naive_recorded_at_is_rejected() -> None:
         trial_row_hash(fields)
 
 
+def test_null_mlflow_run_id_hashes_as_empty_string() -> None:
+    fields: dict[str, object] = {
+        "event_id": 1,
+        "trial_id": 1,
+        "recorded_at": RECORDED,
+        "event": "finished",
+        "mlflow_run_id": None,
+        "detail": "",
+        "prev_row_hash": "",
+    }
+    empty = dict(fields)
+    empty["mlflow_run_id"] = ""
+    assert event_row_hash(fields) == event_row_hash(empty)
+    fields["row_hash"] = event_row_hash(fields)
+    verify_event_chain((fields,))
+
+
 def test_event_hash_uses_empty_string_for_a_missing_mlflow_id() -> None:
     fields: dict[str, object] = {
         "event_id": 1,

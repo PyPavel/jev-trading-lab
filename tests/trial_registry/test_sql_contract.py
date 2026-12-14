@@ -38,6 +38,8 @@ def test_sql_declares_both_tables_and_the_hash_columns() -> None:
     assert "CREATE TABLE trial_registry (" in SQL
     assert "CREATE TABLE trial_registry_event (" in SQL
     assert "DEFAULT clock_timestamp()" in SQL
+    assert "CHECK (window_end >= window_start)" in SQL
+    assert "UNIQUE (prev_row_hash)" in SQL
 
 
 def test_sql_separates_owner_and_app_privileges() -> None:
