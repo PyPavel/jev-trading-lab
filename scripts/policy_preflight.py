@@ -34,9 +34,12 @@ EXPECTED_CONFIG_HASHES = {
     )
 }
 EXPECTED_OPERATIONAL_HASHES = {
+    "scripts/gitleaks_gate.sh": (
+        "386354b159b714e51ce260aaef14ddb855c42c597ba0570a58181fa5a2df5283"
+    ),
     "scripts/wheel_migration_smoke.py": (
         "cc9789a277c503e229973cd2eca8662031a451cf3787a2e02143837366bfe68b"
-    )
+    ),
 }
 EXPECTED_SOURCE_HASHES = {
     "src/jev_trading_lab/artifacts/xnys-schedule-2020-2036.json": (
@@ -297,36 +300,17 @@ jobs:
   secret-scan-negative-control:
     runs-on: ubuntu-latest
     steps:
-      # Negative control for the gitleaks gate: a runtime-generated fake token
-      # must make gitleaks fail, while a clean file must pass. No secret-looking
-      # literal is committed; the fixture lives in a temp dir outside the repo.
-      - name: Gitleaks must detect a runtime-generated fake secret
-        run: |
-          d=sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
-          image="ghcr.io/gitleaks/gitleaks:v8.30.1@$d"
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
-          mkdir "$work/clean" "$work/planted"
-          chmod -R a+rwx "$work"
-          echo 'note=nothing to see here' > "$work/clean/clean.txt"
-          suffix="$(head -c 512 /dev/urandom | base64 | tr -dc A-Za-z0-9 | head -c 36)"
-          test "$(printf %s "$suffix" | wc -c)" -eq 36
-          echo "token=ghp_$suffix" > "$work/planted/planted.txt"
-          scan() {{
-            local opts=(--no-git --no-banner --redact --report-format json)
-            opts+=(--source "/w/$1" --report-path "/w/$1.json")
-            docker run --rm -v "$work:/w" "$image" detect "${{opts[@]}}"
-          }}
-          code=0
-          scan clean || code=$?
-          echo "clean fixture: gitleaks exit code $code (expected 0)"
-          test "$code" -eq 0
-          code=0
-          scan planted || code=$?
-          echo "planted fixture: gitleaks exit code $code (expected 1)"
-          test "$code" -eq 1
-          grep -q '"RuleID": "github-pat"' "$work/planted.json"
-          echo "OK: gitleaks detected the fake github-pat (negative control passed)"
+      # Negative control for the gitleaks gate. Checks out the repo, copies it
+      # (with .gitleaksignore and any gitleaks config) into temp dirs, commits a
+      # runtime-generated fake token in one copy, and runs the SAME gate script
+      # as the quality job. The clean copy must pass and the planted copy must
+      # fail on the planted commit. No secret-looking literal is committed.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Gate must fail on a runtime-generated fake secret committed to a copy
+        run: bash scripts/gitleaks_gate.sh --negative-control
   quality:
     runs-on: ubuntu-latest
     steps:
@@ -341,9 +325,10 @@ jobs:
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
         with:
           version: "0.11.7"
-      - uses: gitleaks/gitleaks-action@dcedce43c6f43de0b836d1fe38946645c9c638dc # v2
-        env:
-          GITHUB_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}
+      # Full-history secret scan with the same digest-pinned image the negative
+      # control uses (scripts/gitleaks_gate.sh).
+      - name: Gitleaks secret gate (full git history)
+        run: bash scripts/gitleaks_gate.sh
       - run: uv python install 3.12
       - run: uv lock --check
       - run: uv sync --frozen --all-groups
