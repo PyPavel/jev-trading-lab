@@ -10,7 +10,10 @@ RUN pip install --no-cache-dir uv==0.11.7
 WORKDIR /src
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
-RUN uv sync --frozen --no-dev --no-editable
+RUN uv export --frozen --no-dev --no-emit-project --format requirements-txt --output-file /tmp/requirements.txt \
+    && uv venv /opt/venv \
+    && uv pip install --python /opt/venv/bin/python --require-hashes -r /tmp/requirements.txt \
+    && uv pip install --python /opt/venv/bin/python --no-deps .
 
 FROM python:3.12.14-slim@sha256:f77ac9e44ae96ef2c90b8053ea08c31f8be030f824196b0ae4db6d462c84e51f
 ENV PATH=/opt/venv/bin:$PATH \

@@ -20,6 +20,7 @@ from jev_trading_lab.exporter import (
     main,
     refresh_registry,
     refresh_seconds,
+    require_trader_app,
     serve,
 )
 from jev_trading_lab.mlflow_params import MlflowParams
@@ -309,6 +310,7 @@ def test_registry_failure_drops_the_series_until_the_next_success() -> None:
     failed = exporter.render()
     assert _rows_sample(failed) is None
     assert "trader_trial_registry_rows_decrease_total 0.0" in failed
+    assert "secret" not in failed
     exporter.refresh_trial_registry_rows(query)
     recovered = exporter.render()
     assert _rows_sample(recovered) == "3.0"
@@ -324,10 +326,22 @@ def test_refresh_interval_bounds() -> None:
             refresh_seconds(raw)
 
 
+def _password_env(password: str) -> dict[str, str]:
+    return {
+        "TRADER_APP_PASSWORD": password,
+        "TRADER_PG_HOST": "postgres",
+        "TRADER_PG_PORT": "5432",
+        "TRADER_PG_DATABASE": "trader",
+        "TRADER_METRICS_PORT": "9108",
+        "TRADER_METRICS_REFRESH_SECONDS": "15",
+    }
+
+
 def test_main_wires_a_fake_reader_and_hides_the_dsn(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    dsn = "postgresql://trader_app:supersecret@postgres:5432/trader"
+    password = "supersecret"
+    dsn = f"postgresql://trader_app:{password}@postgres:5432/trader"
     calls: list[str] = []
 
     def query(sql: str) -> str:
@@ -343,11 +357,7 @@ def test_main_wires_a_fake_reader_and_hides_the_dsn(
 
     with caplog.at_level(logging.ERROR):
         main(
-            environ={
-                "TRADER_REGISTRY_DSN": dsn,
-                "TRADER_METRICS_PORT": "9108",
-                "TRADER_METRICS_REFRESH_SECONDS": "15",
-            },
+            environ=_password_env(password),
             query=query,
             serve_metrics=fake_serve,
             sleep=lambda _seconds: None,
@@ -355,13 +365,17 @@ def test_main_wires_a_fake_reader_and_hides_the_dsn(
         )
     assert len(served) == 1
     assert calls[0].startswith("SELECT count(*)")
-    assert _rows_sample(served[0].render()) is None
+    body = served[0].render()
+    assert _rows_sample(body) is None
+    assert "trader_trial_registry_rows_decrease_total" in body
     assert dsn not in caplog.text
-    assert "supersecret" not in caplog.text
+    assert password not in caplog.text
+    assert dsn not in body
+    assert password not in body
     with pytest.raises(ValueError, match="TRADER_METRICS_REFRESH_SECONDS"):
         main(
             environ={
-                "TRADER_REGISTRY_DSN": dsn,
+                "TRADER_APP_PASSWORD": password,
                 "TRADER_METRICS_REFRESH_SECONDS": "4",
             },
             query=query,
@@ -369,6 +383,56 @@ def test_main_wires_a_fake_reader_and_hides_the_dsn(
             sleep=lambda _seconds: None,
             cycles=1,
         )
+
+
+def test_connect_error_and_wrong_role_hide_secrets(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    password = "supersecret"
+    dsn = f"postgresql://trader_app:{password}@postgres:5432/trader"
+    served: list[MetricsExporter] = []
+
+    def fake_serve(exporter: MetricsExporter) -> None:
+        served.append(exporter)
+
+    def connect_error(sql: str) -> str:
+        raise RuntimeError(f"could not connect to {dsn}")
+
+    with caplog.at_level(logging.ERROR):
+        main(
+            environ=_password_env(password),
+            query=connect_error,
+            serve_metrics=fake_serve,
+            sleep=lambda _seconds: None,
+            cycles=1,
+        )
+    failed = served[-1].render()
+    assert _rows_sample(failed) is None
+    assert "trader_trial_registry_rows_decrease_total" in failed
+    assert dsn not in caplog.text
+    assert password not in caplog.text
+    assert dsn not in failed
+    assert password not in failed
+
+    def wrong_role() -> None:
+        require_trader_app("postgres")
+
+    with pytest.raises(ValueError, match="trader_app") as raised:
+        main(
+            environ=_password_env(password),
+            query=lambda _sql: "1",
+            check_role=wrong_role,
+            serve_metrics=fake_serve,
+            sleep=lambda _seconds: None,
+            cycles=1,
+        )
+    assert password not in str(raised.value)
+    assert dsn not in str(raised.value)
+    role_body = served[-1].render()
+    assert password not in role_body
+    assert dsn not in role_body
+    assert password not in caplog.text
+    assert dsn not in caplog.text
 
 
 def test_metrics_port_rejects_values_outside_1_to_65535(

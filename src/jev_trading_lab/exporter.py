@@ -14,6 +14,7 @@ import math
 import os
 import time
 from collections.abc import Callable, Mapping
+from urllib.parse import quote
 
 from prometheus_client import (
     CollectorRegistry,
@@ -242,10 +243,39 @@ def refresh_seconds(raw: str) -> int:
     return parsed
 
 
+def registry_dsn(env: Mapping[str, str]) -> str:
+    """Build the trader_app URL from env. The password is not logged."""
+    password = env.get("TRADER_APP_PASSWORD", "")
+    if type(password) is not str or password == "":
+        raise ValueError("TRADER_APP_PASSWORD is required")
+    host = env.get("TRADER_PG_HOST", "postgres")
+    port = env.get("TRADER_PG_PORT", "5432")
+    database = env.get("TRADER_PG_DATABASE", "trader")
+    if (
+        type(host) is not str
+        or host == ""
+        or type(port) is not str
+        or not port.isascii()
+        or not port.isdigit()
+        or type(database) is not str
+        or database == ""
+    ):
+        raise ValueError("registry database target is invalid")
+    user = quote(_REGISTRY_ROLE, safe="")
+    secret = quote(password, safe="")
+    return f"postgresql://{user}:{secret}@{host}:{port}/{database}"
+
+
+def require_trader_app(role: object) -> None:
+    """Refuse a connection whose session user is not ``trader_app``."""
+    if role != _REGISTRY_ROLE:
+        raise ValueError("connected role must be trader_app")
+
+
 def registry_query(dsn: str) -> Callable[[str], str]:
     """SELECT-only read of the registry as ``trader_app``."""
     if type(dsn) is not str or dsn == "":
-        raise ValueError("TRADER_REGISTRY_DSN is required")
+        raise ValueError("TRADER_APP_PASSWORD is required")
 
     def query(sql: str) -> str:
         if not sql.lstrip().upper().startswith("SELECT"):
@@ -262,8 +292,7 @@ def registry_query(dsn: str) -> Callable[[str], str]:
                 cursor.execute("SET TRANSACTION READ ONLY")
                 cursor.execute("SELECT current_user")
                 role = cursor.fetchone()
-                if role is None or role[0] != _REGISTRY_ROLE:
-                    raise RuntimeError("registry connection role rejected")
+                require_trader_app(None if role is None else role[0])
                 cursor.execute(sql)
                 row = cursor.fetchone()
             connection.rollback()
@@ -274,6 +303,11 @@ def registry_query(dsn: str) -> Callable[[str], str]:
         return str(row[0])
 
     return query
+
+
+def check_registry_role(dsn: str) -> None:
+    """Open one read-only session and require ``current_user`` to be trader_app."""
+    registry_query(dsn)("SELECT 1")
 
 
 def refresh_registry(exporter: MetricsExporter, query: Callable[[str], str]) -> None:
@@ -289,6 +323,7 @@ def main(
     *,
     environ: Mapping[str, str] | None = None,
     query: Callable[[str], str] | None = None,
+    check_role: Callable[[], None] | None = None,
     serve_metrics: Callable[..., None] | None = None,
     sleep: Callable[[float], None] | None = None,
     cycles: int | None = None,
@@ -299,9 +334,7 @@ def main(
         "TRADER_METRICS_REFRESH_SECONDS", str(_DEFAULT_REFRESH_SECONDS)
     )
     seconds = refresh_seconds(raw_seconds)
-    dsn = env.get("TRADER_REGISTRY_DSN", "")
-    if type(dsn) is not str or dsn == "":
-        raise ValueError("TRADER_REGISTRY_DSN is required")
+    dsn = registry_dsn(env)
     exporter = MetricsExporter()
     if serve_metrics is None:
         if environ is None:
@@ -312,6 +345,15 @@ def main(
             serve(exporter, host=host, port=_metrics_port(raw_port))
     else:
         serve_metrics(exporter)
+    if check_role is not None:
+        check_role()
+    elif query is None:
+        try:
+            check_registry_role(dsn)
+        except ValueError:
+            raise
+        except Exception as exc:
+            _LOG.error("trial registry refresh failed: %s", type(exc).__name__)
     reader = query if query is not None else registry_query(dsn)
     pause = time.sleep if sleep is None else sleep
     step = 0

@@ -79,8 +79,12 @@ services:
       # Application role. Grants come from the migrations, not from init (design:
       # SELECT + EXECUTE only, writes via owner-owned SECURITY DEFINER functions).
       # The owner (migration) role is deliberately NOT given to this service.
-      TRADER_PG_DSN: postgresql://trader_app:${TRADER_APP_PASSWORD:?set TRADER_APP_PASSWORD in .env}@postgres:5432/trader
-      TRADER_REGISTRY_DSN: postgresql://trader_app:${TRADER_APP_PASSWORD:?set TRADER_APP_PASSWORD in .env}@postgres:5432/trader
+      # Same pattern as TRADER_OWNER_PASSWORD: the secret stays in the
+      # environment. The exporter builds the connection URL at runtime.
+      TRADER_APP_PASSWORD: ${TRADER_APP_PASSWORD:?set TRADER_APP_PASSWORD in .env}
+      TRADER_PG_HOST: postgres
+      TRADER_PG_PORT: "5432"
+      TRADER_PG_DATABASE: trader
       MLFLOW_TRACKING_URI: http://mlflow:5000
       TRADER_METRICS_HOST: "0.0.0.0"
       TRADER_METRICS_PORT: "9108"

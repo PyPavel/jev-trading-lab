@@ -175,7 +175,7 @@ EXPECTED_SOURCE_HASHES = {
         "959eadae287eddf1fcbfeb0e41122f04d853b42505d1bbe480792a82e33a3e6e"
     ),
     "src/jev_trading_lab/exporter.py": (
-        "9623e4a90e2358243c48908490495016c97211d61b489fc3b78c403802c8576b"
+        "25761ea295cc238876cabbcc975696d3bae2848900b0727e3dd3608eddb4ddcd"
     ),
 }
 EXPECTED_PROJECT = {
