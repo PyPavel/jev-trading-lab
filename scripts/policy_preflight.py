@@ -406,6 +406,32 @@ jobs:
         run: >
           TRADER_PG_DSN=postgresql://postgres@127.0.0.1:5432/postgres
           uv run pytest tests/trial_registry/test_postgres_guards.py -q
+  prometheus-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # Same digest-pinned image as the compose prometheus service, so promtool
+      # and the running Prometheus are the same version. No downloads.
+      - name: promtool check config
+        run: >
+          docker run --rm --entrypoint promtool
+          -v "$PWD/deploy/prometheus:/etc/prometheus:ro"
+          prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
+          check config /etc/prometheus/prometheus.yml
+      - name: promtool check rules
+        run: >
+          docker run --rm --entrypoint promtool
+          -v "$PWD/deploy/prometheus:/etc/prometheus:ro"
+          prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
+          check rules /etc/prometheus/rules/trial_registry.yml
+      - name: promtool test rules
+        run: >
+          docker run --rm --entrypoint promtool
+          -v "$PWD/deploy/prometheus:/etc/prometheus:ro"
+          prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
+          test rules /etc/prometheus/tests/trial_registry_test.yml
 '''.encode()
 
 

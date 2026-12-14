@@ -113,6 +113,34 @@ Manual checks: Grafana at `http://127.0.0.1:3000` (admin user `GRAFANA_ADMIN_USE
 - Passwords are visible to the container they configure (`docker inspect` shows container env to anyone with Docker access on the host). Docker secrets files are the next hardening step.
 - Images are pinned by tag and digest.
 
+## Alerts (trial_registry)
+
+`deploy/prometheus/rules/trial_registry.yml` holds the alert rules for the append-only trial registry. `prometheus.yml` loads it through `rule_files: /etc/prometheus/rules/*.yml`, and compose mounts `deploy/prometheus/rules` read-only. All rules are `severity: critical`.
+
+| Alert | Expression | `for` | Role |
+|---|---|---|---|
+| `TrialRegistryRowsBelowMax` | `trader_trial_registry_rows < max_over_time(trader_trial_registry_rows[30d])` | 1m | **Main.** The registry only grows, so any count below its 30 day maximum means rows were deleted or lost. It also catches a drop that happened during a scrape gap of any length under 30 days, and keeps firing until the count is back at the earlier maximum. |
+| `TrialRegistryRowsDropped` | `delta(trader_trial_registry_rows[10m]) < 0` | 0m | Fast secondary signal. Blind spot: a drop across a gap longer than 10 minutes. |
+| `TrialRegistryRowsDecreaseObserved` | `increase(trader_trial_registry_rows_decrease_total[1h]) > 0` | 0m | Fast secondary signal from the exporter's drop counter (+1 per observed drop). Blind spots: drops while the exporter was down or across an exporter restart. |
+| `TrialRegistryRowsAbsent` | `absent(trader_trial_registry_rows) or absent(trader_trial_registry_rows_decrease_total)` | 5m | The registry is not observed: the gauge or the drop counter is missing (exporter dead, not wired, or target down). While it fires, the three rules above cannot see deletions. **Fires on the current stack**, because the exporter is not wired into compose yet; this is expected until the exporter PR lands. |
+| `TraderTargetDown` | `up{job="trader"} == 0` | 2m | The Prometheus scrape of the `trader` target fails. A target that answers without the registry series stays `up`, which is what `TrialRegistryRowsAbsent` covers. |
+
+- Metric names come from `docs/metrics_dictionary.yaml` v1.1 and `src/jev_trading_lab/exporter.py` (`trader_` + dictionary name).
+- `for: 1m` on the main rule ignores a single bad evaluation; a real drop is still reported within about 75 s (1m plus one 15 s evaluation). The secondary rules fire on the first evaluation.
+- Retention stays `--storage.tsdb.retention.time=90d`, longer than the 30d window of the main rule, so the window is fully covered and metric history is kept for 90 days.
+- Unit tests: `deploy/prometheus/tests/trial_registry_test.yml`, run by the CI job `prometheus-rules` with `promtool` from the same digest-pinned `prom/prometheus:v3.5.0` image as compose:
+
+  ```bash
+  docker run --rm --entrypoint promtool -v "$PWD/deploy/prometheus:/etc/prometheus:ro" \
+    prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996 \
+    test rules /etc/prometheus/tests/trial_registry_test.yml
+  ```
+
+- Test cases: 4 -> 3, 4 -> 2h gap -> 3, monotonic growth, counter increment, absent from the start, series present, series disappears, only the counter disappears, target down, **DB error** (rows stops after 2m while the decrease counter keeps coming: `TrialRegistryRowsAbsent` fires at 12m, because the last sample stays fresh for the 5m lookback; with a stale marker at 3m it fires at 8m), a **7 day gap** (4 -> 7d gap -> 3: `TrialRegistryRowsBelowMax` fires) and a **31 day gap** (it does not fire, because the earlier maximum is outside the 30d window).
+- Loaded rules: `curl -s http://127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}/api/v1/rules`.
+- **Known gap:** the `trader` container still serves an empty placeholder `/metrics`, because the phase-1 exporter is not wired into compose. Prometheus therefore does not scrape `trader_trial_registry_rows` yet, so the three drop alerts cannot fire until the exporter runs in the stack. `TrialRegistryRowsAbsent` fires instead, so the stack does not look healthy while the registry is unobserved.
+- **Alertmanager is not included yet.** Firing alerts are visible in the Prometheus UI (`/alerts`) and API only; there is no notification routing.
+
 ## Teardown and rollback
 
 ```bash
@@ -126,5 +154,5 @@ Rollback of a bad change: `git checkout` the previous commit, then `docker compo
 ## Not yet covered
 
 - A clean-VM rehearsal of this stack under libvirt comes later; the timings and checks above were run on the developer PC.
-- The trader service and Prometheus exporter (placeholder only), dashboards, TLS and reverse proxy, backups/restore drills.
+- The trader service and Prometheus exporter (placeholder only; the exporter from #8 is not wired into compose), Alertmanager, dashboards, TLS and reverse proxy, backups/restore drills.
 - A CI job that runs `deploy/verify.sh` against a compose stack (the `trial-registry` CI job only tests the migration against a plain Postgres service).
