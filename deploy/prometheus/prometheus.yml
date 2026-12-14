@@ -10,12 +10,11 @@ scrape_configs:
     static_configs:
       - targets: ["localhost:9090"]
 
-  # Trader metrics port. Once the exporter PR lands, the trader service runs the
-  # trial-registry exporter on 9108. Until then the trader container still serves
-  # an empty /metrics (target is up, no series), so trader_trial_registry_rows is
-  # not scraped and TrialRegistryRowsAbsent fires.
+  # Trader metrics port. The trader service runs the trial-registry exporter
+  # on 9108. A failed registry read omits trader_trial_registry_rows until the
+  # next success, which is when TrialRegistryRowsAbsent can fire.
   - job_name: trader
-    # The current server sends no text/plain content type; the exporter will.
+    # Fallback when a response omits the Prometheus content type.
     fallback_scrape_protocol: PrometheusText1.0.0
     metrics_path: /metrics
     static_configs:

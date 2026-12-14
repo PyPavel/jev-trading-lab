@@ -1,6 +1,6 @@
 # Docker Compose stack (P1 skeleton)
 
-Local stack for the trading lab: **postgres 16**, **mlflow**, **prometheus**, **grafana** and a **trader** placeholder. Everything is defined in `compose.yaml`; configuration is **environment only** (no defaults for any secret).
+Local stack for the trading lab: **postgres 16**, **mlflow**, **prometheus**, **grafana** and the **trader** metrics process. Everything is defined in `compose.yaml`; configuration is **environment only** (no defaults for any secret).
 
 | Service | Purpose | Host port (127.0.0.1 only) |
 |---|---|---|
@@ -8,7 +8,7 @@ Local stack for the trading lab: **postgres 16**, **mlflow**, **prometheus**, **
 | `mlflow` | Tracking server; Postgres backend store, artifacts in the `mlflow-artifacts` volume | 5000 (`MLFLOW_HOST_PORT`) |
 | `prometheus` | Scrapes `trader:9108/metrics` | 9090 (`PROMETHEUS_HOST_PORT`) |
 | `grafana` | Provisioned Prometheus datasource (uid `prometheus`), empty "Jev Trading Lab" dashboard folder | 3000 (`GRAFANA_HOST_PORT`) |
-| `trader` | Built from `Dockerfile`. **Placeholder** command: runs `jev-lab --help`, then serves an empty `/metrics` on 9108. Replace `CMD` when the real service/exporter exists. | none |
+| `trader` | Built from `Dockerfile`. Runs `python -m jev_trading_lab.exporter` and serves `/metrics` on 9108. `TRADER_APP_PASSWORD` is passed in the environment, the same way as `TRADER_OWNER_PASSWORD`. | none |
 
 ## Bring-up
 
@@ -75,7 +75,7 @@ Rotating `POSTGRES_SUPERUSER_PASSWORD` works the same way (`ALTER ROLE postgres 
 The init script only **creates** roles and databases. It runs no `GRANT`/`REVOKE`/`ALTER DEFAULT PRIVILEGES` on trader objects: **all trader grants come from the migrations (PR #5)**, the single source of truth for permissions. Do not add grants here.
 
 - `trader_owner` — owns the `trader` database and creates the trader objects. **For migrations only.** Not passed to the `trader` service.
-- `trader_app` — what the application uses (`TRADER_PG_DSN`). It has no privileges on trader objects until the migrations grant them. After `001_trial_registry.sql` it has `SELECT` on `trial_registry` and `trial_registry_event` and `EXECUTE` on `trial_registry_append` / `trial_registry_event_append` (owner-owned `SECURITY DEFINER` functions); nothing else.
+- `trader_app` — what the application uses. The exporter reads `TRADER_APP_PASSWORD` from the environment, the same way `deploy/migrate.sh` reads `TRADER_OWNER_PASSWORD`, and opens the database from `TRADER_PG_HOST`, `TRADER_PG_PORT`, and `TRADER_PG_DATABASE`. The password is not written into compose, CI, or this document. `trader_app` has no privileges on trader objects until the migrations grant them. After `001_trial_registry.sql` it has `SELECT` on `trial_registry` and `trial_registry_event` and `EXECUTE` on `trial_registry_append` / `trial_registry_event_append` (owner-owned `SECURITY DEFINER` functions); nothing else.
 - `mlflow` — owns the separate `mlflow` database (not trader permissions).
 
 **Triggers and append-only guards do not protect against the owner role.** The owner can disable triggers, drop or rewrite tables. Keep `trader_owner` for migrations only, never hand its password to the running application, and treat any use of it as an audited operation.
@@ -97,7 +97,7 @@ The init script only **creates** roles and databases. It runs no `GRANT`/`REVOKE
    - row counts are unchanged by every denied statement and grow by exactly the appended rows (monotonic);
 4. the MLflow API responds (and reads its Postgres backend);
 5. the Prometheus target `trader` is up;
-6. Grafana's provisioned datasource reports health `OK` (the placeholder trader serves no series yet, so dashboards are empty);
+6. Grafana's provisioned datasource reports health `OK` (no dashboard panels are provisioned yet);
 7. no password value appears in `docker compose logs`.
 
 The registry is append-only by design, so every run of `verify.sh` **adds 2 trials and 2 events** that it cannot remove. Use a throwaway stack (`docker compose down -v` afterwards), not a registry with real data. Denied statements and the owner checks run inside `BEGIN ... ROLLBACK`, so a missing guard cannot alter existing rows.
@@ -122,7 +122,7 @@ Manual checks: Grafana at `http://127.0.0.1:3000` (admin user `GRAFANA_ADMIN_USE
 | `TrialRegistryRowsBelowMax` | `trader_trial_registry_rows < max_over_time(trader_trial_registry_rows[30d])` | 1m | **Main.** The registry only grows, so any count below its 30 day maximum means rows were deleted or lost. It also catches a drop that happened during a scrape gap of any length under 30 days, and keeps firing until the count is back at the earlier maximum. |
 | `TrialRegistryRowsDropped` | `delta(trader_trial_registry_rows[10m]) < 0` | 0m | Fast secondary signal. Blind spot: a drop across a gap longer than 10 minutes. |
 | `TrialRegistryRowsDecreaseObserved` | `increase(trader_trial_registry_rows_decrease_total[1h]) > 0` | 0m | Fast secondary signal from the exporter's drop counter (+1 per observed drop). Blind spots: drops while the exporter was down or across an exporter restart. |
-| `TrialRegistryRowsAbsent` | `absent(trader_trial_registry_rows) or absent(trader_trial_registry_rows_decrease_total)` | 5m | The registry is not observed: the gauge or the drop counter is missing (exporter dead, not wired, or target down). While it fires, the three rules above cannot see deletions. **Fires on the current stack**, because the exporter is not wired into compose yet; this is expected until the exporter PR lands. |
+| `TrialRegistryRowsAbsent` | `absent(trader_trial_registry_rows) or absent(trader_trial_registry_rows_decrease_total)` | 5m | The registry is not observed: the gauge or the drop counter is missing (exporter dead, target down, or the row gauge omitted after a failed refresh). While it fires, the three rules above cannot see deletions. |
 | `TraderTargetDown` | `up{job="trader"} == 0` | 2m | The Prometheus scrape of the `trader` target fails. A target that answers without the registry series stays `up`, which is what `TrialRegistryRowsAbsent` covers. |
 
 - Metric names come from `docs/metrics_dictionary.yaml` v1.1 and `src/jev_trading_lab/exporter.py` (`trader_` + dictionary name).
@@ -138,7 +138,7 @@ Manual checks: Grafana at `http://127.0.0.1:3000` (admin user `GRAFANA_ADMIN_USE
 
 - Test cases: 4 -> 3, 4 -> 2h gap -> 3, monotonic growth, counter increment, absent from the start, series present, series disappears, only the counter disappears, target down, **DB error** (rows stops after 2m while the decrease counter keeps coming: `TrialRegistryRowsAbsent` fires at 12m, because the last sample stays fresh for the 5m lookback; with a stale marker at 3m it fires at 8m), a **7 day gap** (4 -> 7d gap -> 3: `TrialRegistryRowsBelowMax` fires) and a **31 day gap** (it does not fire, because the earlier maximum is outside the 30d window).
 - Loaded rules: `curl -s http://127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}/api/v1/rules`.
-- **Known gap:** the `trader` container still serves an empty placeholder `/metrics`, because the phase-1 exporter is not wired into compose. Prometheus therefore does not scrape `trader_trial_registry_rows` yet, so the three drop alerts cannot fire until the exporter runs in the stack. `TrialRegistryRowsAbsent` fires instead, so the stack does not look healthy while the registry is unobserved.
+- A wrong DB role (`current_user` != `trader_app`) breaks exporter startup, while an unavailable DB does not (the exporter keeps serving `/metrics` without `trader_trial_registry_rows` until the DB is back).
 - **Alertmanager is not included yet.** Firing alerts are visible in the Prometheus UI (`/alerts`) and API only; there is no notification routing.
 
 ## Teardown and rollback
@@ -154,5 +154,5 @@ Rollback of a bad change: `git checkout` the previous commit, then `docker compo
 ## Not yet covered
 
 - A clean-VM rehearsal of this stack under libvirt comes later; the timings and checks above were run on the developer PC.
-- The trader service and Prometheus exporter (placeholder only; the exporter from #8 is not wired into compose), Alertmanager, dashboards, TLS and reverse proxy, backups/restore drills.
+- Dashboard panels, TLS and reverse proxy, backups/restore drills, and Alertmanager. The trader process serves `/metrics` on 9108.
 - A CI job that runs `deploy/verify.sh` against a compose stack (the `trial-registry` CI job only tests the migration against a plain Postgres service).

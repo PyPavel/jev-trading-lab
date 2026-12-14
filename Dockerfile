@@ -10,20 +10,17 @@ RUN pip install --no-cache-dir uv==0.11.7
 WORKDIR /src
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
-RUN uv sync --frozen --no-dev --no-editable
+RUN uv export --frozen --no-dev --no-emit-project --format requirements-txt --output-file /tmp/requirements.txt \
+    && uv venv /opt/venv \
+    && uv pip install --python /opt/venv/bin/python --require-hashes -r /tmp/requirements.txt \
+    && uv pip install --python /opt/venv/bin/python --no-deps .
 
 FROM python:3.12.14-slim@sha256:f77ac9e44ae96ef2c90b8053ea08c31f8be030f824196b0ae4db6d462c84e51f
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 COPY --from=build /opt/venv /opt/venv
-RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin trader \
-    && mkdir -p /srv/placeholder \
-    && : > /srv/placeholder/metrics
+RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin trader
 USER 10001:10001
 EXPOSE 9108
-# PLACEHOLDER smoke entrypoint, not product code: proves the package installs
-# and runs (jev-lab --help), then serves an EMPTY /metrics on 9108 so the
-# Prometheus scrape target and the healthcheck are exercised. Replace CMD when
-# the real trader service / Prometheus exporter lands.
-CMD ["sh", "-c", "jev-lab --help >/dev/null && exec python -m http.server 9108 --bind 0.0.0.0 --directory /srv/placeholder"]
+CMD ["python", "-m", "jev_trading_lab.exporter"]

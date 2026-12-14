@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import socket
 import urllib.request
@@ -16,6 +17,10 @@ from jev_trading_lab.exporter import (
     P1_METRIC_NAMES,
     QUOTE_AGE_BUCKETS,
     MetricsExporter,
+    main,
+    refresh_registry,
+    refresh_seconds,
+    require_trader_app,
     serve,
 )
 from jev_trading_lab.mlflow_params import MlflowParams
@@ -56,6 +61,7 @@ def test_every_p1_name_is_exported_and_present_in_the_dictionary() -> None:
     assert runtime_p1 == P1_METRIC_NAMES
     assert P1_METRIC_NAMES <= _yaml_names()
     exporter = MetricsExporter()
+    exporter.refresh_trial_registry_rows(lambda _sql: "1")
     text = exporter.render()
     for name in P1_METRIC_NAMES:
         assert f"trader_{name}" in text
@@ -271,6 +277,162 @@ def test_non_ascii_digits_are_rejected_for_port_and_count(
 
         with pytest.raises(ValueError, match="trial registry count"):
             exporter.refresh_trial_registry_rows(query)
+
+
+def _rows_sample(text: str) -> str | None:
+    match = re.search(r"^trader_trial_registry_rows(?:\{[^}]*\})? (\S+)$", text, re.M)
+    if match is None:
+        return None
+    return match.group(1)
+
+
+def test_registry_failure_drops_the_series_until_the_next_success() -> None:
+    answers: list[object] = [
+        "4",
+        RuntimeError("postgresql://trader_app:secret@db/trader"),
+        "3",
+    ]
+
+    def query(sql: str) -> str:
+        assert sql.startswith("SELECT count(*)")
+        item = answers.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        assert type(item) is str
+        return item
+
+    exporter = MetricsExporter()
+    exporter.refresh_trial_registry_rows(query)
+    success = exporter.render()
+    assert _rows_sample(success) == "4.0"
+    assert "trader_trial_registry_rows_decrease_total 0.0" in success
+    refresh_registry(exporter, query)
+    failed = exporter.render()
+    assert _rows_sample(failed) is None
+    assert "trader_trial_registry_rows_decrease_total 0.0" in failed
+    assert "secret" not in failed
+    exporter.refresh_trial_registry_rows(query)
+    recovered = exporter.render()
+    assert _rows_sample(recovered) == "3.0"
+    assert "trader_trial_registry_rows_decrease_total 1.0" in recovered
+
+
+def test_refresh_interval_bounds() -> None:
+    assert refresh_seconds("5") == 5
+    assert refresh_seconds("15") == 15
+    assert refresh_seconds("300") == 300
+    for raw in ("4", "301", "١٥", "abc"):
+        with pytest.raises(ValueError, match="TRADER_METRICS_REFRESH_SECONDS"):
+            refresh_seconds(raw)
+
+
+def _password_env(password: str) -> dict[str, str]:
+    return {
+        "TRADER_APP_PASSWORD": password,
+        "TRADER_PG_HOST": "postgres",
+        "TRADER_PG_PORT": "5432",
+        "TRADER_PG_DATABASE": "trader",
+        "TRADER_METRICS_PORT": "9108",
+        "TRADER_METRICS_REFRESH_SECONDS": "15",
+    }
+
+
+def test_main_wires_a_fake_reader_and_hides_the_dsn(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    password = "supersecret"
+    dsn = f"postgresql://trader_app:{password}@postgres:5432/trader"
+    calls: list[str] = []
+
+    def query(sql: str) -> str:
+        calls.append(sql)
+        if len(calls) == 1:
+            return "2"
+        raise RuntimeError(dsn)
+
+    served: list[MetricsExporter] = []
+
+    def fake_serve(exporter: MetricsExporter) -> None:
+        served.append(exporter)
+
+    with caplog.at_level(logging.ERROR):
+        main(
+            environ=_password_env(password),
+            query=query,
+            serve_metrics=fake_serve,
+            sleep=lambda _seconds: None,
+            cycles=2,
+        )
+    assert len(served) == 1
+    assert calls[0].startswith("SELECT count(*)")
+    body = served[0].render()
+    assert _rows_sample(body) is None
+    assert "trader_trial_registry_rows_decrease_total" in body
+    assert dsn not in caplog.text
+    assert password not in caplog.text
+    assert dsn not in body
+    assert password not in body
+    with pytest.raises(ValueError, match="TRADER_METRICS_REFRESH_SECONDS"):
+        main(
+            environ={
+                "TRADER_APP_PASSWORD": password,
+                "TRADER_METRICS_REFRESH_SECONDS": "4",
+            },
+            query=query,
+            serve_metrics=fake_serve,
+            sleep=lambda _seconds: None,
+            cycles=1,
+        )
+
+
+def test_connect_error_and_wrong_role_hide_secrets(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    password = "supersecret"
+    dsn = f"postgresql://trader_app:{password}@postgres:5432/trader"
+    served: list[MetricsExporter] = []
+
+    def fake_serve(exporter: MetricsExporter) -> None:
+        served.append(exporter)
+
+    def connect_error(sql: str) -> str:
+        raise RuntimeError(f"could not connect to {dsn}")
+
+    with caplog.at_level(logging.ERROR):
+        main(
+            environ=_password_env(password),
+            query=connect_error,
+            serve_metrics=fake_serve,
+            sleep=lambda _seconds: None,
+            cycles=1,
+        )
+    failed = served[-1].render()
+    assert _rows_sample(failed) is None
+    assert "trader_trial_registry_rows_decrease_total" in failed
+    assert dsn not in caplog.text
+    assert password not in caplog.text
+    assert dsn not in failed
+    assert password not in failed
+
+    def wrong_role() -> None:
+        require_trader_app("postgres")
+
+    with pytest.raises(ValueError, match="trader_app") as raised:
+        main(
+            environ=_password_env(password),
+            query=lambda _sql: "1",
+            check_role=wrong_role,
+            serve_metrics=fake_serve,
+            sleep=lambda _seconds: None,
+            cycles=1,
+        )
+    assert password not in str(raised.value)
+    assert dsn not in str(raised.value)
+    role_body = served[-1].render()
+    assert password not in role_body
+    assert dsn not in role_body
+    assert password not in caplog.text
+    assert dsn not in caplog.text
 
 
 def test_metrics_port_rejects_values_outside_1_to_65535(

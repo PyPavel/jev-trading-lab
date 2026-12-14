@@ -13,7 +13,7 @@ from typing import Any
 
 ROOT = Path(__file__).absolute().parent.parent
 SCRIPT = ROOT / "scripts/policy_preflight.py"
-EXPECTED_LOCK_HASH = "595b6e34942204c631c5b71829f80f0dc656fcb19d22dee149384a47e799dee5"
+EXPECTED_LOCK_HASH = "6a98087350f8d82ec745b2bc2fa4377b0035fa4be710470dbd964405f6dc2aba"
 PYPI_SOURCE = {"registry": "https://pypi.org/simple"}
 EXPECTED_SOURCE_DIRS = frozenset(
     {
@@ -30,7 +30,7 @@ EXPECTED_SOURCE_DIRS = frozenset(
 EXPECTED_CONFIG_DIRS = frozenset({"config"})
 EXPECTED_CONFIG_HASHES = {
     "config/phase1.example.json": (
-        "7835c5f64dee83753860d472ca500171af178759afbfc2abe99593c5d74ae63c"
+        "ab2cf26a2d8a59e01757be4d3d39a965ba30427f13c20625e31a037f730ebaab"
     )
 }
 EXPECTED_OPERATIONAL_HASHES = {
@@ -145,7 +145,7 @@ EXPECTED_SOURCE_HASHES = {
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
     "src/jev_trading_lab/stocks/calendar.py": (
-        "923108d9f848a002c15112810defd2758383d4d89b01f9c0320fbfaa8b697790"
+        "6c5276ea4efda33d387536efe81f7ea510ef39b1adcbc851c7dcd2c41ffd210d"
     ),
     "src/jev_trading_lab/stocks/control.py": (
         "e944d619e5553bf22cc8d0b48cfbc2b6c3efa2616d3a9948c2435b81a24d5741"
@@ -175,7 +175,7 @@ EXPECTED_SOURCE_HASHES = {
         "959eadae287eddf1fcbfeb0e41122f04d853b42505d1bbe480792a82e33a3e6e"
     ),
     "src/jev_trading_lab/exporter.py": (
-        "8521dacf4556f8501bc08e209022a3e487f4326503c53d4d905ec49e726b45fb"
+        "3c5a269be1ff6d7b2172f3f37d1f20d1c6ecce7cd6473e0aee62c7c48b06675a"
     ),
 }
 EXPECTED_PROJECT = {
@@ -187,6 +187,7 @@ EXPECTED_PROJECT = {
     "dependencies": [
         "exchange-calendars==4.11.2",
         "prometheus-client>=0.21,<1",
+        "psycopg2-binary>=2.9,<3",
         "pydantic>=2.12,<3",
         "typer>=0.19,<1",
     ],
@@ -268,6 +269,7 @@ EXPECTED_PROJECT_PACKAGE = {
     "dependencies": [
         {"name": "exchange-calendars"},
         {"name": "prometheus-client"},
+        {"name": "psycopg2-binary"},
         {"name": "pydantic"},
         {"name": "typer"},
     ],
@@ -288,6 +290,7 @@ EXPECTED_PROJECT_PACKAGE = {
         "requires-dist": [
             {"name": "exchange-calendars", "specifier": "==4.11.2"},
             {"name": "prometheus-client", "specifier": ">=0.21,<1"},
+            {"name": "psycopg2-binary", "specifier": ">=2.9,<3"},
             {"name": "pydantic", "specifier": ">=2.12,<3"},
             {"name": "typer", "specifier": ">=0.19,<1"},
         ],
