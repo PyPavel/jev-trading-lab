@@ -294,6 +294,39 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
+  secret-scan-negative-control:
+    runs-on: ubuntu-latest
+    steps:
+      # Negative control for the gitleaks gate: a runtime-generated fake token
+      # must make gitleaks fail, while a clean file must pass. No secret-looking
+      # literal is committed; the fixture lives in a temp dir outside the repo.
+      - name: Gitleaks must detect a runtime-generated fake secret
+        run: |
+          d=sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+          image="ghcr.io/gitleaks/gitleaks:v8.30.1@$d"
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          mkdir "$work/clean" "$work/planted"
+          chmod -R a+rwx "$work"
+          echo 'note=nothing to see here' > "$work/clean/clean.txt"
+          suffix="$(head -c 512 /dev/urandom | base64 | tr -dc A-Za-z0-9 | head -c 36)"
+          test "$(printf %s "$suffix" | wc -c)" -eq 36
+          echo "token=ghp_$suffix" > "$work/planted/planted.txt"
+          scan() {{
+            local opts=(--no-git --no-banner --redact --report-format json)
+            opts+=(--source "/w/$1" --report-path "/w/$1.json")
+            docker run --rm -v "$work:/w" "$image" detect "${{opts[@]}}"
+          }}
+          code=0
+          scan clean || code=$?
+          echo "clean fixture: gitleaks exit code $code (expected 0)"
+          test "$code" -eq 0
+          code=0
+          scan planted || code=$?
+          echo "planted fixture: gitleaks exit code $code (expected 1)"
+          test "$code" -eq 1
+          grep -q '"RuleID": "github-pat"' "$work/planted.json"
+          echo "OK: gitleaks detected the fake github-pat (negative control passed)"
   quality:
     runs-on: ubuntu-latest
     steps:
