@@ -13,7 +13,7 @@ from typing import Any
 
 ROOT = Path(__file__).absolute().parent.parent
 SCRIPT = ROOT / "scripts/policy_preflight.py"
-EXPECTED_LOCK_HASH = "6a98087350f8d82ec745b2bc2fa4377b0035fa4be710470dbd964405f6dc2aba"
+EXPECTED_LOCK_HASH = "00082d4360e31d44dcaf5276dd918397462b43b783e2073aef96fe42fde72c3b"
 PYPI_SOURCE = {"registry": "https://pypi.org/simple"}
 EXPECTED_SOURCE_DIRS = frozenset(
     {
@@ -183,7 +183,7 @@ EXPECTED_PROJECT = {
     "version": "0.1.0",
     "description": "Paper-only evidence-first market research lab",
     "readme": "README.md",
-    "requires-python": ">=3.12",
+    "requires-python": ">=3.12,<3.13",
     "dependencies": [
         "exchange-calendars==4.11.2",
         "prometheus-client>=0.21,<1",
