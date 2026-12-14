@@ -1,0 +1,121 @@
+"""Privilege and trigger checks against a real Postgres.
+
+Skipped unless ``TRADER_PG_DSN`` is a superuser libpq URI. The app role is
+not the owner. UPDATE, DELETE and TRUNCATE fail for the app role on both
+tables, as do DROP and ``ALTER TABLE ... DISABLE TRIGGER``. The owner role
+is blocked by the triggers.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+DSN = os.environ.get("TRADER_PG_DSN")
+SQL = Path(__file__).parents[2] / "migrations" / "001_trial_registry.sql"
+pytestmark = pytest.mark.skipif(not DSN, reason="TRADER_PG_DSN is not set")
+
+_INSERT = """
+INSERT INTO trial_registry (
+    experiment_id, trial_key, kind, role, strategy_id, strategy_version,
+    git_commit, data_snapshot_hash, model_name_version, prompt_hash,
+    cost_model_version, thresholds_version, seed, window_start, window_end,
+    params_hash, prev_row_hash, row_hash
+) VALUES (
+    'exp', 'key', 'backtest', 'candidate', 'swing', '1',
+    'abc', 'snap', 'jev-1', 'prompt',
+    'cost', 'thr', 1, '2026-01-01', '2026-06-01',
+    'params', '', 'hash'
+)
+"""
+
+
+def _target(database: str) -> str:
+    assert DSN is not None
+    head, _slash, _database = DSN.rpartition("/")
+    return f"{head}/{database}"
+
+
+def _psql(database: str, sql: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["psql", _target(database), "-v", "ON_ERROR_STOP=1", "-tAc", sql],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _fail(database: str, sql: str, match: str) -> None:
+    result = _psql(database, sql)
+    assert result.returncode != 0, result.stdout
+    assert match in result.stderr
+
+
+@pytest.fixture(scope="module")
+def database() -> str:
+    name = "trial_registry_guard"
+    _psql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+    created = _psql("postgres", f"CREATE DATABASE {name}")
+    assert created.returncode == 0, created.stderr
+    applied = subprocess.run(
+        ["psql", _target(name), "-v", "ON_ERROR_STOP=1", "-f", str(SQL)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert applied.returncode == 0, applied.stderr
+    inserted = _psql(name, _INSERT)
+    assert inserted.returncode == 0, inserted.stderr
+    trial_id = _psql(name, "SELECT trial_id FROM trial_registry").stdout.strip()
+    event = _psql(
+        name,
+        "INSERT INTO trial_registry_event "
+        "(trial_id, event, detail, prev_row_hash, row_hash) "
+        f"VALUES ({trial_id}, 'finished', '', '', 'event-hash')",
+    )
+    assert event.returncode == 0, event.stderr
+    yield name
+    _psql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+
+
+@pytest.mark.parametrize("table", ("trial_registry", "trial_registry_event"))
+def test_app_role_cannot_update_delete_or_truncate(database: str, table: str) -> None:
+    _fail(
+        database,
+        f"SET ROLE trader_app; UPDATE {table} SET prev_row_hash = 'x'",
+        "permission denied",
+    )
+    _fail(database, f"SET ROLE trader_app; DELETE FROM {table}", "permission denied")
+    _fail(database, f"SET ROLE trader_app; TRUNCATE {table}", "permission denied")
+
+
+def test_app_role_cannot_drop_or_disable_triggers(database: str) -> None:
+    _fail(database, "SET ROLE trader_app; DROP TABLE trial_registry", "must be owner")
+    _fail(
+        database,
+        "SET ROLE trader_app; ALTER TABLE trial_registry DISABLE TRIGGER USER",
+        "must be owner",
+    )
+
+
+@pytest.mark.parametrize("table", ("trial_registry", "trial_registry_event"))
+def test_owner_triggers_reject_update_and_delete(database: str, table: str) -> None:
+    _fail(
+        database,
+        f"SET ROLE trader_owner; UPDATE {table} SET prev_row_hash = 'tamper'",
+        "rejected",
+    )
+    _fail(database, f"SET ROLE trader_owner; DELETE FROM {table}", "rejected")
+    if table == "trial_registry_event":
+        _fail(database, f"SET ROLE trader_owner; TRUNCATE {table}", "rejected")
+
+
+def test_owner_truncate_of_both_tables_hits_the_trigger(database: str) -> None:
+    _fail(
+        database,
+        "SET ROLE trader_owner; TRUNCATE trial_registry, trial_registry_event",
+        "rejected",
+    )

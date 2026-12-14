@@ -162,6 +162,9 @@ EXPECTED_SOURCE_HASHES = {
     "src/jev_trading_lab/stocks/slice.py": (
         "f89b366f08ac03d05f9ce2677a9b6457d760978cedd92537ffc49715357d043e"
     ),
+    "src/jev_trading_lab/trial_registry.py": (
+        "24fddbe7f4b2432e6b85d86479992e10a48743fba69befdaa5392463b8ff8eb2"
+    ),
 }
 EXPECTED_PROJECT = {
     "name": "jev-trading-lab",
