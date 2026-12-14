@@ -158,7 +158,7 @@ _APPROVED_SOURCE_DIRS = frozenset(
 _APPROVED_CONFIG_DIRS = frozenset({"config"})
 _APPROVED_CONFIG_HASHES = {
     "config/phase1.example.json": (
-        "c43280b923fc16d5cdefb6c475a8c8ede8d62dc16cf6deb2dce178d1585285a0"
+        "7835c5f64dee83753860d472ca500171af178759afbfc2abe99593c5d74ae63c"
     )
 }
 _APPROVED_OPERATIONAL_HASHES = {
@@ -273,7 +273,7 @@ _APPROVED_SOURCE_HASHES = {
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
     "src/jev_trading_lab/stocks/calendar.py": (
-        "e053b4616088eaba537ca207ba798facee936117b085580c46a4bf4bfd6490d8"
+        "923108d9f848a002c15112810defd2758383d4d89b01f9c0320fbfaa8b697790"
     ),
     "src/jev_trading_lab/stocks/control.py": (
         "e944d619e5553bf22cc8d0b48cfbc2b6c3efa2616d3a9948c2435b81a24d5741"
@@ -303,7 +303,7 @@ _APPROVED_SOURCE_HASHES = {
         "959eadae287eddf1fcbfeb0e41122f04d853b42505d1bbe480792a82e33a3e6e"
     ),
     "src/jev_trading_lab/exporter.py": (
-        "0590de474a57b464431980b7aae85cfae34f23ccf3939139f1345fbeebc9e2a3"
+        "c642da1f09688be6045809dbf40b7c39732dca3fbece95f131cd905624345fa0"
     ),
 }
 _ALLOWED_TOOL_CONFIG = {
@@ -341,7 +341,14 @@ _ALLOWED_TOOL_CONFIG = {
             },
         }
     },
-    "pytest": {"ini_options": {"testpaths": ["tests"]}},
+    "pytest": {
+        "ini_options": {
+            "testpaths": ["tests"],
+            "markers": [
+                "integration: end-to-end checks that the default CI pytest run includes"
+            ],
+        }
+    },
     "ruff": {
         "target-version": "py312",
         "line-length": 88,
@@ -356,10 +363,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "531573ebd49a76baddc11ce7fcde5813fae9a451095d4f076391ea75072809c3"
+    "4e0981b4cf864df3d4142b49f333daa4a88b7b5b2d6bb4d27b46d5e9fa1a4616"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "485c16ddbea0976a8d61163f829b64e5c26da4fc1e6505f041ba335bfefef1ec"
+    "acb0be7c29a9883f5940a83ed458c7cf0728b64ee7552dc1c5ea47105b69c440"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",
@@ -371,6 +378,7 @@ _ALLOWED_DEPENDENCY_GROUPS = {
     "dev": [
         "hatchling==1.27.0",
         "hypothesis>=6.140,<7",
+        "mlflow>=3.18,<4",
         "mypy>=1.18,<2",
         "pip-audit>=2.9,<3",
         "pytest>=9.0.3,<10",

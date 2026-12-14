@@ -11,10 +11,12 @@ from pathlib import Path
 import pytest
 
 from jev_trading_lab.exporter import (
+    BUDGETS,
+    COLLECTOR_REASONS,
     P1_METRIC_NAMES,
     QUOTE_AGE_BUCKETS,
     MetricsExporter,
-    mlflow_metric_values,
+    log_shared_metrics,
     serve,
 )
 from jev_trading_lab.mlflow_params import MlflowParams
@@ -73,15 +75,48 @@ def test_histogram_buckets_are_exact() -> None:
     assert tuple(QUOTE_AGE_BUCKETS) == (1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0)
 
 
-def test_mlflow_and_prometheus_share_the_usd_boundary() -> None:
-    exporter = MetricsExporter()
-    micros = 2_500_000
-    mlflow_metrics = mlflow_metric_values(llm_cost_micros=micros)
-    exported = exporter.add_llm_cost_micros("jev", "live", micros)
-    assert mlflow_metrics == {"llm_cost_total_usd": 2.5}
-    assert exported == mlflow_metrics["llm_cost_total_usd"]
-    text = exporter.render()
-    assert 'trader_llm_cost_usd_total{budget="live",model="jev"} 2.5' in text
+def _shared_cost_names() -> tuple[str, str]:
+    text = _YAML.read_text()
+    match = re.search(
+        r"MLflow ([a-z0-9_]+) <-> Prometheus (trader_[a-z0-9_]+)",
+        text,
+    )
+    assert match is not None
+    mlflow_name, prometheus_name = match.group(1), match.group(2)
+    assert f"{{name: {mlflow_name}," in text
+    runtime_name = prometheus_name.removeprefix("trader_")
+    assert f"{{name: {runtime_name}," in text
+    return mlflow_name, prometheus_name
+
+
+def _sample_lines(text: str, metric: str) -> list[str]:
+    return [
+        line
+        for line in text.splitlines()
+        if line.startswith(f"{metric}{{") or line.startswith(f"{metric} ")
+    ]
+
+
+def _scrape(port: int) -> str:
+    with urllib.request.urlopen(
+        f"http://127.0.0.1:{port}/metrics", timeout=3
+    ) as response:
+        assert response.status == 200
+        body = response.read().decode()
+    return body
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    return int(port)
+
+
+@pytest.mark.integration
+def test_mlflow_and_prometheus_share_the_usd_boundary(tmp_path: Path) -> None:
+    mlflow_name, prometheus_name = _shared_cost_names()
+    tracking = (tmp_path / "mlruns").resolve().as_uri()
     params = MlflowParams(
         strategy_id="swing",
         strategy_version="1",
@@ -94,9 +129,31 @@ def test_mlflow_and_prometheus_share_the_usd_boundary() -> None:
         window_start=date(2026, 1, 1),
         window_end=date(2026, 6, 1),
         seed=7,
-    ).to_mlflow_params()
-    assert params["model_name"] == "jev"
-    assert all(type(value) is str for value in params.values())
+    )
+    run_id = log_shared_metrics(
+        params, llm_cost_micros=2_500_000, tracking_uri=tracking
+    )
+    from mlflow.tracking import MlflowClient
+
+    recorded = MlflowClient(tracking_uri=tracking).get_run(run_id)
+    assert recorded.data.metrics[mlflow_name] == 2.5
+    assert recorded.data.params["model_name"] == "jev"
+    exporter = MetricsExporter()
+    exporter.add_llm_cost_micros("jev", "live", 2_500_000)
+    port = _free_port()
+    serve(exporter, host="127.0.0.1", port=port)
+    body = _scrape(port)
+    sample = re.search(
+        rf'^{re.escape(prometheus_name)}\{{budget="live",model="jev"\}} (\S+)$',
+        body,
+        re.M,
+    )
+    assert sample is not None
+    assert float(sample.group(1)) == recorded.data.metrics[mlflow_name]
+    workflow = Path(__file__).parents[2] / ".github" / "workflows" / "ci.yml"
+    ci = workflow.read_text()
+    assert "uv run pytest -q" in ci
+    assert "not integration" not in ci
 
 
 def test_select_only_row_count_and_other_p1_samples() -> None:
@@ -119,9 +176,66 @@ def test_select_only_row_count_and_other_p1_samples() -> None:
     assert match is not None
     assert float(match.group(1)) == 1_700_000_000
     assert 'trader_collector_errors_total{reason="timeout",venue="kalshi"} 1.0' in text
-    assert "trader_trial_registry_rows_total 4.0" in text
+    assert "trader_trial_registry_rows 4.0" in text
     with pytest.raises(ValueError, match="venue"):
         exporter.observe_quote_age("crypto", 1)
+
+
+def test_trial_registry_rows_never_decrease_across_scrapes() -> None:
+    counts = iter(["2", "5", "3"])
+
+    def query(sql: str) -> str:
+        assert sql.startswith("SELECT count(*)")
+        return next(counts)
+
+    exporter = MetricsExporter()
+    port = _free_port()
+    serve(exporter, host="127.0.0.1", port=port)
+    seen: list[float] = []
+    for _ in range(3):
+        exporter.refresh_trial_registry_rows(query)
+        body = _scrape(port)
+        match = re.search(r"^trader_trial_registry_rows (\S+)$", body, re.M)
+        assert match is not None
+        seen.append(float(match.group(1)))
+    assert seen == [2.0, 5.0, 5.0]
+    assert seen[1] >= seen[0]
+    assert seen[2] >= seen[1]
+
+
+def test_rejected_labels_and_quote_ages_do_not_change_series() -> None:
+    text = _YAML.read_text()
+    reasons = set(
+        re.search(r"collector_errors_total.*\(([^)]+)\)", text).group(1).split(", ")  # type: ignore[union-attr]
+    )
+    budgets = set(re.search(r"budget in \{([^}]+)\}", text).group(1).split(", "))  # type: ignore[union-attr]
+    assert reasons == COLLECTOR_REASONS
+    assert budgets == BUDGETS
+    exporter = MetricsExporter()
+    exporter.observe_quote_age("stocks", 7)
+    before_hist = exporter.render()
+    for bad in (-1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="quote age"):
+            exporter.observe_quote_age("stocks", bad)
+    after_hist = exporter.render()
+    assert _sample_lines(before_hist, "trader_quote_age_seconds_sum") == _sample_lines(
+        after_hist, "trader_quote_age_seconds_sum"
+    )
+    assert _sample_lines(
+        before_hist, "trader_quote_age_seconds_count"
+    ) == _sample_lines(after_hist, "trader_quote_age_seconds_count")
+    before_cost = _sample_lines(after_hist, "trader_llm_cost_usd_total")
+    with pytest.raises(ValueError, match="budget"):
+        exporter.add_llm_cost_micros("jev", "Live", 1_000_000)
+    rendered = exporter.render()
+    assert _sample_lines(rendered, "trader_llm_cost_usd_total") == before_cost
+    assert 'budget="Live"' not in rendered
+    before_errors = _sample_lines(rendered, "trader_collector_errors_total")
+    with pytest.raises(ValueError, match="reason"):
+        exporter.add_collector_error("kalshi", "Live")
+    rendered = exporter.render()
+    assert _sample_lines(rendered, "trader_collector_errors_total") == before_errors
+    assert 'reason="Live"' not in rendered
 
 
 def test_metrics_http_binds_localhost() -> None:

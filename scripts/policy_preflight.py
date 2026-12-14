@@ -13,7 +13,7 @@ from typing import Any
 
 ROOT = Path(__file__).absolute().parent.parent
 SCRIPT = ROOT / "scripts/policy_preflight.py"
-EXPECTED_LOCK_HASH = "426561a822acbd1f46d8ce3ebc182a1ad362f3c2cd4dd84e6ac3235aa58a03bb"
+EXPECTED_LOCK_HASH = "595b6e34942204c631c5b71829f80f0dc656fcb19d22dee149384a47e799dee5"
 PYPI_SOURCE = {"registry": "https://pypi.org/simple"}
 EXPECTED_SOURCE_DIRS = frozenset(
     {
@@ -30,7 +30,7 @@ EXPECTED_SOURCE_DIRS = frozenset(
 EXPECTED_CONFIG_DIRS = frozenset({"config"})
 EXPECTED_CONFIG_HASHES = {
     "config/phase1.example.json": (
-        "c43280b923fc16d5cdefb6c475a8c8ede8d62dc16cf6deb2dce178d1585285a0"
+        "7835c5f64dee83753860d472ca500171af178759afbfc2abe99593c5d74ae63c"
     )
 }
 EXPECTED_OPERATIONAL_HASHES = {
@@ -145,7 +145,7 @@ EXPECTED_SOURCE_HASHES = {
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
     "src/jev_trading_lab/stocks/calendar.py": (
-        "e053b4616088eaba537ca207ba798facee936117b085580c46a4bf4bfd6490d8"
+        "923108d9f848a002c15112810defd2758383d4d89b01f9c0320fbfaa8b697790"
     ),
     "src/jev_trading_lab/stocks/control.py": (
         "e944d619e5553bf22cc8d0b48cfbc2b6c3efa2616d3a9948c2435b81a24d5741"
@@ -175,7 +175,7 @@ EXPECTED_SOURCE_HASHES = {
         "959eadae287eddf1fcbfeb0e41122f04d853b42505d1bbe480792a82e33a3e6e"
     ),
     "src/jev_trading_lab/exporter.py": (
-        "0590de474a57b464431980b7aae85cfae34f23ccf3939139f1345fbeebc9e2a3"
+        "c642da1f09688be6045809dbf40b7c39732dca3fbece95f131cd905624345fa0"
     ),
 }
 EXPECTED_PROJECT = {
@@ -201,6 +201,7 @@ EXPECTED_DEPENDENCY_GROUPS = {
     "dev": [
         "hatchling==1.27.0",
         "hypothesis>=6.140,<7",
+        "mlflow>=3.18,<4",
         "mypy>=1.18,<2",
         "pip-audit>=2.9,<3",
         "pytest>=9.0.3,<10",
@@ -244,7 +245,14 @@ EXPECTED_TOOL = {
             },
         }
     },
-    "pytest": {"ini_options": {"testpaths": ["tests"]}},
+    "pytest": {
+        "ini_options": {
+            "testpaths": ["tests"],
+            "markers": [
+                "integration: end-to-end checks that the default CI pytest run includes"
+            ],
+        }
+    },
     "ruff": {
         "target-version": "py312",
         "line-length": 88,
@@ -267,6 +275,7 @@ EXPECTED_PROJECT_PACKAGE = {
         "dev": [
             {"name": "hatchling"},
             {"name": "hypothesis"},
+            {"name": "mlflow"},
             {"name": "mypy"},
             {"name": "pip-audit"},
             {"name": "pytest"},
@@ -286,6 +295,7 @@ EXPECTED_PROJECT_PACKAGE = {
             "dev": [
                 {"name": "hatchling", "specifier": "==1.27.0"},
                 {"name": "hypothesis", "specifier": ">=6.140,<7"},
+                {"name": "mlflow", "specifier": ">=3.18,<4"},
                 {"name": "mypy", "specifier": ">=1.18,<2"},
                 {"name": "pip-audit", "specifier": ">=2.9,<3"},
                 {"name": "pytest", "specifier": ">=9.0.3,<10"},

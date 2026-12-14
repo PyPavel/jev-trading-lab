@@ -1,4 +1,7 @@
-# Metric dictionary v1.0 (Analyst, 2026-12-13) — single source of names for metrics.py.
+# Metric dictionary v1.1 (Analyst, 2026-12-14) — single source of names for metrics.py.
+# Changelog:
+#  - v1.1: trial_registry_rows_total renamed to trial_registry_rows (gauge, not a counter).
+#  - v1.1 shared metric: MLflow llm_cost_total_usd <-> Prometheus trader_llm_cost_usd_total
 # Rules:
 #  - Computed only in metrics.py; MLflow key = name, Prometheus = "trader_" + name (+ unit suffix rule below).
 #  - Market/venue/reason/strategy go in labels, never in the name. Labels: venue in {stocks, kalshi}.
@@ -45,4 +48,4 @@ runtime:   # Prometheus exporter, paper / shadow / live
   - {name: llm_calls_total, type: counter, labels: [model, outcome], phase: 3, def: "outcome in {ok, error, rate_limited, invalid_json, out_of_mandate}"}
   - {name: llm_latency_seconds, type: histogram, labels: [model], phase: 3}
   - {name: llm_cost_usd_total, type: counter, labels: [model, budget], phase: 1, def: "for the 80%/100% cap alerts vs monthly budget"}
-  - {name: trial_registry_rows_total, type: gauge, phase: 1, def: "row count; must never decrease (append-only check)"}
+  - {name: trial_registry_rows, type: gauge, phase: 1, def: "row count; must never decrease (append-only check)"}

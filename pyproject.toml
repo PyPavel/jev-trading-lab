@@ -27,6 +27,7 @@ jev-lab = "jev_trading_lab.cli:app"
 dev = [
     "hatchling==1.27.0",
     "hypothesis>=6.140,<7",
+    "mlflow>=3.18,<4",
     "mypy>=1.18,<2",
     "pip-audit>=2.9,<3",
     "pytest>=9.0.3,<10",
@@ -67,6 +68,9 @@ include = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "integration: end-to-end checks that the default CI pytest run includes",
+]
 
 [tool.ruff]
 target-version = "py312"

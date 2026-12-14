@@ -7,6 +7,7 @@ SELECT only.
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Callable
 
@@ -20,9 +21,15 @@ from prometheus_client import (
 )
 
 from jev_trading_lab.metrics import money_usd
+from jev_trading_lab.mlflow_params import MlflowParams
 
 QUOTE_AGE_BUCKETS = (1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0)
 VENUES = frozenset({"stocks", "kalshi"})
+BUDGETS = frozenset({"research", "live"})
+COLLECTOR_REASONS = frozenset(
+    {"timeout", "http_4xx", "http_5xx", "rate_limited", "parse"}
+)
+MLFLOW_LLM_COST_NAME = "llm_cost_total_usd"
 P1_METRIC_NAMES = frozenset(
     {
         "halt_state",
@@ -31,7 +38,7 @@ P1_METRIC_NAMES = frozenset(
         "collector_errors_total",
         "collector_last_success_timestamp_seconds",
         "llm_cost_usd_total",
-        "trial_registry_rows_total",
+        "trial_registry_rows",
     }
 )
 _TRIAL_ROWS_SQL = "SELECT count(*)::bigint FROM public.trial_registry"
@@ -79,8 +86,9 @@ class MetricsExporter:
             ["model", "budget"],
             registry=self.registry,
         )
-        self.trial_registry_rows_total = Gauge(
-            "trader_trial_registry_rows_total",
+        self._trial_registry_rows_seen = 0
+        self.trial_registry_rows = Gauge(
+            "trader_trial_registry_rows",
             "trial_registry row count",
             registry=self.registry,
         )
@@ -97,14 +105,16 @@ class MetricsExporter:
 
     def observe_quote_age(self, venue: str, age_seconds: float) -> None:
         _venue(venue)
-        if type(age_seconds) is not float and type(age_seconds) is not int:
-            raise ValueError("quote age must be a number of seconds")
+        if isinstance(age_seconds, bool) or not isinstance(age_seconds, (int, float)):
+            raise ValueError("quote age must be a finite number of seconds")
+        if not math.isfinite(age_seconds) or age_seconds < 0:
+            raise ValueError("quote age must be a finite number of seconds >= 0")
         self.quote_age_seconds.labels(venue=venue).observe(age_seconds)
 
     def add_collector_error(self, venue: str, reason: str) -> None:
         _venue(venue)
-        if type(reason) is not str or reason == "":
-            raise ValueError("collector error reason must be a non-empty string")
+        if reason not in COLLECTOR_REASONS:
+            raise ValueError("collector error reason is not in the dictionary")
         self.collector_errors_total.labels(venue=venue, reason=reason).inc()
 
     def set_collector_success(self, venue: str, unix_seconds: int) -> None:
@@ -118,8 +128,8 @@ class MetricsExporter:
     def add_llm_cost_micros(self, model: str, budget: str, micros: int) -> float:
         if type(model) is not str or model == "":
             raise ValueError("model must be a non-empty string")
-        if type(budget) is not str or budget == "":
-            raise ValueError("budget must be a non-empty string")
+        if budget not in BUDGETS:
+            raise ValueError("budget must be research or live")
         usd = money_usd(micros)
         self.llm_cost_usd_total.labels(model=model, budget=budget).inc(usd)
         return usd
@@ -132,16 +142,40 @@ class MetricsExporter:
         if type(raw) is not str or not raw.strip().isdigit():
             raise ValueError("trial registry count must be a decimal integer")
         count = int(raw.strip())
-        self.trial_registry_rows_total.set(count)
+        if count < self._trial_registry_rows_seen:
+            count = self._trial_registry_rows_seen
+        else:
+            self._trial_registry_rows_seen = count
+        self.trial_registry_rows.set(count)
         return count
 
     def render(self) -> str:
         return generate_latest(self.registry).decode()
 
 
-def mlflow_metric_values(*, llm_cost_micros: int) -> dict[str, float]:
-    """Float USD values that MLflow would store for the shared money metric."""
-    return {"llm_cost_total_usd": money_usd(llm_cost_micros)}
+def log_shared_metrics(
+    params: MlflowParams,
+    *,
+    llm_cost_micros: int,
+    tracking_uri: str,
+) -> str:
+    """Log the shared money metric on the MLflow tracking path. Returns the run id."""
+    if not tracking_uri.startswith("file:"):
+        raise ValueError("tracking URI must be a local file store")
+    usd = money_usd(llm_cost_micros)
+    os.environ["MLFLOW_ALLOW_FILE_STORE"] = "true"
+    os.environ["MLFLOW_DISABLE_AGENT_HINT"] = "1"
+    import mlflow
+
+    mlflow.set_tracking_uri(tracking_uri)
+    experiment = mlflow.set_experiment("jev-trading-lab")
+    with mlflow.start_run(experiment_id=experiment.experiment_id) as active:
+        mlflow.log_params(params.to_mlflow_params())
+        mlflow.log_metric(MLFLOW_LLM_COST_NAME, usd)
+        run_id = active.info.run_id
+    if type(run_id) is not str or run_id == "":
+        raise ValueError("mlflow did not assign a run id")
+    return run_id
 
 
 def serve(
