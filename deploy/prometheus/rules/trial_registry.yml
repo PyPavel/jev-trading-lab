@@ -1,0 +1,52 @@
+groups:
+  - name: trial_registry
+    rules:
+      # Main rule (team decision). trial_registry is append-only, so the row
+      # count can only grow. Any value below its own 30 day maximum means rows
+      # were deleted or lost. max_over_time looks back over every stored sample
+      # in 30d, so a drop that happened while the exporter or Prometheus was
+      # down (a scrape gap of any length under 30d) is still caught, and the
+      # alert keeps firing until the count is back at the earlier maximum.
+      # Prometheus retention is 30d, which is what makes the 30d window real.
+      - alert: TrialRegistryRowsBelowMax
+        expr: trader_trial_registry_rows < max_over_time(trader_trial_registry_rows[30d])
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: trial_registry row count is below its 30 day maximum
+          description: >-
+            trader_trial_registry_rows is {{ $value }}, below the highest count
+            seen in the last 30 days. The registry is append-only, so rows were
+            deleted or lost. Check the hash chain with verify_trial_chain /
+            verify_event_chain and restore from backup if needed.
+
+      # Fast secondary signal: the count fell inside the last 10 minutes.
+      # Blind spot: a drop across a scrape gap longer than 10 minutes is not
+      # seen by delta. The main rule above covers that case.
+      - alert: TrialRegistryRowsDropped
+        expr: delta(trader_trial_registry_rows[10m]) < 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: trial_registry row count fell in the last 10 minutes
+          description: >-
+            delta(trader_trial_registry_rows[10m]) is {{ $value }}. Rows of the
+            append-only registry disappeared. Check the hash chain.
+
+      # Fast secondary signal from the exporter's own drop counter: it
+      # increments by 1 each time a refresh sees fewer rows than the previous
+      # refresh in the same exporter process. Blind spots: drops while the
+      # exporter was down or across an exporter restart are not counted.
+      - alert: TrialRegistryRowsDecreaseObserved
+        expr: increase(trader_trial_registry_rows_decrease_total[1h]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: exporter observed a decrease of the trial_registry row count
+          description: >-
+            trader_trial_registry_rows_decrease_total increased by
+            {{ $value | humanize }} in the last hour. The append-only registry
+            lost rows. Check the hash chain.

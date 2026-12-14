@@ -1,0 +1,161 @@
+rule_files:
+  - ../rules/trial_registry.yml
+
+evaluation_interval: 1m
+
+tests:
+  # 1. Drop 4 -> 3 with continuous scrapes: all three alerts fire.
+  - interval: 1m
+    input_series:
+      - series: trader_trial_registry_rows
+        values: 4 4 4 4 4 3 3 3 3 3
+      - series: trader_trial_registry_rows_decrease_total
+        values: 0 0 0 0 0 1 1 1 1 1
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: TrialRegistryRowsBelowMax
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: TrialRegistryRowsBelowMax
+        exp_alerts: [] # pending: for: 1m
+      - eval_time: 6m
+        alertname: TrialRegistryRowsBelowMax
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: trial_registry row count is below its 30 day maximum
+              description: >-
+                trader_trial_registry_rows is 3, below the highest count
+                seen in the last 30 days. The registry is append-only, so rows were
+                deleted or lost. Check the hash chain with verify_trial_chain /
+                verify_event_chain and restore from backup if needed.
+      - eval_time: 9m
+        alertname: TrialRegistryRowsBelowMax
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: trial_registry row count is below its 30 day maximum
+              description: >-
+                trader_trial_registry_rows is 3, below the highest count
+                seen in the last 30 days. The registry is append-only, so rows were
+                deleted or lost. Check the hash chain with verify_trial_chain /
+                verify_event_chain and restore from backup if needed.
+      - eval_time: 5m
+        alertname: TrialRegistryRowsDropped
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: trial_registry row count fell in the last 10 minutes
+              description: >-
+                delta(trader_trial_registry_rows[10m]) is -1.1. Rows of the
+                append-only registry disappeared. Check the hash chain.
+      - eval_time: 5m
+        alertname: TrialRegistryRowsDecreaseObserved
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: exporter observed a decrease of the trial_registry row count
+              description: >-
+                trader_trial_registry_rows_decrease_total increased by
+                1 in the last hour. The append-only registry
+                lost rows. Check the hash chain.
+
+  # 2. Drop 4 -> 3 across a 2 hour scrape gap (stale marker at 5m, nothing
+  #    until 2h05m). delta[10m] cannot see it once the gap is over; the main
+  #    max_over_time rule still fires. The exporter restart resets its counter,
+  #    so the counter alert does not fire either.
+  - interval: 1m
+    input_series:
+      - series: trader_trial_registry_rows
+        values: 4 4 4 4 4 stale _x119 3 3 3 3 3 3 3 3 3 3 3 3
+      - series: trader_trial_registry_rows_decrease_total
+        values: 0 0 0 0 0 stale _x119 0 0 0 0 0 0 0 0 0 0 0 0
+    alert_rule_test:
+      - eval_time: 2h5m
+        alertname: TrialRegistryRowsBelowMax
+        exp_alerts: [] # pending: for: 1m
+      - eval_time: 2h7m
+        alertname: TrialRegistryRowsBelowMax
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: trial_registry row count is below its 30 day maximum
+              description: >-
+                trader_trial_registry_rows is 3, below the highest count
+                seen in the last 30 days. The registry is append-only, so rows were
+                deleted or lost. Check the hash chain with verify_trial_chain /
+                verify_event_chain and restore from backup if needed.
+      - eval_time: 2h16m
+        alertname: TrialRegistryRowsBelowMax
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: trial_registry row count is below its 30 day maximum
+              description: >-
+                trader_trial_registry_rows is 3, below the highest count
+                seen in the last 30 days. The registry is append-only, so rows were
+                deleted or lost. Check the hash chain with verify_trial_chain /
+                verify_event_chain and restore from backup if needed.
+      - eval_time: 2h7m
+        alertname: TrialRegistryRowsDropped
+        exp_alerts: []
+      - eval_time: 2h16m
+        alertname: TrialRegistryRowsDropped
+        exp_alerts: []
+      - eval_time: 2h7m
+        alertname: TrialRegistryRowsDecreaseObserved
+        exp_alerts: []
+
+  # 3. Monotonic growth: nothing fires.
+  - interval: 1m
+    input_series:
+      - series: trader_trial_registry_rows
+        values: 0 1 2 2 3 4 5 6 7 8
+      - series: trader_trial_registry_rows_decrease_total
+        values: 0 0 0 0 0 0 0 0 0 0
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: TrialRegistryRowsBelowMax
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: TrialRegistryRowsDropped
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: TrialRegistryRowsDecreaseObserved
+        exp_alerts: []
+
+  # 4. Counter increment alone (the gauge already recovered to its maximum,
+  #    e.g. rows were re-appended): the counter alert still fires for 1h.
+  - interval: 1m
+    input_series:
+      - series: trader_trial_registry_rows
+        values: 4 4 4 4 4 4 4 4 4 4
+      - series: trader_trial_registry_rows_decrease_total
+        values: 0 0 0 1 1 1 1 1 1 1
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: TrialRegistryRowsDecreaseObserved
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: TrialRegistryRowsDecreaseObserved
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: exporter observed a decrease of the trial_registry row count
+              description: >-
+                trader_trial_registry_rows_decrease_total increased by
+                1 in the last hour. The append-only registry
+                lost rows. Check the hash chain.
+      - eval_time: 3m
+        alertname: TrialRegistryRowsBelowMax
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: TrialRegistryRowsDropped
+        exp_alerts: []
