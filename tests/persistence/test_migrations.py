@@ -1548,9 +1548,7 @@ def test_group_writable_migration_file_is_rejected(
         load_migrations(package)
 
 
-def _wait_for_timestamp_tick(
-    resource: Path, probe_directory: Path | None = None
-) -> None:
+def _wait_for_timestamp_tick(resource: Path, probe_directory: Path) -> None:
     """Block until the filesystem clock is later than the resource's timestamps.
 
     Filesystems with coarse-grained timestamps (for example ext4 before the
@@ -1558,12 +1556,12 @@ def _wait_for_timestamp_tick(
     same mtime/ctime, so an in-place rewrite would leave the stat snapshot
     unchanged. Wait, with a deadline, until a fresh write is stamped strictly
     later so the rewrite below is observable through metadata. The probe file is
-    created in probe_directory (default: the resource parent), which must not be
-    a directory that the code under test snapshots.
+    created in probe_directory, which must be outside any directory that the
+    code under test snapshots or enumerates.
     """
     metadata = resource.stat()
     written = max(metadata.st_mtime_ns, metadata.st_ctime_ns)
-    probe = (probe_directory or resource.parent) / "clock-probe"
+    probe = probe_directory / "clock-probe"
     deadline = time.monotonic() + 5
     while True:
         probe.write_bytes(b"")
@@ -1587,7 +1585,9 @@ def test_equal_size_resource_rewrite_during_read_is_rejected(
         content = real_read(descriptor, size)
         if content and not mutated:
             mutated = True
-            _wait_for_timestamp_tick(resource)
+            probe_directory = tmp_path / "clock-probe-dir"
+            probe_directory.mkdir(exist_ok=True)
+            _wait_for_timestamp_tick(resource, probe_directory)
             resource.write_bytes(b"B" * len(original))
         return content
 
@@ -1610,7 +1610,9 @@ def test_mixed_resource_bytes_from_in_place_rewrite_are_rejected(
         content = real_read(descriptor, size)
         reads += 1
         if reads == 1:
-            _wait_for_timestamp_tick(resource)
+            probe_directory = tmp_path / "clock-probe-dir"
+            probe_directory.mkdir(exist_ok=True)
+            _wait_for_timestamp_tick(resource, probe_directory)
             with resource.open("r+b") as stream:
                 stream.seek(65_536)
                 stream.write(b"B" * 65_536)
