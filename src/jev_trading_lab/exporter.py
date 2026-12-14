@@ -350,9 +350,9 @@ def main(
     elif query is None:
         try:
             check_registry_role(dsn)
-        except ValueError:
-            raise
         except Exception as exc:
+            if isinstance(exc, ValueError):
+                raise
             _LOG.error("trial registry refresh failed: %s", type(exc).__name__)
     reader = query if query is not None else registry_query(dsn)
     pause = time.sleep if sleep is None else sleep
