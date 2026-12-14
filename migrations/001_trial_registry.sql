@@ -68,6 +68,8 @@ BEGIN
 END;
 $$;
 
+REVOKE EXECUTE ON FUNCTION trial_registry_reject_write() FROM PUBLIC;
+
 CREATE TRIGGER trial_registry_reject_row_write
 BEFORE UPDATE OR DELETE ON trial_registry
 FOR EACH ROW
@@ -134,6 +136,8 @@ BEGIN
 END;
 $fn$;
 
+REVOKE EXECUTE ON FUNCTION trial_registry_json_string(text) FROM PUBLIC;
+
 CREATE FUNCTION trial_registry_hash(namespace text, payload text)
 RETURNS text
 LANGUAGE sql
@@ -156,6 +160,8 @@ AS $fn$
     );
 $fn$;
 
+REVOKE EXECUTE ON FUNCTION trial_registry_hash(text, text) FROM PUBLIC;
+
 CREATE FUNCTION trial_registry_append(
     experiment_id text,
     trial_key text,
@@ -177,7 +183,7 @@ CREATE FUNCTION trial_registry_append(
 RETURNS json
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, public
+SET search_path = pg_catalog, pg_temp
 AS $fn$
 #variable_conflict use_variable
 DECLARE
@@ -264,6 +270,11 @@ BEGIN
 END;
 $fn$;
 
+REVOKE EXECUTE ON FUNCTION trial_registry_append(
+    text, text, text, text, text, text, text, text, text, text, text, text,
+    bigint, date, date, text
+) FROM PUBLIC;
+
 CREATE FUNCTION trial_registry_event_append(
     trial_id bigint,
     event text,
@@ -273,7 +284,7 @@ CREATE FUNCTION trial_registry_event_append(
 RETURNS json
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, public
+SET search_path = pg_catalog, pg_temp
 AS $fn$
 #variable_conflict use_variable
 DECLARE
@@ -325,6 +336,9 @@ BEGIN
 END;
 $fn$;
 
+REVOKE EXECUTE ON FUNCTION trial_registry_event_append(bigint, text, text, text)
+    FROM PUBLIC;
+
 ALTER TABLE trial_registry OWNER TO trader_owner;
 ALTER TABLE trial_registry_event OWNER TO trader_owner;
 ALTER SEQUENCE trial_registry_trial_id_seq OWNER TO trader_owner;
@@ -351,17 +365,11 @@ REVOKE INSERT, UPDATE, DELETE, TRUNCATE
 REVOKE ALL ON SEQUENCE trial_registry_trial_id_seq FROM PUBLIC, trader_app;
 REVOKE ALL ON SEQUENCE trial_registry_event_event_id_seq FROM PUBLIC, trader_app;
 
-REVOKE ALL ON FUNCTION trial_registry_json_string(text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION trial_registry_hash(text, text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION trial_registry_append(
-    text, text, text, text, text, text, text, text, text, text, text, text,
-    bigint, date, date, text
-) FROM PUBLIC;
-REVOKE ALL ON FUNCTION trial_registry_event_append(bigint, text, text, text)
-    FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION trial_registry_append(
     text, text, text, text, text, text, text, text, text, text, text, text,
     bigint, date, date, text
 ) TO trader_app;
 GRANT EXECUTE ON FUNCTION trial_registry_event_append(bigint, text, text, text)
     TO trader_app;
+
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;

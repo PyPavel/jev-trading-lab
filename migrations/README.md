@@ -1,7 +1,18 @@
 # Trial registry
 
+Compose creates the roles `trader_owner`, `trader_app`, and `mlflow`, and the
+databases. This migration is the only place that grants. It creates
+`trader_owner` and `trader_app` only when they are missing, so an existing
+role is left alone. `mlflow` is not used here.
+
 `trader_owner` owns the tables and the append functions. `trader_app` can
-`SELECT` and `EXECUTE` those functions. It cannot `INSERT`.
+`SELECT` and `EXECUTE` those functions. It cannot `INSERT` or `CREATE` in
+`public`. A role with no grants cannot execute the functions. `EXECUTE` is
+revoked from `PUBLIC` immediately after each `CREATE FUNCTION`.
+
+The append functions are `SECURITY DEFINER` with
+`SET search_path = pg_catalog, pg_temp`. Tables, sequences, and helper
+functions are schema-qualified as `public.*`.
 
 `trial_registry_append` and `trial_registry_event_append` are `SECURITY DEFINER`
 functions owned by `trader_owner`. Each call takes an advisory lock, reads the

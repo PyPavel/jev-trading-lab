@@ -130,6 +130,38 @@ def test_app_role_cannot_update_delete_or_truncate(database: str, table: str) ->
     _fail(database, f"SET ROLE trader_app; TRUNCATE {table}", "permission denied")
 
 
+def test_role_without_grants_cannot_call_the_append_functions(database: str) -> None:
+    created = _psql(database, "CREATE ROLE trader_nogrant NOLOGIN")
+    assert created.returncode == 0, created.stderr
+    _fail(
+        database,
+        """
+        SET ROLE trader_nogrant;
+        SELECT trial_registry_append(
+            'e', 'k', 'backtest', 'candidate', 's', '1', 'g', 'd', 'm', 'p',
+            'c', 't', 1, '2026-01-01', '2026-06-01', 'params'
+        )
+        """,
+        "permission denied",
+    )
+    _fail(
+        database,
+        """
+        SET ROLE trader_nogrant;
+        SELECT trial_registry_event_append(1, 'finished', NULL, '')
+        """,
+        "permission denied",
+    )
+
+
+def test_app_role_cannot_create_in_public(database: str) -> None:
+    _fail(
+        database,
+        "SET ROLE trader_app; CREATE TABLE public.app_should_not_create(id integer)",
+        "permission denied",
+    )
+
+
 def test_app_role_cannot_drop_or_disable_triggers(database: str) -> None:
     _fail(database, "SET ROLE trader_app; DROP TABLE trial_registry", "must be owner")
     _fail(

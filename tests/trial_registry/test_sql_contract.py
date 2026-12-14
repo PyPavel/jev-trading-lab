@@ -59,8 +59,9 @@ def test_sql_separates_owner_and_app_privileges() -> None:
     assert "GRANT SELECT ON TABLE trial_registry_event TO trader_app" in SQL
     assert "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE trial_registry" in SQL
     assert "SECURITY DEFINER" in SQL
-    assert "SET search_path = pg_catalog, public" in SQL
-    assert "REVOKE ALL ON FUNCTION trial_registry_append(" in SQL
+    assert SQL.count("SET search_path = pg_catalog, pg_temp") == 2
+    assert "pg_catalog, public" not in SQL
+    assert "REVOKE CREATE ON SCHEMA public FROM PUBLIC" in SQL
     assert "GRANT EXECUTE ON FUNCTION trial_registry_append(" in SQL
     assert "GRANT EXECUTE ON FUNCTION trial_registry_event_append(" in SQL
     assert f"pg_advisory_xact_lock({TRIAL_ADVISORY_LOCK})" in SQL
@@ -70,6 +71,22 @@ def test_sql_separates_owner_and_app_privileges() -> None:
     assert "GRANT DELETE" not in SQL
     assert "GRANT TRUNCATE" not in SQL
     assert "GRANT USAGE, SELECT ON SEQUENCE" not in SQL
+
+
+def test_revoke_execute_follows_each_create_function() -> None:
+    starts = [
+        match.start()
+        for match in __import__("re").finditer(
+            r"^CREATE (?:OR REPLACE )?FUNCTION ", SQL, __import__("re").M
+        )
+    ]
+    assert len(starts) == 5
+    for index, start in enumerate(starts):
+        end = starts[index + 1] if index + 1 < len(starts) else len(SQL)
+        chunk = SQL[start:end]
+        assert "REVOKE EXECUTE ON FUNCTION" in chunk
+        if "SECURITY DEFINER" in chunk:
+            assert "SET search_path = pg_catalog, pg_temp" in chunk
 
 
 def test_sql_rejects_update_delete_and_truncate_on_both_tables() -> None:
