@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -1547,6 +1548,27 @@ def test_group_writable_migration_file_is_rejected(
         load_migrations(package)
 
 
+def _wait_for_timestamp_tick(resource: Path) -> None:
+    """Block until the filesystem clock is later than the resource's timestamps.
+
+    Filesystems with coarse-grained timestamps (for example ext4 before the
+    multigrain timestamps of Linux 6.13) give two writes within one clock tick the
+    same mtime/ctime, so an in-place rewrite would leave the stat snapshot
+    unchanged. Wait, with a deadline, until a fresh write is stamped strictly
+    later so the rewrite below is observable through metadata.
+    """
+    metadata = resource.stat()
+    written = max(metadata.st_mtime_ns, metadata.st_ctime_ns)
+    probe = resource.parent / "clock-probe"
+    deadline = time.monotonic() + 5
+    while True:
+        probe.write_bytes(b"")
+        if probe.stat().st_mtime_ns > written:
+            return
+        assert time.monotonic() < deadline, "filesystem timestamp did not advance"
+        time.sleep(0.001)
+
+
 def test_equal_size_resource_rewrite_during_read_is_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1561,6 +1583,7 @@ def test_equal_size_resource_rewrite_during_read_is_rejected(
         content = real_read(descriptor, size)
         if content and not mutated:
             mutated = True
+            _wait_for_timestamp_tick(resource)
             resource.write_bytes(b"B" * len(original))
         return content
 
@@ -1583,6 +1606,7 @@ def test_mixed_resource_bytes_from_in_place_rewrite_are_rejected(
         content = real_read(descriptor, size)
         reads += 1
         if reads == 1:
+            _wait_for_timestamp_tick(resource)
             with resource.open("r+b") as stream:
                 stream.seek(65_536)
                 stream.write(b"B" * 65_536)
