@@ -35,7 +35,7 @@ EXPECTED_CONFIG_HASHES = {
 }
 EXPECTED_OPERATIONAL_HASHES = {
     "scripts/gitleaks_gate.sh": (
-        "386354b159b714e51ce260aaef14ddb855c42c597ba0570a58181fa5a2df5283"
+        "76582dfe657b5c1631b12346cb345ae0c3cc7a327e54c287117dd0b58fd68674"
     ),
     "scripts/wheel_migration_smoke.py": (
         "cc9789a277c503e229973cd2eca8662031a451cf3787a2e02143837366bfe68b"

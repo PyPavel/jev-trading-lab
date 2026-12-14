@@ -59,7 +59,7 @@ run_gate() {
 negative_control() {
   local work clean planted suffix sha code report
   work="$(mktemp -d)"
-  trap 'rm -rf "$work"' EXIT
+  trap "rm -rf '$work'" EXIT
   clean="$work/clean"
   planted="$work/planted"
   # Full copies, including .git, .gitleaksignore and any gitleaks config.

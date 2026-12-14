@@ -163,7 +163,7 @@ _APPROVED_CONFIG_HASHES = {
 }
 _APPROVED_OPERATIONAL_HASHES = {
     "scripts/gitleaks_gate.sh": (
-        "386354b159b714e51ce260aaef14ddb855c42c597ba0570a58181fa5a2df5283"
+        "76582dfe657b5c1631b12346cb345ae0c3cc7a327e54c287117dd0b58fd68674"
     ),
     "scripts/wheel_migration_smoke.py": (
         "cc9789a277c503e229973cd2eca8662031a451cf3787a2e02143837366bfe68b"
@@ -344,10 +344,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "cc3f02b62bbe0fc793b6962d7f0c024d3f26c13c6cba168e59bdc624825e5964"
+    "6c360336dc6e66e5bddafbb3a246b73ccfe681d5d3f9d4d3b7d73835a63391e3"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "4780e8bea38e4f868002e7d00d6def8fd452b5e9d71a4199de2ffdf41c9d618a"
+    "5d00b5abe54745bb6202209e3a608d1448fddec7e2a6d72977e35cb006daf813"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",
