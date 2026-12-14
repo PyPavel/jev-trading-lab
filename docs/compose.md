@@ -26,6 +26,36 @@ Target: under 15 minutes on a clean machine (first start pulls images and builds
 
 > The Postgres init script (`deploy/postgres/init/10-roles-and-databases.sh`) runs **only on an empty data volume**. Changing a password in `.env` later does not change the role's password; rotate it with `ALTER ROLE` (as `postgres`) or recreate the volume (destroys data).
 
+## Password rotation
+
+The init script runs **only on an empty data volume**, so editing `.env` later does not change any role's password. Rotate with `ALTER ROLE`, without putting the new password on a command line or in logs:
+
+1. Generate a new secret (`openssl rand -hex 24`; hex/alphanumeric, because passwords are embedded in connection URLs) and put it in the matching variable of `.env`.
+2. Change the role password as the superuser. The new value is copied into the container as a private temporary file and read by psql from that file (`\set new_pw` followed by a backtick-quoted `cat`); statement logging is disabled for the session so a failed statement cannot be logged with the password:
+
+   ```bash
+   # example for trader_app; do the same for trader_owner / mlflow (MLFLOW_DB_PASSWORD)
+   umask 077
+   sed -n 's/^TRADER_APP_PASSWORD=//p' .env > .rotate-pw
+   docker compose cp .rotate-pw postgres:/tmp/rotate-pw
+   rm -f .rotate-pw
+   docker compose exec -T postgres sh -c 'chmod 600 /tmp/rotate-pw'
+   docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres <<'SQL'
+   SET log_statement = 'none';
+   SET log_min_error_statement = 'panic';
+   \set new_pw `cat /tmp/rotate-pw`
+   ALTER ROLE trader_app PASSWORD :'new_pw';
+   SQL
+   docker compose exec -T postgres rm -f /tmp/rotate-pw
+   ```
+
+   The password is never an argument of `psql` or `docker`, and is not echoed. `.rotate-pw` is a temporary file in the repo directory: delete it (the commands above do) and never commit it.
+3. Recreate the services that read the password from the environment so they use the new value: `docker compose up -d --force-recreate mlflow trader` (after rotating `MLFLOW_DB_PASSWORD` or `TRADER_APP_PASSWORD`), and `docker compose up -d --force-recreate grafana` after rotating `GRAFANA_ADMIN_PASSWORD`.
+4. Grafana stores the admin password in its own database, so changing `GF_SECURITY_ADMIN_PASSWORD` alone does not change it for an existing volume. Also reset it with `grafana cli admin reset-admin-password`, feeding the new value through stdin/environment rather than a visible argument, or accept that the old password stays valid.
+5. Verify with `deploy/verify.sh` and check `docker compose logs` for authentication failures.
+
+Rotating `POSTGRES_SUPERUSER_PASSWORD` works the same way (`ALTER ROLE postgres PASSWORD ...`). Do not use `docker compose down -v` to "rotate": it destroys all data.
+
 ## Roles and privileges
 
 The init script only **creates** roles and databases. It runs no `GRANT`/`REVOKE`/`ALTER DEFAULT PRIVILEGES` on trader objects: **all trader grants come from the migrations (PR #5)**, the single source of truth for permissions. Do not add grants here.
@@ -41,7 +71,7 @@ The init script only **creates** roles and databases. It runs no `GRANT`/`REVOKE
 `deploy/verify.sh` checks (secret values are never printed):
 
 1. all services are `healthy`;
-2. as `trader_app`: INSERT, UPDATE, DELETE, TRUNCATE and CREATE TABLE against a probe table created by `trader_owner` fail with `permission denied` (no grants exist at init time; the probe table is dropped afterwards);
+2. **baseline only**: as `trader_app`, INSERT, UPDATE, DELETE, TRUNCATE and CREATE TABLE against a probe table created by `trader_owner` fail with `permission denied` (no grants exist at init time; the probe table is dropped afterwards). This does not prove the privileges on `trial_registry`. The real check comes after the PR #5 migrations are applied: a direct INSERT into `trial_registry` as `trader_app` must get `permission denied`, and the write-function call must succeed;
 3. the MLflow API responds (and reads its Postgres backend);
 4. the Prometheus target `trader` is up;
 5. Grafana's provisioned datasource reports health `OK` (the placeholder trader serves no series yet, so dashboards are empty);

@@ -14,8 +14,13 @@ if [ -z "$unhealthy" ] && [ "$(docker compose ps -q | wc -l)" -ge 5 ]; then
   ok "all services healthy"
 else bad "services not healthy: $unhealthy"; fi
 
-# 2. owner creates a probe table; init grants nothing (grants come from the
-#    migrations, PR #5), so the app role must be denied writes
+# 2. BASELINE ONLY. The owner creates a probe table and init grants nothing
+#    (grants come from the migrations, PR #5), so the app role is denied writes.
+#    This shows the skeleton starts from "no grants"; it says nothing about the
+#    privileges on trial_registry.
+#    TODO(after PR #5 migrations are applied): the real P1 check is that, as
+#    trader_app, a direct INSERT INTO trial_registry gets permission denied and
+#    the owner-owned SECURITY DEFINER write function call succeeds.
 pg() { # pg <role> <password> <sql>  -> prints psql output (errors included)
   PGPASSWORD="$2" docker compose exec -T -e PGPASSWORD postgres \
     psql -X -h 127.0.0.1 -U "$1" -d trader -v ON_ERROR_STOP=0 -c "$3" 2>&1
@@ -29,7 +34,7 @@ for stmt in "INSERT INTO compose_probe VALUES (2,'y')" \
             "CREATE TABLE app_made(i int)"; do
   out="$(pg trader_app "$TRADER_APP_PASSWORD" "$stmt")"
   if grep -q 'permission denied' <<<"$out"; then
-    ok "trader_app denied (permission denied): $stmt"
+    ok "baseline (no grants yet): trader_app denied (permission denied): $stmt"
   else bad "trader_app NOT denied: $stmt"; fi
 done
 pg trader_owner "$TRADER_OWNER_PASSWORD" "DROP TABLE compose_probe" >/dev/null
