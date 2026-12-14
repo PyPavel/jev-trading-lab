@@ -373,10 +373,9 @@ def _text(value: object, name: str) -> str:
 
 def _date_text(value: object, name: str) -> str:
     if type(value) is date:
-        return value.strftime("%Y-%m-%d")
+        return value.isoformat()
     if type(value) is str:
-        date.fromisoformat(value)
-        return value
+        return date.fromisoformat(value).isoformat()
     raise ValueError(f"{name} must be a date")
 
 

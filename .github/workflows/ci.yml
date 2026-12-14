@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "f5b908d7a5ee60ae60c44e25e35b42a2bbea6ff7776824a03f0b1c65d2e628e4  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "224fada9978ef1cd14d0eb14631fc0b056558f66b053f54130d00a5daf06bfcd  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
@@ -81,7 +81,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "f5b908d7a5ee60ae60c44e25e35b42a2bbea6ff7776824a03f0b1c65d2e628e4  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "224fada9978ef1cd14d0eb14631fc0b056558f66b053f54130d00a5daf06bfcd  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
