@@ -22,8 +22,4 @@ RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin trad
     && : > /srv/placeholder/metrics
 USER 10001:10001
 EXPOSE 9108
-# PLACEHOLDER smoke entrypoint, not product code: proves the package installs
-# and runs (jev-lab --help), then serves an EMPTY /metrics on 9108 so the
-# Prometheus scrape target and the healthcheck are exercised. Replace CMD when
-# the real trader service / Prometheus exporter lands.
-CMD ["sh", "-c", "jev-lab --help >/dev/null && exec python -m http.server 9108 --bind 0.0.0.0 --directory /srv/placeholder"]
+CMD ["python", "-m", "jev_trading_lab.exporter"]

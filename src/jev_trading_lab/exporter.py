@@ -9,9 +9,11 @@ a lower count.
 
 from __future__ import annotations
 
+import logging
 import math
 import os
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Mapping
 
 from prometheus_client import (
     CollectorRegistry,
@@ -21,6 +23,7 @@ from prometheus_client import (
     generate_latest,
     start_http_server,
 )
+from prometheus_client.core import GaugeMetricFamily
 
 from jev_trading_lab.metrics import money_usd
 
@@ -45,6 +48,36 @@ P1_METRIC_NAMES = frozenset(
 _TRIAL_ROWS_SQL = "SELECT count(*)::bigint FROM public.trial_registry"
 _DEFAULT_HOST = "127.0.0.1"
 _DEFAULT_PORT = 9108
+_DEFAULT_REFRESH_SECONDS = 15
+_REFRESH_MIN = 5
+_REFRESH_MAX = 300
+_REGISTRY_ROLE = "trader_app"
+_LOG = logging.getLogger(__name__)
+
+
+class _RegistryRowsCollector:
+    """Emit the row gauge only after the latest refresh succeeded."""
+
+    def __init__(self, exporter: MetricsExporter) -> None:
+        self._exporter = exporter
+
+    def describe(self) -> list[GaugeMetricFamily]:
+        return [
+            GaugeMetricFamily(
+                "trader_trial_registry_rows",
+                "raw trial_registry row count",
+            )
+        ]
+
+    def collect(self) -> list[GaugeMetricFamily]:
+        if not self._exporter.emit_registry_rows:
+            return []
+        metric = GaugeMetricFamily(
+            "trader_trial_registry_rows",
+            "raw trial_registry row count",
+        )
+        metric.add_metric([], float(self._exporter.registry_rows_value))
+        return [metric]
 
 
 class MetricsExporter:
@@ -88,11 +121,9 @@ class MetricsExporter:
             registry=self.registry,
         )
         self._previous_trial_registry_rows: int | None = None
-        self.trial_registry_rows = Gauge(
-            "trader_trial_registry_rows",
-            "trial_registry row count, reported raw",
-            registry=self.registry,
-        )
+        self.emit_registry_rows = False
+        self.registry_rows_value = 0
+        self.registry.register(_RegistryRowsCollector(self))
         self.trial_registry_rows_decrease_total = Counter(
             "trader_trial_registry_rows_decrease_total",
             "Increments by 1 when a refresh sees fewer rows than the previous one",
@@ -153,8 +184,13 @@ class MetricsExporter:
         if previous is not None and count < previous:
             self.trial_registry_rows_decrease_total.inc()
         self._previous_trial_registry_rows = count
-        self.trial_registry_rows.set(count)
+        self.registry_rows_value = count
+        self.emit_registry_rows = True
         return count
+
+    def suppress_trial_registry_rows(self) -> None:
+        """Drop the row series without touching the decrease counter."""
+        self.emit_registry_rows = False
 
     def render(self) -> str:
         return generate_latest(self.registry).decode()
@@ -190,3 +226,100 @@ def _metrics_port(raw: str) -> int:
 def _venue(venue: str) -> None:
     if venue not in VENUES:
         raise ValueError("venue must be stocks or kalshi")
+
+
+def refresh_seconds(raw: str) -> int:
+    """Parse ``TRADER_METRICS_REFRESH_SECONDS``. Allowed range is 5..300."""
+    if type(raw) is not str or not raw.isascii() or not raw.isdigit():
+        raise ValueError(
+            "TRADER_METRICS_REFRESH_SECONDS must be an integer from 5 to 300"
+        )
+    parsed = int(raw)
+    if parsed < _REFRESH_MIN or parsed > _REFRESH_MAX:
+        raise ValueError(
+            "TRADER_METRICS_REFRESH_SECONDS must be an integer from 5 to 300"
+        )
+    return parsed
+
+
+def registry_query(dsn: str) -> Callable[[str], str]:
+    """SELECT-only read of the registry as ``trader_app``."""
+    if type(dsn) is not str or dsn == "":
+        raise ValueError("TRADER_REGISTRY_DSN is required")
+
+    def query(sql: str) -> str:
+        if not sql.lstrip().upper().startswith("SELECT"):
+            raise ValueError("registry refresh is SELECT only")
+        import psycopg2  # type: ignore[import-untyped]
+
+        connection = psycopg2.connect(
+            dsn,
+            connect_timeout=5,
+            options="-c default_transaction_read_only=on -c statement_timeout=5000",
+        )
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SET TRANSACTION READ ONLY")
+                cursor.execute("SELECT current_user")
+                role = cursor.fetchone()
+                if role is None or role[0] != _REGISTRY_ROLE:
+                    raise RuntimeError("registry connection role rejected")
+                cursor.execute(sql)
+                row = cursor.fetchone()
+            connection.rollback()
+        finally:
+            connection.close()
+        if row is None or row[0] is None:
+            raise RuntimeError("registry count missing")
+        return str(row[0])
+
+    return query
+
+
+def refresh_registry(exporter: MetricsExporter, query: Callable[[str], str]) -> None:
+    """Update the row series, or stop emitting it when the read fails."""
+    try:
+        exporter.refresh_trial_registry_rows(query)
+    except Exception as exc:
+        exporter.suppress_trial_registry_rows()
+        _LOG.error("trial registry refresh failed: %s", type(exc).__name__)
+
+
+def main(
+    *,
+    environ: Mapping[str, str] | None = None,
+    query: Callable[[str], str] | None = None,
+    serve_metrics: Callable[..., None] | None = None,
+    sleep: Callable[[float], None] | None = None,
+    cycles: int | None = None,
+) -> None:
+    """Serve /metrics and refresh the registry count on a fixed interval."""
+    env = os.environ if environ is None else environ
+    raw_seconds = env.get(
+        "TRADER_METRICS_REFRESH_SECONDS", str(_DEFAULT_REFRESH_SECONDS)
+    )
+    seconds = refresh_seconds(raw_seconds)
+    dsn = env.get("TRADER_REGISTRY_DSN", "")
+    if type(dsn) is not str or dsn == "":
+        raise ValueError("TRADER_REGISTRY_DSN is required")
+    exporter = MetricsExporter()
+    if serve_metrics is None:
+        if environ is None:
+            serve(exporter)
+        else:
+            host = env.get("TRADER_METRICS_HOST", _DEFAULT_HOST)
+            raw_port = env.get("TRADER_METRICS_PORT", str(_DEFAULT_PORT))
+            serve(exporter, host=host, port=_metrics_port(raw_port))
+    else:
+        serve_metrics(exporter)
+    reader = query if query is not None else registry_query(dsn)
+    pause = time.sleep if sleep is None else sleep
+    step = 0
+    while cycles is None or step < cycles:
+        refresh_registry(exporter, reader)
+        step += 1
+        pause(seconds)
+
+
+if __name__ == "__main__":
+    main()

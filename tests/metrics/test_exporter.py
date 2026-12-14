@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import socket
 import urllib.request
@@ -16,6 +17,9 @@ from jev_trading_lab.exporter import (
     P1_METRIC_NAMES,
     QUOTE_AGE_BUCKETS,
     MetricsExporter,
+    main,
+    refresh_registry,
+    refresh_seconds,
     serve,
 )
 from jev_trading_lab.mlflow_params import MlflowParams
@@ -56,6 +60,7 @@ def test_every_p1_name_is_exported_and_present_in_the_dictionary() -> None:
     assert runtime_p1 == P1_METRIC_NAMES
     assert P1_METRIC_NAMES <= _yaml_names()
     exporter = MetricsExporter()
+    exporter.refresh_trial_registry_rows(lambda _sql: "1")
     text = exporter.render()
     for name in P1_METRIC_NAMES:
         assert f"trader_{name}" in text
@@ -271,6 +276,99 @@ def test_non_ascii_digits_are_rejected_for_port_and_count(
 
         with pytest.raises(ValueError, match="trial registry count"):
             exporter.refresh_trial_registry_rows(query)
+
+
+def _rows_sample(text: str) -> str | None:
+    match = re.search(r"^trader_trial_registry_rows(?:\{[^}]*\})? (\S+)$", text, re.M)
+    if match is None:
+        return None
+    return match.group(1)
+
+
+def test_registry_failure_drops_the_series_until_the_next_success() -> None:
+    answers: list[object] = [
+        "4",
+        RuntimeError("postgresql://trader_app:secret@db/trader"),
+        "3",
+    ]
+
+    def query(sql: str) -> str:
+        assert sql.startswith("SELECT count(*)")
+        item = answers.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        assert type(item) is str
+        return item
+
+    exporter = MetricsExporter()
+    exporter.refresh_trial_registry_rows(query)
+    success = exporter.render()
+    assert _rows_sample(success) == "4.0"
+    assert "trader_trial_registry_rows_decrease_total 0.0" in success
+    refresh_registry(exporter, query)
+    failed = exporter.render()
+    assert _rows_sample(failed) is None
+    assert "trader_trial_registry_rows_decrease_total 0.0" in failed
+    exporter.refresh_trial_registry_rows(query)
+    recovered = exporter.render()
+    assert _rows_sample(recovered) == "3.0"
+    assert "trader_trial_registry_rows_decrease_total 1.0" in recovered
+
+
+def test_refresh_interval_bounds() -> None:
+    assert refresh_seconds("5") == 5
+    assert refresh_seconds("15") == 15
+    assert refresh_seconds("300") == 300
+    for raw in ("4", "301", "١٥", "abc"):
+        with pytest.raises(ValueError, match="TRADER_METRICS_REFRESH_SECONDS"):
+            refresh_seconds(raw)
+
+
+def test_main_wires_a_fake_reader_and_hides_the_dsn(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    dsn = "postgresql://trader_app:supersecret@postgres:5432/trader"
+    calls: list[str] = []
+
+    def query(sql: str) -> str:
+        calls.append(sql)
+        if len(calls) == 1:
+            return "2"
+        raise RuntimeError(dsn)
+
+    served: list[MetricsExporter] = []
+
+    def fake_serve(exporter: MetricsExporter) -> None:
+        served.append(exporter)
+
+    with caplog.at_level(logging.ERROR):
+        main(
+            environ={
+                "TRADER_REGISTRY_DSN": dsn,
+                "TRADER_METRICS_PORT": "9108",
+                "TRADER_METRICS_REFRESH_SECONDS": "15",
+            },
+            query=query,
+            serve_metrics=fake_serve,
+            sleep=lambda _seconds: None,
+            cycles=2,
+        )
+    assert len(served) == 1
+    assert calls[0].startswith("SELECT count(*)")
+    assert _rows_sample(served[0].render()) is None
+    assert dsn not in caplog.text
+    assert "supersecret" not in caplog.text
+    with pytest.raises(ValueError, match="TRADER_METRICS_REFRESH_SECONDS"):
+        main(
+            environ={
+                "TRADER_REGISTRY_DSN": dsn,
+                "TRADER_METRICS_REFRESH_SECONDS": "4",
+            },
+            query=query,
+            serve_metrics=fake_serve,
+            sleep=lambda _seconds: None,
+            cycles=1,
+        )
 
 
 def test_metrics_port_rejects_values_outside_1_to_65535(

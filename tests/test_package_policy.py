@@ -158,7 +158,7 @@ _APPROVED_SOURCE_DIRS = frozenset(
 _APPROVED_CONFIG_DIRS = frozenset({"config"})
 _APPROVED_CONFIG_HASHES = {
     "config/phase1.example.json": (
-        "7835c5f64dee83753860d472ca500171af178759afbfc2abe99593c5d74ae63c"
+        "ab2cf26a2d8a59e01757be4d3d39a965ba30427f13c20625e31a037f730ebaab"
     )
 }
 _APPROVED_OPERATIONAL_HASHES = {
@@ -273,7 +273,7 @@ _APPROVED_SOURCE_HASHES = {
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
     "src/jev_trading_lab/stocks/calendar.py": (
-        "923108d9f848a002c15112810defd2758383d4d89b01f9c0320fbfaa8b697790"
+        "6c5276ea4efda33d387536efe81f7ea510ef39b1adcbc851c7dcd2c41ffd210d"
     ),
     "src/jev_trading_lab/stocks/control.py": (
         "e944d619e5553bf22cc8d0b48cfbc2b6c3efa2616d3a9948c2435b81a24d5741"
@@ -303,7 +303,7 @@ _APPROVED_SOURCE_HASHES = {
         "959eadae287eddf1fcbfeb0e41122f04d853b42505d1bbe480792a82e33a3e6e"
     ),
     "src/jev_trading_lab/exporter.py": (
-        "8521dacf4556f8501bc08e209022a3e487f4326503c53d4d905ec49e726b45fb"
+        "9623e4a90e2358243c48908490495016c97211d61b489fc3b78c403802c8576b"
     ),
 }
 _ALLOWED_TOOL_CONFIG = {
@@ -363,14 +363,15 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "798923f190e87958b33c47459d028de5f4ee27addc2d2b048f3e6d8d5f906759"
+    "ba8534c394d2066bff9173bd572e0120d6ebd1ff18468e83261723d5bb341ded"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "3dde96c0c44679c19054d791e69ee1f37e44c435df2514403e66d3f1274cb9bb"
+    "3a73970c7cdc05fdd8b2638cb594d44183f98bf7fd46dad728d74e10d26d1fbd"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",
     "prometheus-client>=0.21,<1",
+    "psycopg2-binary>=2.9,<3",
     "pydantic>=2.12,<3",
     "typer>=0.19,<1",
 ]
@@ -669,7 +670,13 @@ def _operational_policy_violations(root: Path) -> list[str]:
 def _runtime_policy_violations(root: Path) -> list[str]:
     project_data = _project_data(root)
     project = project_data.get("project", {})
-    allowed_runtime = {"exchange-calendars", "prometheus-client", "pydantic", "typer"}
+    allowed_runtime = {
+        "exchange-calendars",
+        "prometheus-client",
+        "psycopg2-binary",
+        "pydantic",
+        "typer",
+    }
     runtime_requirements = project.get("dependencies", [])
     runtime_names = _dependency_names(runtime_requirements)
     violations = [
