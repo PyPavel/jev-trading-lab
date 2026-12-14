@@ -131,15 +131,15 @@ def test_mlflow_and_prometheus_share_the_usd_boundary(tmp_path: Path) -> None:
         seed=7,
     )
     run_id = log_shared_metrics(
-        params, llm_cost_micros=2_500_000, tracking_uri=tracking
+        params, llm_cost_micros=1_234_567, tracking_uri=tracking
     )
     from mlflow.tracking import MlflowClient
 
     recorded = MlflowClient(tracking_uri=tracking).get_run(run_id)
-    assert recorded.data.metrics[mlflow_name] == 2.5
+    assert recorded.data.metrics[mlflow_name] == 1.234567
     assert recorded.data.params["model_name"] == "jev"
     exporter = MetricsExporter()
-    exporter.add_llm_cost_micros("jev", "live", 2_500_000)
+    exporter.add_llm_cost_micros("jev", "live", 1_234_567)
     port = _free_port()
     serve(exporter, host="127.0.0.1", port=port)
     body = _scrape(port)
@@ -149,6 +149,7 @@ def test_mlflow_and_prometheus_share_the_usd_boundary(tmp_path: Path) -> None:
         re.M,
     )
     assert sample is not None
+    assert float(sample.group(1)) == 1.234567
     assert float(sample.group(1)) == recorded.data.metrics[mlflow_name]
     workflow = Path(__file__).parents[2] / ".github" / "workflows" / "ci.yml"
     ci = workflow.read_text()
@@ -179,6 +180,26 @@ def test_select_only_row_count_and_other_p1_samples() -> None:
     assert "trader_trial_registry_rows 4.0" in text
     with pytest.raises(ValueError, match="venue"):
         exporter.observe_quote_age("crypto", 1)
+
+
+def test_trial_registry_rows_sequence_reports_the_raw_count() -> None:
+    counts = iter(["2", "5", "3"])
+
+    def query(sql: str) -> str:
+        assert sql.startswith("SELECT count(*)")
+        return next(counts)
+
+    exporter = MetricsExporter()
+    port = _free_port()
+    serve(exporter, host="127.0.0.1", port=port)
+    seen: list[float] = []
+    for _ in range(3):
+        exporter.refresh_trial_registry_rows(query)
+        body = _scrape(port)
+        match = re.search(r"^trader_trial_registry_rows (\S+)$", body, re.M)
+        assert match is not None
+        seen.append(float(match.group(1)))
+    assert seen == [2.0, 5.0, 3.0]
 
 
 def test_trial_registry_rows_reports_a_raw_drop_and_counts_it() -> None:
