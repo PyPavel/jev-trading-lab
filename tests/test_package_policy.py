@@ -158,7 +158,7 @@ _APPROVED_SOURCE_DIRS = frozenset(
 _APPROVED_CONFIG_DIRS = frozenset({"config"})
 _APPROVED_CONFIG_HASHES = {
     "config/phase1.example.json": (
-        "5f562b01a8961382392fd784d51cc4c34667a17fd0e625e16bb91d491d469d3d"
+        "c43280b923fc16d5cdefb6c475a8c8ede8d62dc16cf6deb2dce178d1585285a0"
     )
 }
 _APPROVED_OPERATIONAL_HASHES = {
@@ -273,7 +273,7 @@ _APPROVED_SOURCE_HASHES = {
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
     "src/jev_trading_lab/stocks/calendar.py": (
-        "2ed012a93885d6928065fa4b859bac77159e24e1cf9fa2cb66a67cbc60131ae1"
+        "e053b4616088eaba537ca207ba798facee936117b085580c46a4bf4bfd6490d8"
     ),
     "src/jev_trading_lab/stocks/control.py": (
         "e944d619e5553bf22cc8d0b48cfbc2b6c3efa2616d3a9948c2435b81a24d5741"
@@ -301,6 +301,9 @@ _APPROVED_SOURCE_HASHES = {
     ),
     "src/jev_trading_lab/mlflow_params.py": (
         "959eadae287eddf1fcbfeb0e41122f04d853b42505d1bbe480792a82e33a3e6e"
+    ),
+    "src/jev_trading_lab/exporter.py": (
+        "0590de474a57b464431980b7aae85cfae34f23ccf3939139f1345fbeebc9e2a3"
     ),
 }
 _ALLOWED_TOOL_CONFIG = {
@@ -353,13 +356,14 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "a7a9c8f360d00493e956c8f550bedffe0a09ca629bc92eef6c87204a4082ed76"
+    "531573ebd49a76baddc11ce7fcde5813fae9a451095d4f076391ea75072809c3"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "1802b90c7fc8a3950139e7d32eeb5ab69574d23cb7b5479d80ee39c62695bc2e"
+    "485c16ddbea0976a8d61163f829b64e5c26da4fc1e6505f041ba335bfefef1ec"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",
+    "prometheus-client>=0.21,<1",
     "pydantic>=2.12,<3",
     "typer>=0.19,<1",
 ]
@@ -657,7 +661,7 @@ def _operational_policy_violations(root: Path) -> list[str]:
 def _runtime_policy_violations(root: Path) -> list[str]:
     project_data = _project_data(root)
     project = project_data.get("project", {})
-    allowed_runtime = {"exchange-calendars", "pydantic", "typer"}
+    allowed_runtime = {"exchange-calendars", "prometheus-client", "pydantic", "typer"}
     runtime_requirements = project.get("dependencies", [])
     runtime_names = _dependency_names(runtime_requirements)
     violations = [
@@ -1702,6 +1706,7 @@ def test_built_artifacts_exclude_repository_and_host_junk(tmp_path: Path) -> Non
         "jev_trading_lab/stocks/swing_replay.py",
         "jev_trading_lab/stocks/slice.py",
         "jev_trading_lab/metrics.py",
+        "jev_trading_lab/exporter.py",
         "jev_trading_lab/mlflow_params.py",
         "jev_trading_lab/trial_registry.py",
     }
