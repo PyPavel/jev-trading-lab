@@ -367,3 +367,167 @@ tests:
                 trader_trial_registry_rows_decrease_total has been absent for 5
                 minutes. The exporter is dead, not wired, or its target is down, so
                 the registry is not observed and deletions would go unnoticed.
+
+  # 10. DB error as in the final exporter spec: the rows gauge stops being
+  #     exported after 2m, while the decrease counter keeps being exported and
+  #     unchanged. The last rows sample (2m) stays fresh for the 5m lookback, so
+  #     rows counts as absent from 7m; TrialRegistryRowsAbsent is pending until
+  #     12m and fires from 12m, i.e. 10m after the last sample. The drop alerts
+  #     stay silent: the gauge is gone, and the counter did not increase.
+  - interval: 1m
+    input_series:
+      - series: trader_trial_registry_rows
+        values: 4 4 4
+      - series: trader_trial_registry_rows_decrease_total
+        values: 0x15
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts: [] # rows still fresh (lookback)
+      - eval_time: 8m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts: [] # absent since 7m, pending
+      - eval_time: 11m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts: [] # pending: for: 5m
+      - eval_time: 12m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: trial_registry metrics are missing from Prometheus
+              description: >-
+                trader_trial_registry_rows or
+                trader_trial_registry_rows_decrease_total has been absent for 5
+                minutes. The exporter is dead, not wired, or its target is down, so
+                the registry is not observed and deletions would go unnoticed.
+      - eval_time: 15m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: trial_registry metrics are missing from Prometheus
+              description: >-
+                trader_trial_registry_rows or
+                trader_trial_registry_rows_decrease_total has been absent for 5
+                minutes. The exporter is dead, not wired, or its target is down, so
+                the registry is not observed and deletions would go unnoticed.
+      - eval_time: 15m
+        alertname: TrialRegistryRowsBelowMax
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: TrialRegistryRowsDropped
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: TrialRegistryRowsDecreaseObserved
+        exp_alerts: []
+
+  # 11. Same DB error, but the exporter marks the gauge stale at 3m: rows is
+  #     absent from 3m, so TrialRegistryRowsAbsent is pending until 8m and fires
+  #     from 8m, i.e. 5m after rows vanished. Drop alerts stay silent.
+  - interval: 1m
+    input_series:
+      - series: trader_trial_registry_rows
+        values: 4 4 4 stale _x11
+      - series: trader_trial_registry_rows_decrease_total
+        values: 0x15
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts: [] # pending: absent since 3m
+      - eval_time: 8m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: trial_registry metrics are missing from Prometheus
+              description: >-
+                trader_trial_registry_rows or
+                trader_trial_registry_rows_decrease_total has been absent for 5
+                minutes. The exporter is dead, not wired, or its target is down, so
+                the registry is not observed and deletions would go unnoticed.
+      - eval_time: 14m
+        alertname: TrialRegistryRowsAbsent
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: trial_registry metrics are missing from Prometheus
+              description: >-
+                trader_trial_registry_rows or
+                trader_trial_registry_rows_decrease_total has been absent for 5
+                minutes. The exporter is dead, not wired, or its target is down, so
+                the registry is not observed and deletions would go unnoticed.
+      - eval_time: 14m
+        alertname: TrialRegistryRowsBelowMax
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: TrialRegistryRowsDropped
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: TrialRegistryRowsDecreaseObserved
+        exp_alerts: []
+
+  # 12. Drop 4 -> 3 across a 7 day scrape gap: the earlier maximum is still
+  #     inside the 30d window, so TrialRegistryRowsBelowMax fires (pending at
+  #     7d0m, firing from 7d1m). delta and the counter do not see it.
+  - interval: 1m
+    input_series:
+      - series: trader_trial_registry_rows
+        values: 4 4 4 4 4 stale _x10074 3 3 3 3 3
+      - series: trader_trial_registry_rows_decrease_total
+        values: 0 0 0 0 0 stale _x10074 0 0 0 0 0
+    alert_rule_test:
+      - eval_time: 7d0m
+        alertname: TrialRegistryRowsBelowMax
+        exp_alerts: []
+      - eval_time: 7d1m
+        alertname: TrialRegistryRowsBelowMax
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: trial_registry row count is below its 30 day maximum
+              description: >-
+                trader_trial_registry_rows is 3, below the highest count
+                seen in the last 30 days. The registry is append-only, so rows were
+                deleted or lost. Check the hash chain with verify_trial_chain /
+                verify_event_chain and restore from backup if needed.
+      - eval_time: 7d3m
+        alertname: TrialRegistryRowsBelowMax
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: trial_registry row count is below its 30 day maximum
+              description: >-
+                trader_trial_registry_rows is 3, below the highest count
+                seen in the last 30 days. The registry is append-only, so rows were
+                deleted or lost. Check the hash chain with verify_trial_chain /
+                verify_event_chain and restore from backup if needed.
+      - eval_time: 7d1m
+        alertname: TrialRegistryRowsDropped
+        exp_alerts: []
+      - eval_time: 7d1m
+        alertname: TrialRegistryRowsDecreaseObserved
+        exp_alerts: []
+
+  # 13. Drop 4 -> 3 across a 31 day scrape gap: the earlier maximum is older
+  #     than the 30d window, so TrialRegistryRowsBelowMax does NOT fire. This
+  #     pins the window: the rule only remembers 30 days.
+  - interval: 1m
+    input_series:
+      - series: trader_trial_registry_rows
+        values: 4 4 4 4 4 stale _x44634 3 3 3 3 3
+      - series: trader_trial_registry_rows_decrease_total
+        values: 0 0 0 0 0 stale _x44634 0 0 0 0 0
+    alert_rule_test:
+      - eval_time: 31d6m
+        alertname: TrialRegistryRowsBelowMax
+        exp_alerts: []
+      - eval_time: 31d8m
+        alertname: TrialRegistryRowsBelowMax
+        exp_alerts: []

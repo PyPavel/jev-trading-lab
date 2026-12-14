@@ -136,6 +136,7 @@ Manual checks: Grafana at `http://127.0.0.1:3000` (admin user `GRAFANA_ADMIN_USE
     test rules /etc/prometheus/tests/trial_registry_test.yml
   ```
 
+- Test cases: 4 -> 3, 4 -> 2h gap -> 3, monotonic growth, counter increment, absent from the start, series present, series disappears, only the counter disappears, target down, **DB error** (rows stops after 2m while the decrease counter keeps coming: `TrialRegistryRowsAbsent` fires at 12m, because the last sample stays fresh for the 5m lookback; with a stale marker at 3m it fires at 8m), a **7 day gap** (4 -> 7d gap -> 3: `TrialRegistryRowsBelowMax` fires) and a **31 day gap** (it does not fire, because the earlier maximum is outside the 30d window).
 - Loaded rules: `curl -s http://127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}/api/v1/rules`.
 - **Known gap:** the `trader` container still serves an empty placeholder `/metrics`, because the phase-1 exporter is not wired into compose. Prometheus therefore does not scrape `trader_trial_registry_rows` yet, so the three drop alerts cannot fire until the exporter runs in the stack. `TrialRegistryRowsAbsent` fires instead, so the stack does not look healthy while the registry is unobserved.
 - **Alertmanager is not included yet.** Firing alerts are visible in the Prometheus UI (`/alerts`) and API only; there is no notification routing.
