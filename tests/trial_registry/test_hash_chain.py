@@ -135,6 +135,9 @@ def test_date_text_uses_isoformat_and_rejects_invalid_strings() -> None:
     assert _date_text("2026-01-01", "window_start") == "2026-01-01"
     with pytest.raises(ValueError):
         _date_text("2026-13-01", "window_start")
+    for raw in ("20260101", "2026-W01-1", "٢٠٢٦-01-01"):
+        with pytest.raises(ValueError):
+            _date_text(raw, "window_start")
     assert trial_row_hash(
         {
             "trial_id": 1,
