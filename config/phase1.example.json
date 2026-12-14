@@ -127,7 +127,7 @@
     "stock_ohlcv_actions": {
       "source_name": "Yahoo Finance chart v8",
       "endpoint": "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&events=div,splits",
-      "timestamp_semantics": "exchange_date_and_first_successful_retrieval_utc",
+      "timestamp_semantics": "regular_market_time_utc",
       "precedence": 1,
       "validation": "phase1_yahoo_chart_schema_v1",
       "fallback_enabled": false,

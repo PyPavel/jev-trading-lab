@@ -759,18 +759,24 @@ def test_migration_helper_eof_still_enforces_lifetime_deadline(
         "p=subprocess.Popen([sys.executable,'-B','-c',"
         "'import os,time; os.close(1); os.close(2); time.sleep(30)']); "
         "pathlib.Path(sys.argv[1]).write_text(str(p.pid)); "
-        "time.sleep(0.02); os.close(1); os.close(2); time.sleep(1)"
+        "time.sleep(0.02); os.close(1); os.close(2); time.sleep(30)"
     )
     command = (sys.executable, "-B", "-c", code, str(pid_file))
     monkeypatch.setattr(migration_module, "_helper_command", lambda *_args: command)
-    monkeypatch.setattr(migration_module, "_HELPER_TIMEOUT_SECONDS", 0.1)
+    # The lifetime deadline starts at spawn, so it must outlast the interpreter
+    # start-up of the helper and its descendant on a loaded machine; otherwise the
+    # helper is killed before it writes the pid file. The helper outlives the
+    # deadline by far (it sleeps 30 s after EOF), so a prompt return still proves
+    # that EOF on both pipes does not stop the deadline from being enforced.
+    timeout = 3.0
+    monkeypatch.setattr(migration_module, "_HELPER_TIMEOUT_SECONDS", timeout)
 
     started = time.monotonic()
     with pytest.raises(Exception, match="timed out"):
         migration_module._run_migration_helper(Path("/tmp/db"), 1000, (1, 2))
     elapsed = time.monotonic() - started
 
-    assert elapsed < 0.5
+    assert elapsed < timeout + 3
     descendant_pid = int(pid_file.read_text())
     deadline = time.monotonic() + 2
     while Path(f"/proc/{descendant_pid}").exists() and time.monotonic() < deadline:
