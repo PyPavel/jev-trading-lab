@@ -6,12 +6,14 @@
 *.sqlite
 *.sqlite-*
 data/
-artifacts/
+/artifacts/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.pytest-tmp/
 .mypy_cache/
 .ruff_cache/
 .venv/
 dist/
 build/
+.rotate-pw

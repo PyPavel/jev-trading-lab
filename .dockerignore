@@ -1,0 +1,27 @@
+# Keep the build context minimal and free of secrets.
+.git
+.github
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+data/
+artifacts/
+.venv/
+dist/
+build/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+tests/
+docs/
+aidlc-docs/
+deploy/
+compose.yaml

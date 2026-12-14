@@ -1,0 +1,162 @@
+# P1 docker compose skeleton: postgres, mlflow, prometheus, grafana, trader.
+# All secrets come from the environment (.env, gitignored; see .env.example).
+# Required variables use the ${VAR:?} form, so a missing or empty value fails
+# closed at "docker compose config/up" instead of falling back to a default.
+name: jev-trading-lab
+
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  postgres:
+    <<: *hardening
+    image: postgres:16.11-bookworm@sha256:a2420e9555e2224583fe84d0bb3f0b967e69354ae3a0be55a9c14e251388c4eb
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?set POSTGRES_SUPERUSER_PASSWORD in .env}
+      # Consumed only by deploy/postgres/init/10-roles-and-databases.sh.
+      TRADER_OWNER_PASSWORD: ${TRADER_OWNER_PASSWORD:?set TRADER_OWNER_PASSWORD in .env}
+      TRADER_APP_PASSWORD: ${TRADER_APP_PASSWORD:?set TRADER_APP_PASSWORD in .env}
+      MLFLOW_DB_PASSWORD: ${MLFLOW_DB_PASSWORD:?set MLFLOW_DB_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./deploy/postgres/init:/docker-entrypoint-initdb.d:ro
+    # No host port: reach it with "docker compose exec postgres psql ...".
+    healthcheck:
+      # Credential-free: pg_isready never sends a password. 127.0.0.1 (TCP) only
+      # answers once the final server is up, not the init-time socket-only one.
+      test: ["CMD-SHELL", "pg_isready -q -h 127.0.0.1 -U postgres -d trader"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+
+  mlflow:
+    <<: *hardening
+    build:
+      context: ./deploy/mlflow
+    image: jev-trading-lab/mlflow:3.18.1
+    environment:
+      MLFLOW_BACKEND_STORE_URI: postgresql+psycopg2://mlflow:${MLFLOW_DB_PASSWORD:?set MLFLOW_DB_PASSWORD in .env}@postgres:5432/mlflow
+    command:
+      - mlflow
+      - server
+      - --host=0.0.0.0
+      - --port=5000
+      - --serve-artifacts
+      - --artifacts-destination=/mlflow/artifacts
+      - --allowed-hosts=mlflow:*,localhost:*,127.0.0.1:*
+    volumes:
+      - mlflow-artifacts:/mlflow/artifacts
+    ports:
+      - "127.0.0.1:${MLFLOW_HOST_PORT:-5000}:5000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as u; u.urlopen('http://127.0.0.1:5000/health', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  trader:
+    <<: *hardening
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: jev-trading-lab/trader:dev
+    command: ["python", "-m", "jev_trading_lab.exporter"]
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      # Application role. Grants come from the migrations, not from init (design:
+      # SELECT + EXECUTE only, writes via owner-owned SECURITY DEFINER functions).
+      # The owner (migration) role is deliberately NOT given to this service.
+      # Same pattern as TRADER_OWNER_PASSWORD: the secret stays in the
+      # environment. The exporter builds the connection URL at runtime.
+      TRADER_APP_PASSWORD: ${TRADER_APP_PASSWORD:?set TRADER_APP_PASSWORD in .env}
+      TRADER_PG_HOST: postgres
+      TRADER_PG_PORT: "5432"
+      TRADER_PG_DATABASE: trader
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      TRADER_METRICS_HOST: "0.0.0.0"
+      TRADER_METRICS_PORT: "9108"
+      TRADER_METRICS_REFRESH_SECONDS: "15"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as u; u.urlopen('http://127.0.0.1:9108/metrics', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  prometheus:
+    <<: *hardening
+    image: prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=90d
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}:9090"
+    depends_on:
+      trader:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  grafana:
+    <<: *hardening
+    image: grafana/grafana:11.6.0@sha256:62d2b9d20a19714ebfe48d1bb405086081bc602aa053e28cf6d73c7537640dfb
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:${GRAFANA_HOST_PORT:-3000}:3000"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+volumes:
+  postgres-data:
+  mlflow-artifacts:
+  prometheus-data:
+  grafana-data:
