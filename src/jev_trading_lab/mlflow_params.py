@@ -25,6 +25,7 @@ class MlflowParams:
     model_version: str
     prompt_hash: str
     cost_model_version: str
+    thresholds_version: str
     window_start: date
     window_end: date
     seed: int
@@ -39,6 +40,7 @@ class MlflowParams:
             "model_version",
             "prompt_hash",
             "cost_model_version",
+            "thresholds_version",
         ):
             value = getattr(self, name)
             if type(value) is not str or value.strip() == "":
@@ -48,6 +50,8 @@ class MlflowParams:
             raise ValueError("window bounds must be dates")
         if self.window_end < self.window_start:
             raise ValueError("window_end must not precede window_start")
+        if self.thresholds_version != "v1":
+            raise ValueError("thresholds_version must be v1")
         if type(self.seed) is not int:
             raise ValueError("seed must be an integer")
 
@@ -62,6 +66,7 @@ class MlflowParams:
             "model_version": self.model_version,
             "prompt_hash": self.prompt_hash,
             "cost_model_version": self.cost_model_version,
+            "thresholds_version": self.thresholds_version,
             "window_start": self.window_start.isoformat(),
             "window_end": self.window_end.isoformat(),
             "seed": str(self.seed),

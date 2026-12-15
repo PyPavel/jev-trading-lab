@@ -19,6 +19,7 @@ def _params(**overrides: object) -> MlflowParams:
         "model_version": "1",
         "prompt_hash": "prompt",
         "cost_model_version": "cost-1",
+        "thresholds_version": "v1",
         "window_start": date(2026, 1, 1),
         "window_end": date(2026, 6, 1),
         "seed": 7,
@@ -38,6 +39,7 @@ def test_to_mlflow_params_is_strings_only() -> None:
         "model_version": "1",
         "prompt_hash": "prompt",
         "cost_model_version": "cost-1",
+        "thresholds_version": "v1",
         "window_start": "2026-01-01",
         "window_end": "2026-06-01",
         "seed": "7",
@@ -74,6 +76,29 @@ def test_invalid_params_are_rejected(overrides: dict[str, object]) -> None:
 def test_secret_prefixes_are_rejected(value: str) -> None:
     with pytest.raises(ValueError, match="secret"):
         _params(git_commit=value)
+
+
+def test_missing_thresholds_version_is_rejected() -> None:
+    fields = {
+        "strategy_id": "swing",
+        "strategy_version": "1",
+        "git_commit": "abc",
+        "data_snapshot_hash": "snap",
+        "model_name": "jev",
+        "model_version": "1",
+        "prompt_hash": "prompt",
+        "cost_model_version": "cost-1",
+        "window_start": date(2026, 1, 1),
+        "window_end": date(2026, 6, 1),
+        "seed": 7,
+    }
+    with pytest.raises(TypeError):
+        MlflowParams(**fields)  # type: ignore[arg-type]
+
+
+def test_thresholds_version_other_than_v1_is_rejected() -> None:
+    with pytest.raises(ValueError, match="v1"):
+        _params(thresholds_version="v2")
 
 
 def test_value_equal_to_a_secret_env_var_is_rejected(
