@@ -22,7 +22,14 @@ export PGDATABASE="${PGDATABASE:-mlflow}"
 export PGSSLMODE="${PGSSLMODE:-disable}"
 export PGPASSWORD="$MLFLOW_DB_PASSWORD"
 
-psql -X -w -v ON_ERROR_STOP=1 <<'SQL'
+role_exists="$(psql -X -q -tA -w -v ON_ERROR_STOP=1 \
+  -c "SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'grafana_ro'")"
+if [ "$role_exists" != "1" ]; then
+  echo "mlflow-grants: role grafana_ro does not exist; db-roles must create it before these grants run" >&2
+  exit 1
+fi
+
+psql -X -q -w -v ON_ERROR_STOP=1 <<'SQL'
 GRANT CONNECT ON DATABASE mlflow TO grafana_ro;
 GRANT USAGE ON SCHEMA public TO grafana_ro;
 GRANT SELECT ON runs, metrics, params TO grafana_ro;

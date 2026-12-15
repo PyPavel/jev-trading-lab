@@ -1,5 +1,6 @@
 # P1 docker compose skeleton: postgres, mlflow, prometheus, grafana, trader.
-# mlflow-grants is a one-shot that grants grafana_ro read-only on mlflow.
+# db-roles ensures grafana_ro on every up. mlflow-grants grants it read-only
+# on the mlflow tables.
 # All secrets come from the environment (.env, gitignored; see .env.example).
 # Required variables use the ${VAR:?} form, so a missing or empty value fails
 # closed at "docker compose config/up" instead of falling back to a default.
@@ -21,7 +22,6 @@ services:
       TRADER_OWNER_PASSWORD: ${TRADER_OWNER_PASSWORD:?set TRADER_OWNER_PASSWORD in .env}
       TRADER_APP_PASSWORD: ${TRADER_APP_PASSWORD:?set TRADER_APP_PASSWORD in .env}
       MLFLOW_DB_PASSWORD: ${MLFLOW_DB_PASSWORD:?set MLFLOW_DB_PASSWORD in .env}
-      GRAFANA_RO_PASSWORD: ${GRAFANA_RO_PASSWORD:?set GRAFANA_RO_PASSWORD in .env}
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./deploy/postgres/init:/docker-entrypoint-initdb.d:ro
@@ -34,6 +34,28 @@ services:
       timeout: 3s
       retries: 20
       start_period: 20s
+
+  # One-shot: create grafana_ro if missing, set its password from the env
+  # (rotation without a new volume), and lock CONNECT on database trader.
+  # Runs on every `docker compose up` after postgres is healthy. Exits 0.
+  db-roles:
+    <<: *hardening
+    image: postgres:16.11-bookworm@sha256:a2420e9555e2224583fe84d0bb3f0b967e69354ae3a0be55a9c14e251388c4eb
+    restart: "no"
+    environment:
+      POSTGRES_SUPERUSER_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?set POSTGRES_SUPERUSER_PASSWORD in .env}
+      GRAFANA_RO_PASSWORD: ${GRAFANA_RO_PASSWORD:?set GRAFANA_RO_PASSWORD in .env}
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGDATABASE: postgres
+      PGSSLMODE: disable
+    volumes:
+      - ./deploy/postgres/db-roles.sh:/db-roles.sh:ro
+    entrypoint: ["bash", "/db-roles.sh"]
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   mlflow:
     <<: *hardening
@@ -88,6 +110,8 @@ services:
     depends_on:
       mlflow:
         condition: service_healthy
+      db-roles:
+        condition: service_completed_successfully
 
   trader:
     <<: *hardening

@@ -8,18 +8,22 @@ fail=0
 ok()  { echo "PASS  $1"; }
 bad() { echo "FAIL  $1"; fail=1; }
 
-# 1. every long-running service healthy. mlflow-grants is a one-shot: it exits 0
-#    and is not part of this health list (`ps` without -a omits exited containers).
-unhealthy="$(docker compose ps --format '{{.Service}} {{.Health}}' | grep -v '^mlflow-grants ' | grep -v ' healthy$' || true)"
-running="$(docker compose ps --format '{{.Service}}' | grep -v '^mlflow-grants$' | wc -l)"
+# 1. every long-running service healthy. db-roles and mlflow-grants are one-shots
+#    (exit 0) and are not part of this health list (`ps` without -a omits them).
+unhealthy="$(docker compose ps --format '{{.Service}} {{.Health}}' | grep -Ev '^(db-roles|mlflow-grants) ' | grep -v ' healthy$' || true)"
+running="$(docker compose ps --format '{{.Service}}' | grep -Ev '^(db-roles|mlflow-grants)$' | wc -l)"
 if [ -z "$unhealthy" ] && [ "$running" -ge 5 ]; then
   ok "all services healthy"
 else bad "services not healthy: $unhealthy"; fi
-grants_id="$(docker compose ps -aq mlflow-grants)"
-grants_state="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$grants_id" 2>/dev/null || true)"
-if [ "$grants_state" = "exited 0" ]; then
-  ok "mlflow-grants exited 0"
-else bad "mlflow-grants state: ${grants_state:-missing}"; fi
+oneshot_ok() {
+  local id state
+  id="$(docker compose ps -aq "$1")"
+  state="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$id" 2>/dev/null || true)"
+  if [ "$state" = "exited 0" ]; then ok "$1 exited 0"
+  else bad "$1 state: ${state:-missing}"; fi
+}
+oneshot_ok db-roles
+oneshot_ok mlflow-grants
 
 # 2. BASELINE, before any migration is applied. The owner creates a probe table.
 #    Init grants no privileges on trader objects (those grants come from the
@@ -177,17 +181,37 @@ if panel_out="$(PGPASSWORD="$GRAFANA_RO_PASSWORD" docker compose exec -T -e PGPA
 else
   bad "grafana_ro panel query failed (got: $(printf '%s' "$panel_out" | head -c 200 | tr '\n' ' '))"
 fi
-ins="$(pgdb grafana_ro "$GRAFANA_RO_PASSWORD" mlflow "INSERT INTO runs DEFAULT VALUES")"
-if grep -q 'permission denied' <<<"$ins"; then
-  ok "grafana_ro denied (permission denied) on INSERT INTO runs"
+ro="$(pgdb grafana_ro "$GRAFANA_RO_PASSWORD" mlflow "BEGIN; INSERT INTO runs DEFAULT VALUES; ROLLBACK")"
+if grep -q 'cannot execute INSERT in a read-only transaction' <<<"$ro"; then
+  ok "grafana_ro write in a transaction rejected as read-only"
 else
-  bad "grafana_ro NOT denied INSERT INTO runs (got: $(printf '%s' "$ins" | head -c 160 | tr '\n' ' '))"
+  bad "grafana_ro write was not rejected as read-only (got: $(printf '%s' "$ro" | head -c 160 | tr '\n' ' '))"
+fi
+st="$(PGPASSWORD="$GRAFANA_RO_PASSWORD" docker compose exec -T -e PGPASSWORD postgres \
+  psql -X -q -tA -h 127.0.0.1 -U grafana_ro -d mlflow -v ON_ERROR_STOP=1 -c "SHOW statement_timeout" || true)"
+if [ "$st" = "30s" ]; then
+  ok "grafana_ro statement_timeout is 30s"
+else
+  bad "grafana_ro statement_timeout is not 30s (got: $(printf '%s' "$st" | head -c 80 | tr '\n' ' '))"
 fi
 conn="$(pg grafana_ro "$GRAFANA_RO_PASSWORD" "SELECT 1")"
 if grep -q 'permission denied for database "trader"' <<<"$conn"; then
   ok "grafana_ro denied connecting to database trader"
 else
   bad "grafana_ro was not denied CONNECT on trader (got: $(printf '%s' "$conn" | head -c 200 | tr '\n' ' '))"
+fi
+app_mlflow="$(pgdb trader_app "$TRADER_APP_PASSWORD" mlflow "SELECT 1")"
+if grep -q 'permission denied for database "mlflow"' <<<"$app_mlflow"; then
+  ok "trader_app denied connecting to database mlflow"
+else
+  bad "trader_app was not denied CONNECT on mlflow (got: $(printf '%s' "$app_mlflow" | head -c 200 | tr '\n' ' '))"
+fi
+hash="$(docker compose exec -T postgres psql -X -q -tA -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 \
+  -c "SELECT rolpassword FROM pg_authid WHERE rolname = 'grafana_ro'" || true)"
+if [[ "$hash" == SCRAM-SHA-256\$* && "$hash" != "$GRAFANA_RO_PASSWORD" ]]; then
+  ok "grafana_ro password hash is SCRAM-SHA-256 and is not the password"
+else
+  bad "grafana_ro password hash is not a SCRAM-SHA-256 verifier"
 fi
 
 # 7. no secret value appears in any container log
