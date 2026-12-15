@@ -4,6 +4,8 @@
 # mlflow, and databases trader (owned by trader_owner) and mlflow (owned by mlflow).
 # It deliberately contains NO GRANT/REVOKE/ALTER DEFAULT PRIVILEGES on trader objects:
 # every trader grant lives in the migrations (PR #5), the single source of truth.
+# grafana_ro and the trader CONNECT lockdown live in deploy/postgres/db-roles.sh,
+# which compose runs on every up (this init script does not see existing volumes).
 # Passwords come from the container environment via \getenv, so they are never
 # on a command line, in this file, or echoed. Statement logging is disabled for
 # the session and the error-statement log is silenced so a failure cannot dump
