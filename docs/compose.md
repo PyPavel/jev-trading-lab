@@ -1,13 +1,14 @@
 # Docker Compose stack (P1 skeleton)
 
-Local stack for the trading lab: **postgres 16**, **mlflow**, **prometheus**, **grafana** and the **trader** metrics process. Everything is defined in `compose.yaml`; configuration is **environment only** (no defaults for any secret).
+Local stack for the trading lab: **postgres 16**, **mlflow**, **mlflow-grants** (one-shot), **prometheus**, **grafana** and the **trader** metrics process. Everything is defined in `compose.yaml`; configuration is **environment only** (no defaults for any secret).
 
 | Service | Purpose | Host port (127.0.0.1 only) |
 |---|---|---|
-| `postgres` | DB `trader` (owner role `trader_owner`, app role `trader_app`) and DB `mlflow` (role `mlflow`) | none (use `docker compose exec postgres psql`) |
+| `postgres` | DB `trader` (owner role `trader_owner`, app role `trader_app`) and DB `mlflow` (role `mlflow`). Also creates login role `grafana_ro` (no trader access). | none (use `docker compose exec postgres psql`) |
 | `mlflow` | Tracking server; Postgres backend store, artifacts in the `mlflow-artifacts` volume | 5000 (`MLFLOW_HOST_PORT`) |
+| `mlflow-grants` | One-shot. After MLflow is healthy, connects as `mlflow` and grants `grafana_ro` `CONNECT` on database `mlflow`, `USAGE` on schema `public`, and `SELECT` on `runs`, `metrics`, and `params`. Exits 0. Idempotent; `docker compose up` runs it again. | none |
 | `prometheus` | Scrapes `trader:9108/metrics` | 9090 (`PROMETHEUS_HOST_PORT`) |
-| `grafana` | Provisioned Prometheus datasource (uid `prometheus`), empty "Jev Trading Lab" dashboard folder | 3000 (`GRAFANA_HOST_PORT`) |
+| `grafana` | Prometheus datasource (uid `prometheus`) and PostgreSQL datasource `mlflow-ro` (uid `mlflow-ro`, database `mlflow`, user `grafana_ro`). No `trader` datasource. Empty "Jev Trading Lab" dashboard folder. | 3000 (`GRAFANA_HOST_PORT`) |
 | `trader` | Built from `Dockerfile`. Runs `python -m jev_trading_lab.exporter` and serves `/metrics` on 9108. `TRADER_APP_PASSWORD` is passed in the environment, the same way as `TRADER_OWNER_PASSWORD`. | none |
 
 ## Bring-up
@@ -48,7 +49,7 @@ The init script runs **only on an empty data volume**, so editing `.env` later d
 2. Change the role password as the superuser. The new value is copied into the container as a private temporary file and read by psql from that file (`\set new_pw` followed by a backtick-quoted `cat`); statement logging is disabled for the session so a failed statement cannot be logged with the password:
 
    ```bash
-   # example for trader_app; do the same for trader_owner / mlflow (MLFLOW_DB_PASSWORD)
+   # example for trader_app; do the same for trader_owner / mlflow (MLFLOW_DB_PASSWORD) / grafana_ro (GRAFANA_RO_PASSWORD)
    umask 077
    sed -n 's/^TRADER_APP_PASSWORD=//p' .env > .rotate-pw
    docker compose cp .rotate-pw postgres:/tmp/rotate-pw
@@ -64,7 +65,7 @@ The init script runs **only on an empty data volume**, so editing `.env` later d
    ```
 
    The password is never an argument of `psql` or `docker`, and is not echoed. `.rotate-pw` is a temporary file in the repo directory: delete it (the commands above do) and never commit it.
-3. Recreate the services that read the password from the environment so they use the new value: `docker compose up -d --force-recreate mlflow trader` (after rotating `MLFLOW_DB_PASSWORD` or `TRADER_APP_PASSWORD`), and `docker compose up -d --force-recreate grafana` after rotating `GRAFANA_ADMIN_PASSWORD`.
+3. Recreate the services that read the password from the environment so they use the new value: `docker compose up -d --force-recreate mlflow trader` (after rotating `MLFLOW_DB_PASSWORD` or `TRADER_APP_PASSWORD`), and `docker compose up -d --force-recreate grafana` after rotating `GRAFANA_ADMIN_PASSWORD` or `GRAFANA_RO_PASSWORD` (Grafana reads `GRAFANA_RO_PASSWORD` into the `mlflow-ro` datasource at startup). Rotating `MLFLOW_DB_PASSWORD` is also what `mlflow-grants` uses to connect as `mlflow`; the next `docker compose up` runs that one-shot again.
 4. Grafana stores the admin password in its own database, so changing `GF_SECURITY_ADMIN_PASSWORD` alone does not change it for an existing volume. Also reset it with `grafana cli admin reset-admin-password`, feeding the new value through stdin/environment rather than a visible argument, or accept that the old password stays valid.
 5. Verify with `deploy/verify.sh` and check `docker compose logs` for authentication failures.
 
@@ -72,11 +73,12 @@ Rotating `POSTGRES_SUPERUSER_PASSWORD` works the same way (`ALTER ROLE postgres 
 
 ## Roles and privileges
 
-The init script only **creates** roles and databases. It runs no `GRANT`/`REVOKE`/`ALTER DEFAULT PRIVILEGES` on trader objects: **all trader grants come from the migrations (PR #5)**, the single source of truth for permissions. Do not add grants here.
+The init script **creates** roles and databases. It runs no `GRANT`/`REVOKE`/`ALTER DEFAULT PRIVILEGES` on trader tables, sequences, or functions: **those trader grants come from the migrations (PR #5)**, the single source of truth for object permissions. Do not add them here. It does revoke `CONNECT` on database `trader` from `PUBLIC` and grants it to `trader_owner` and `trader_app`, so no other role (including `grafana_ro`) can connect to `trader`. The superuser `postgres` bypasses `CONNECT`.
 
 - `trader_owner` — owns the `trader` database and creates the trader objects. **For migrations only.** Not passed to the `trader` service.
 - `trader_app` — what the application uses. The exporter reads `TRADER_APP_PASSWORD` from the environment, the same way `deploy/migrate.sh` reads `TRADER_OWNER_PASSWORD`, and opens the database from `TRADER_PG_HOST`, `TRADER_PG_PORT`, and `TRADER_PG_DATABASE`. The password is not written into compose, CI, or this document. `trader_app` has no privileges on trader objects until the migrations grant them. After `001_trial_registry.sql` it has `SELECT` on `trial_registry` and `trial_registry_event` and `EXECUTE` on `trial_registry_append` / `trial_registry_event_append` (owner-owned `SECURITY DEFINER` functions); nothing else.
-- `mlflow` — owns the separate `mlflow` database (not trader permissions).
+- `mlflow` — owns the separate `mlflow` database (not trader permissions). MLflow's alembic creates `runs`, `metrics`, and `params` as this role.
+- `grafana_ro` — Grafana's read-only login (`GRAFANA_RO_PASSWORD`). It cannot connect to database `trader`. On database `mlflow` the `mlflow-grants` service (not init) grants `CONNECT`, `USAGE` on schema `public`, and `SELECT` on `runs`, `metrics`, and `params` only. No write privileges. There is no `ALTER DEFAULT PRIVILEGES`: the one-shot runs again on the next `docker compose up`, so tables recreated by an MLflow upgrade get `SELECT` again, and `deploy/verify.sh` fails if that panel query breaks. `grafana` depends on `mlflow-grants` with `condition: service_completed_successfully`, so `docker compose up --wait` waits for the one-shot to exit 0 and then for Grafana to become healthy. The `mlflow-ro` datasource password is `$__env{GRAFANA_RO_PASSWORD}` in provisioning, not a literal.
 
 **Triggers and append-only guards do not protect against the owner role.** The owner can disable triggers, drop or rewrite tables. Keep `trader_owner` for migrations only, never hand its password to the running application, and treat any use of it as an audited operation.
 
@@ -84,7 +86,7 @@ The init script only **creates** roles and databases. It runs no `GRANT`/`REVOKE
 
 `deploy/verify.sh` checks (secret values are never printed; every check prints `PASS`/`FAIL`, and the exit code is non-zero if any `FAIL`):
 
-1. all services are `healthy`;
+1. every long-running service is `healthy`, and the one-shot `mlflow-grants` has exited 0;
 2. **baseline only**, before any migration: as `trader_app`, INSERT, UPDATE, DELETE, TRUNCATE and CREATE TABLE against a probe table created by `trader_owner` fail with `permission denied` (init grants nothing; the probe table is dropped afterwards). This says nothing about `trial_registry`;
 3. **real `trial_registry` grants**, after `deploy/migrate.sh` has applied the migrations. As `trader_app`:
    - `SELECT` on both registry tables works;
@@ -97,8 +99,10 @@ The init script only **creates** roles and databases. It runs no `GRANT`/`REVOKE
    - row counts are unchanged by every denied statement and grow by exactly the appended rows (monotonic);
 4. the MLflow API responds (and reads its Postgres backend);
 5. the Prometheus target `trader` is up;
-6. Grafana's provisioned datasource reports health `OK` (no dashboard panels are provisioned yet);
-7. no password value appears in `docker compose logs`.
+6. Grafana's provisioned datasources report health `OK`: Prometheus (uid `prometheus`) and PostgreSQL `mlflow-ro` (uid `mlflow-ro`). No dashboard panels are provisioned yet, and there is no `trader` datasource;
+7. no password value appears in `docker compose logs` (including `GRAFANA_RO_PASSWORD`);
+8. as `grafana_ro`, a panel-style query that joins `runs` and `metrics` on `run_uuid` succeeds (zero rows is success; an MLflow upgrade that changes those columns fails this check);
+9. as `grafana_ro`, `INSERT` into `runs` fails with `permission denied`, and connecting to database `trader` fails with `permission denied for database "trader"`.
 
 The registry is append-only by design, so every run of `verify.sh` **adds 2 trials and 2 events** that it cannot remove. Use a throwaway stack (`docker compose down -v` afterwards), not a registry with real data. Denied statements and the owner checks run inside `BEGIN ... ROLLBACK`, so a missing guard cannot alter existing rows.
 

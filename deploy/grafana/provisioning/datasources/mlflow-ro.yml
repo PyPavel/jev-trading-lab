@@ -1,0 +1,18 @@
+apiVersion: 1
+datasources:
+  - name: mlflow-ro
+    uid: mlflow-ro
+    type: postgres
+    access: proxy
+    url: postgres:5432
+    user: grafana_ro
+    isDefault: false
+    editable: false
+    jsonData:
+      database: mlflow
+      sslmode: disable
+      postgresVersion: 1600
+      timescaledb: false
+    secureJsonData:
+      # Expanded by Grafana from the service environment. Never a literal secret.
+      password: "$__env{GRAFANA_RO_PASSWORD}"

@@ -1,4 +1,5 @@
 # P1 docker compose skeleton: postgres, mlflow, prometheus, grafana, trader.
+# mlflow-grants is a one-shot that grants grafana_ro read-only on mlflow.
 # All secrets come from the environment (.env, gitignored; see .env.example).
 # Required variables use the ${VAR:?} form, so a missing or empty value fails
 # closed at "docker compose config/up" instead of falling back to a default.
@@ -20,6 +21,7 @@ services:
       TRADER_OWNER_PASSWORD: ${TRADER_OWNER_PASSWORD:?set TRADER_OWNER_PASSWORD in .env}
       TRADER_APP_PASSWORD: ${TRADER_APP_PASSWORD:?set TRADER_APP_PASSWORD in .env}
       MLFLOW_DB_PASSWORD: ${MLFLOW_DB_PASSWORD:?set MLFLOW_DB_PASSWORD in .env}
+      GRAFANA_RO_PASSWORD: ${GRAFANA_RO_PASSWORD:?set GRAFANA_RO_PASSWORD in .env}
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./deploy/postgres/init:/docker-entrypoint-initdb.d:ro
@@ -65,6 +67,27 @@ services:
       timeout: 5s
       retries: 12
       start_period: 30s
+
+  # One-shot: after MLflow has created its tables, grant grafana_ro SELECT on
+  # runs, metrics, and params. Exits 0. No ALTER DEFAULT PRIVILEGES; the next
+  # `docker compose up` runs it again. Grafana waits until it has exited 0.
+  mlflow-grants:
+    <<: *hardening
+    image: postgres:16.11-bookworm@sha256:a2420e9555e2224583fe84d0bb3f0b967e69354ae3a0be55a9c14e251388c4eb
+    restart: "no"
+    environment:
+      MLFLOW_DB_PASSWORD: ${MLFLOW_DB_PASSWORD:?set MLFLOW_DB_PASSWORD in .env}
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: mlflow
+      PGDATABASE: mlflow
+      PGSSLMODE: disable
+    volumes:
+      - ./deploy/postgres/mlflow-grants.sh:/mlflow-grants.sh:ro
+    entrypoint: ["bash", "/mlflow-grants.sh"]
+    depends_on:
+      mlflow:
+        condition: service_healthy
 
   trader:
     <<: *hardening
@@ -139,6 +162,7 @@ services:
       GF_AUTH_ANONYMOUS_ENABLED: "false"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GRAFANA_RO_PASSWORD: ${GRAFANA_RO_PASSWORD:?set GRAFANA_RO_PASSWORD in .env}
     volumes:
       - grafana-data:/var/lib/grafana
       - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
@@ -148,6 +172,8 @@ services:
     depends_on:
       prometheus:
         condition: service_healthy
+      mlflow-grants:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/api/health"]
       interval: 10s

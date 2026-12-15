@@ -8,19 +8,31 @@ fail=0
 ok()  { echo "PASS  $1"; }
 bad() { echo "FAIL  $1"; fail=1; }
 
-# 1. every service healthy
-unhealthy="$(docker compose ps --format '{{.Service}} {{.Health}}' | grep -v ' healthy$' || true)"
-if [ -z "$unhealthy" ] && [ "$(docker compose ps -q | wc -l)" -ge 5 ]; then
+# 1. every long-running service healthy. mlflow-grants is a one-shot: it exits 0
+#    and is not part of this health list (`ps` without -a omits exited containers).
+unhealthy="$(docker compose ps --format '{{.Service}} {{.Health}}' | grep -v '^mlflow-grants ' | grep -v ' healthy$' || true)"
+running="$(docker compose ps --format '{{.Service}}' | grep -v '^mlflow-grants$' | wc -l)"
+if [ -z "$unhealthy" ] && [ "$running" -ge 5 ]; then
   ok "all services healthy"
 else bad "services not healthy: $unhealthy"; fi
+grants_id="$(docker compose ps -aq mlflow-grants)"
+grants_state="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$grants_id" 2>/dev/null || true)"
+if [ "$grants_state" = "exited 0" ]; then
+  ok "mlflow-grants exited 0"
+else bad "mlflow-grants state: ${grants_state:-missing}"; fi
 
-# 2. BASELINE, before any migration is applied. The owner creates a probe table
-#    and init grants nothing (all grants come from the migrations), so the app
-#    role has no implicit privilege on an owner-created table. This is NOT a
-#    check of trial_registry; step 3 does that after migrate.sh.
+# 2. BASELINE, before any migration is applied. The owner creates a probe table.
+#    Init grants no privileges on trader objects (those grants come from the
+#    migrations; CONNECT on the database is separate), so the app role has no
+#    implicit privilege on an owner-created table. This is NOT a check of
+#    trial_registry; step 3 does that after migrate.sh.
 pg() { # pg <role> <password> <sql>  -> prints psql output (errors included)
   PGPASSWORD="$2" docker compose exec -T -e PGPASSWORD postgres \
     psql -X -h 127.0.0.1 -U "$1" -d trader -v ON_ERROR_STOP=0 -c "$3" 2>&1
+}
+pgdb() { # pgdb <role> <password> <database> <sql>
+  PGPASSWORD="$2" docker compose exec -T -e PGPASSWORD postgres \
+    psql -X -h 127.0.0.1 -U "$1" -d "$3" -v ON_ERROR_STOP=0 -c "$4" 2>&1
 }
 pgq() { # pgq <role> <password> <sql>  -> bare value, fails loudly on error
   PGPASSWORD="$2" docker compose exec -T -e PGPASSWORD postgres \
@@ -151,12 +163,38 @@ resp="$(printf 'user = "%s:%s"\n' "${GRAFANA_ADMIN_USER:-admin}" "$GRAFANA_ADMIN
   | curl -fsS -K - "$gf/api/datasources/uid/prometheus/health" || true)"
 if echo "$resp" | tr -d ' ' | grep -q '"status":"OK"'; then
   ok "grafana datasource 'prometheus' health OK"; else bad "grafana datasource unhealthy: $resp"; fi
+resp="$(printf 'user = "%s:%s"\n' "${GRAFANA_ADMIN_USER:-admin}" "$GRAFANA_ADMIN_PASSWORD" \
+  | curl -fsS -K - "$gf/api/datasources/uid/mlflow-ro/health" || true)"
+if echo "$resp" | tr -d ' ' | grep -q '"status":"OK"'; then
+  ok "grafana datasource 'mlflow-ro' health OK"; else bad "grafana datasource mlflow-ro unhealthy: $resp"; fi
+
+# Panel-style read of the MLflow store. Columns are pinned to this MLflow
+# version: an upgrade that renames or drops them fails here. Empty is success.
+panel_sql="SELECT r.run_uuid, m.key, m.value FROM runs AS r JOIN metrics AS m ON m.run_uuid = r.run_uuid LIMIT 5"
+if panel_out="$(PGPASSWORD="$GRAFANA_RO_PASSWORD" docker compose exec -T -e PGPASSWORD postgres \
+     psql -X -h 127.0.0.1 -U grafana_ro -d mlflow -v ON_ERROR_STOP=1 -c "$panel_sql" 2>&1)"; then
+  ok "grafana_ro panel query joining runs and metrics on run_uuid succeeded"
+else
+  bad "grafana_ro panel query failed (got: $(printf '%s' "$panel_out" | head -c 200 | tr '\n' ' '))"
+fi
+ins="$(pgdb grafana_ro "$GRAFANA_RO_PASSWORD" mlflow "INSERT INTO runs DEFAULT VALUES")"
+if grep -q 'permission denied' <<<"$ins"; then
+  ok "grafana_ro denied (permission denied) on INSERT INTO runs"
+else
+  bad "grafana_ro NOT denied INSERT INTO runs (got: $(printf '%s' "$ins" | head -c 160 | tr '\n' ' '))"
+fi
+conn="$(pg grafana_ro "$GRAFANA_RO_PASSWORD" "SELECT 1")"
+if grep -q 'permission denied for database "trader"' <<<"$conn"; then
+  ok "grafana_ro denied connecting to database trader"
+else
+  bad "grafana_ro was not denied CONNECT on trader (got: $(printf '%s' "$conn" | head -c 200 | tr '\n' ' '))"
+fi
 
 # 7. no secret value appears in any container log
 logs="$(docker compose logs --no-color 2>&1)"
 if grep -qF -f <(printf '%s\n' \
      "$POSTGRES_SUPERUSER_PASSWORD" "$TRADER_OWNER_PASSWORD" "$TRADER_APP_PASSWORD" \
-     "$MLFLOW_DB_PASSWORD" "$GRAFANA_ADMIN_PASSWORD") <<<"$logs"; then
+     "$MLFLOW_DB_PASSWORD" "$GRAFANA_ADMIN_PASSWORD" "$GRAFANA_RO_PASSWORD") <<<"$logs"; then
   bad "a password value appears in compose logs"; else ok "no password values in compose logs"; fi
 
 exit "$fail"
