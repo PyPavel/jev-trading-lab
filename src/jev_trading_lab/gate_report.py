@@ -8,10 +8,13 @@ cannot be read as the current result. A symlink is not followed and its
 target is left in place. Expected alert names are read from the Prometheus
 rule files (``--rules-dir``, else the repo ``deploy/prometheus/rules``).
 A missing directory or zero alert rules refuses. ``/api/v1/rules`` must
-contain each expected alert with health ``ok`` and a ``lastEvaluation``
-no older than twice that group's ``interval``. A firing or pending alert
-with ``severity="critical"`` refuses. ``/api/v1/status/runtimeinfo``
-``startTime`` must be at least as old as the longest rule ``for``.
+contain exactly the expected alert names, each with health ``ok``, a
+numeric ``duration``, and a ``lastEvaluation`` no older than twice that
+group's ``interval`` and not later than now plus that interval. A firing
+or pending alert with ``severity="critical"`` refuses.
+``/api/v1/status/runtimeinfo`` ``startTime`` must be at least as old as
+the longest loaded ``duration``. Any other exception also deletes a
+regular report file.
 ``thresholds_version`` is the frozen v1 value from METRICS.md.
 ``generated_at`` is UTC with a ``Z`` suffix.
 """
@@ -44,15 +47,6 @@ _ALERT_STATES = frozenset({"firing", "pending", "inactive"})
 _ENV_URL = "TRADER_PROMETHEUS_URL"
 _ENV_TIMEOUT = "TRADER_PROMETHEUS_TIMEOUT_SECONDS"
 _CONFIG_KEYS = frozenset({"prometheus_url", "prometheus_timeout_seconds", "rules_dir"})
-_DURATION_UNITS = (
-    ("ms", 0.001),
-    ("s", 1.0),
-    ("m", 60.0),
-    ("h", 3600.0),
-    ("d", 86400.0),
-    ("w", 604800.0),
-    ("y", 31536000.0),
-)
 _RULE_LINE = re.compile(
     r"^(?P<indent> *)(?:- )?(?P<key>[A-Za-z_][A-Za-z0-9_]*):(?P<value>.*)$"
 )
@@ -153,14 +147,14 @@ def run(
     now = _clock_now(clock)
     fetcher = _default_fetch if client is None else client
     grouped = _parse_alerts(_read_payload(alerts_url, bounded, fetcher))
-    _check_rules(
+    longest_for = _check_rules(
         _read_payload(_api_url(url, _RULES_PATH), bounded, fetcher),
         expected,
         now,
     )
     _check_runtime(
         _read_payload(_api_url(url, _RUNTIME_PATH), bounded, fetcher),
-        expected,
+        longest_for,
         now,
     )
     try:
@@ -171,8 +165,8 @@ def run(
         raise GateReportError("report write failed") from error
 
 
-def load_expected_rules(directory: Path) -> dict[str, float]:
-    """Alert name to ``for`` seconds. Missing or empty directories refuse."""
+def load_expected_rules(directory: Path) -> set[str]:
+    """Alert names from the rules directory. Missing or empty directories refuse."""
     if not directory.is_dir():
         raise GateReportError("rules directory is missing")
     try:
@@ -183,15 +177,13 @@ def load_expected_rules(directory: Path) -> dict[str, float]:
         )
     except OSError as error:
         raise GateReportError("rules directory is unreadable") from error
-    expected: dict[str, float] = {}
+    expected: set[str] = set()
     for path in paths:
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as error:
             raise GateReportError("rules directory is unreadable") from error
-        for name, duration in _parse_rule_yaml(text).items():
-            previous = expected.get(name)
-            expected[name] = duration if previous is None else max(previous, duration)
+        expected.update(_parse_rule_yaml(text))
     if not expected:
         raise GateReportError("rules directory has no alert rules")
     return expected
@@ -280,6 +272,10 @@ def main(
     except GateReportError as error:
         _discard_stale_report(args.output)
         _LOG.error("gate report refused: %s", error.reason)
+        return 1
+    except Exception:
+        _discard_stale_report(args.output)
+        _LOG.exception("gate report refused: unexpected error")
         return 1
     return 0
 
@@ -484,23 +480,22 @@ def _alert_summary(alert: object) -> dict[str, str]:
     return {"state": state, "alertname": alertname, "severity": severity}
 
 
-def _parse_rule_yaml(text: str) -> dict[str, float]:
+def _parse_rule_yaml(text: str) -> set[str]:
     if "\t" in text:
         raise GateReportError("rules file is unparseable")
-    alerts: dict[str, float] = {}
+    names: set[str] = set()
     current: str | None = None
-    current_for: float | None = None
+    in_rule = False
+    waiting_for_rules = False
+    rules_indent: int | None = None
     block_indent: int | None = None
 
     def flush() -> None:
-        nonlocal current, current_for
-        if current is None:
-            return
-        duration = 0.0 if current_for is None else current_for
-        previous = alerts.get(current)
-        alerts[current] = duration if previous is None else max(previous, duration)
+        nonlocal current, in_rule
+        if current is not None:
+            names.add(current)
         current = None
-        current_for = None
+        in_rule = False
 
     for raw in text.splitlines():
         if block_indent is not None:
@@ -512,6 +507,20 @@ def _parse_rule_yaml(text: str) -> dict[str, float]:
             block_indent = None
         if raw.strip() == "" or raw.lstrip(" ").startswith("#"):
             continue
+        dash = re.match(r"^(?P<indent> *)- (?P<rest>\S.*)$", raw)
+        if dash is not None:
+            indent = len(dash.group("indent"))
+            at_rule_list = waiting_for_rules or (
+                rules_indent is not None and indent == rules_indent
+            )
+            if at_rule_list:
+                if rules_indent is None:
+                    rules_indent = indent
+                    waiting_for_rules = False
+                if indent == rules_indent:
+                    flush()
+                    in_rule = True
+                    raw = f"{dash.group('indent')}{dash.group('rest')}"
         match = _RULE_LINE.match(raw)
         if match is None:
             raise GateReportError("rules file is unparseable")
@@ -523,19 +532,16 @@ def _parse_rule_yaml(text: str) -> dict[str, float]:
         if _BLOCK_SCALAR.fullmatch(stripped):
             block_indent = indent
             continue
-        if key == "alert" and raw.lstrip(" ").startswith("- alert:"):
-            flush()
+        if key == "rules" and not in_rule:
+            waiting_for_rules = True
+            rules_indent = None
+            continue
+        if in_rule and key == "alert":
             if _ALERT_NAME.fullmatch(stripped) is None:
                 raise GateReportError("rules file is unparseable")
             current = stripped
-        elif key == "for" and current is not None:
-            token = stripped.split()[0] if stripped else ""
-            try:
-                current_for = _parse_duration(token)
-            except ValueError as error:
-                raise GateReportError("rules file is unparseable") from error
     flush()
-    return alerts
+    return names
 
 
 def _balanced_flow(value: str) -> bool:
@@ -548,32 +554,6 @@ def _balanced_flow(value: str) -> bool:
             if not stack or stack.pop() != closing[char]:
                 return False
     return not stack
-
-
-def _parse_duration(value: str) -> float:
-    if value == "0":
-        return 0.0
-    total = 0.0
-    index = 0
-    length = len(value)
-    if length == 0:
-        raise ValueError
-    while index < length:
-        start = index
-        while index < length and value[index].isdigit():
-            index += 1
-        if index == start:
-            raise ValueError
-        number = int(value[start:index])
-        unit = next(
-            (name for name, _scale in _DURATION_UNITS if value.startswith(name, index)),
-            None,
-        )
-        if unit is None:
-            raise ValueError
-        total += number * dict(_DURATION_UNITS)[unit]
-        index += len(unit)
-    return total
 
 
 def _parse_timestamp(value: object) -> datetime:
@@ -605,7 +585,7 @@ def _json_object(body: bytes, schema_reason: str) -> dict[str, object]:
     return payload
 
 
-def _check_rules(body: bytes, expected: Mapping[str, float], now: datetime) -> None:
+def _check_rules(body: bytes, expected: set[str], now: datetime) -> float:
     reason = "prometheus rules response has an unexpected schema"
     payload = _json_object(body, reason)
     status = payload.get("status")
@@ -618,6 +598,7 @@ def _check_rules(body: bytes, expected: Mapping[str, float], now: datetime) -> N
     if type(groups) is not list:
         raise GateReportError(reason)
     seen: set[str] = set()
+    durations: list[float] = []
     for group in groups:
         if type(group) is not dict:
             raise GateReportError(reason)
@@ -633,14 +614,18 @@ def _check_rules(body: bytes, expected: Mapping[str, float], now: datetime) -> N
         rules = group.get("rules")
         if type(rules) is not list:
             raise GateReportError(reason)
-        limit = timedelta(seconds=seconds * 2)
+        stale_after = timedelta(seconds=seconds * 2)
+        future_after = timedelta(seconds=seconds)
         for rule in rules:
             if type(rule) is not dict:
                 raise GateReportError(reason)
             if rule.get("type") != "alerting":
                 continue
             name = rule.get("name")
-            if type(name) is not str or name not in expected:
+            if type(name) is not str:
+                raise GateReportError(reason)
+            seen.add(name)
+            if name not in expected:
                 continue
             if rule.get("health") != "ok":
                 raise GateReportError("prometheus rule health is not ok")
@@ -652,14 +637,36 @@ def _check_rules(body: bytes, expected: Mapping[str, float], now: datetime) -> N
                 raise GateReportError(
                     "prometheus rule lastEvaluation is unparseable"
                 ) from error
-            if now - evaluated > limit:
+            if evaluated > now + future_after:
+                raise GateReportError("prometheus rule evaluation is in the future")
+            if now - evaluated > stale_after:
                 raise GateReportError("prometheus rule evaluation is stale")
-            seen.add(name)
-    if any(name not in seen for name in expected):
+            durations.append(_rule_duration(rule))
+    if expected - seen:
         raise GateReportError("prometheus rules response is missing an expected alert")
+    if seen - expected:
+        raise GateReportError("prometheus rules response has an unexpected alert")
+    if not durations:
+        raise GateReportError("prometheus rule duration is missing")
+    return max(durations)
 
 
-def _check_runtime(body: bytes, expected: Mapping[str, float], now: datetime) -> None:
+def _rule_duration(rule: Mapping[str, object]) -> float:
+    if "duration" not in rule or rule["duration"] is None:
+        raise GateReportError("prometheus rule duration is missing")
+    raw = rule["duration"]
+    if type(raw) is int:
+        seconds = float(raw)
+    elif type(raw) is float:
+        seconds = raw
+    else:
+        raise GateReportError("prometheus rule duration is not a number")
+    if not math.isfinite(seconds) or seconds < 0:
+        raise GateReportError("prometheus rule duration is not a number")
+    return seconds
+
+
+def _check_runtime(body: bytes, longest_for: float, now: datetime) -> None:
     reason = "prometheus runtime response has an unexpected schema"
     payload = _json_object(body, reason)
     status = payload.get("status")
@@ -674,7 +681,7 @@ def _check_runtime(body: bytes, expected: Mapping[str, float], now: datetime) ->
         started = _parse_timestamp(data["startTime"])
     except ValueError as error:
         raise GateReportError("prometheus runtime startTime is unparseable") from error
-    if now - started < timedelta(seconds=max(expected.values())):
+    if now - started < timedelta(seconds=longest_for):
         raise GateReportError("prometheus uptime is below the longest rule for")
 
 

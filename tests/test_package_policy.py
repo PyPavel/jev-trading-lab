@@ -306,7 +306,7 @@ _APPROVED_SOURCE_HASHES = {
         "3c5a269be1ff6d7b2172f3f37d1f20d1c6ecce7cd6473e0aee62c7c48b06675a"
     ),
     "src/jev_trading_lab/gate_report.py": (
-        "c8377348fde908509614b14d01a3a5732f8496856db11ff3af1dc954a2dcbcf8"
+        "268fcd4fe424ecc4ad58bbc8d6a46ea4300e5fe0bac1cc67ab721f21fe5ed58b"
     ),
 }
 _ALLOWED_TOOL_CONFIG = {
@@ -366,10 +366,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "d68ae18cbc4b7bdb3286c33838c2afda2511619d778e04a5d8cee4225a16510c"
+    "48c3c20a74441adbadf9cfeff6cd54759e8283e2a3f8f1e98545afd0300ea753"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "43c3ff9558f65a4c2b363c42ab4724c75d9ad0d4c9904a6e8c3571c1fdca2782"
+    "1fd71f9195ba702b88d6fedb11d6f3a0323009a8d0166b6b9cb7d2d50b0eb88d"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",

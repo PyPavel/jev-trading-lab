@@ -110,9 +110,12 @@ def _rules_response(
     health: str = "ok",
     evaluated: str = _GENERATED_AT,
     interval: int = 15,
+    duration: float | None = 60.0,
+    durations: dict[str, object] | None = None,
 ) -> bytes:
-    rules = [
-        {
+    rules = []
+    for name in names:
+        rule: dict[str, object] = {
             "name": name,
             "type": "alerting",
             "health": health,
@@ -120,8 +123,12 @@ def _rules_response(
             "query": "up == 1",
             "state": "inactive",
         }
-        for name in names
-    ]
+        if durations is not None:
+            if name in durations and durations[name] is not None:
+                rule["duration"] = durations[name]
+        elif duration is not None:
+            rule["duration"] = duration
+        rules.append(rule)
     payload = {
         "status": "success",
         "data": {"groups": [{"name": "fixture", "interval": interval, "rules": rules}]},
@@ -144,6 +151,8 @@ def _ready_routes(
     evaluated: str = _GENERATED_AT,
     interval: int = 15,
     start_time: str | None = "2026-12-14T22:59:01Z",
+    duration: float | None = 60.0,
+    durations: dict[str, object] | None = None,
 ) -> dict[str, tuple[int, bytes]]:
     return {
         "/api/v1/alerts": (200, alerts),
@@ -154,6 +163,8 @@ def _ready_routes(
                 health=health,
                 evaluated=evaluated,
                 interval=interval,
+                duration=duration,
+                durations=durations,
             ),
         ),
         "/api/v1/status/runtimeinfo": (200, _runtime_response(start_time)),
@@ -739,12 +750,14 @@ def test_missing_start_time_removes_preexisting_report(tmp_path: Path) -> None:
 
 def test_uptime_below_longest_for_removes_preexisting_report(tmp_path: Path) -> None:
     rules = tmp_path / "rules"
-    _write_rules(rules, [("AlertA", "1m"), ("AlertB", "1h")])
+    # File `for` is 1m. Uptime is 2 minutes, so a file-based threshold would pass.
+    _write_rules(rules, [("AlertA", "1m"), ("AlertB", "1m")])
     target = _preexisting(tmp_path)
     routes = _ready_routes(
         _body([]),
         ["AlertA", "AlertB"],
         start_time="2026-12-14T23:57:01Z",
+        durations={"AlertA": 60, "AlertB": 3600},
     )
     with _prometheus(200, b"", routes=routes) as url:
         code = main(
@@ -753,6 +766,27 @@ def test_uptime_below_longest_for_removes_preexisting_report(tmp_path: Path) -> 
             clock=_clock,
         )
     assert code != 0
+    assert not target.exists()
+
+
+def test_api_duration_not_file_for_sets_uptime_threshold(tmp_path: Path) -> None:
+    """for: 1m in the file, duration 600 from Prometheus, 5m uptime refuses."""
+    rules = tmp_path / "rules"
+    _write_rules(rules, [("AlertA", "1m")])
+    target = _preexisting(tmp_path)
+    routes = _ready_routes(
+        _body([]),
+        ["AlertA"],
+        start_time="2026-12-14T23:54:01Z",
+        duration=600,
+    )
+    with _prometheus(200, b"", routes=routes) as url:
+        code = main(
+            ["--output", str(target), "--rules-dir", str(rules)],
+            environ={"TRADER_PROMETHEUS_URL": url},
+            clock=_clock,
+        )
+    assert code == 1
     assert not target.exists()
 
 
@@ -795,6 +829,153 @@ def test_dropping_a_rule_changes_the_expected_set(tmp_path: Path) -> None:
         )
     assert accepted == 0
     assert target.exists()
+
+
+def test_alert_name_is_read_when_expr_comes_first(tmp_path: Path) -> None:
+    from jev_trading_lab.gate_report import load_expected_rules
+
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    (rules / "fixture.yml").write_text(
+        "\n".join(
+            (
+                "groups:",
+                "  - name: fixture",
+                "    rules:",
+                "      - alert: First",
+                "        expr: up == 1",
+                "        for: 1m",
+                "      - expr: up == 0",
+                "        alert: Second",
+                "        for: 5m",
+                "",
+            )
+        ),
+        encoding="utf-8",
+    )
+    assert load_expected_rules(rules) == {"First", "Second"}
+
+
+def test_extra_prometheus_rule_removes_preexisting_report(tmp_path: Path) -> None:
+    rules = tmp_path / "rules"
+    _write_rules(rules, [("AlertA", "1m")])
+    target = _preexisting(tmp_path)
+    routes = _ready_routes(_body([]), ["AlertA", "AlertExtra"])
+    with _prometheus(200, b"", routes=routes) as url:
+        code = main(
+            ["--output", str(target), "--rules-dir", str(rules)],
+            environ={"TRADER_PROMETHEUS_URL": url},
+            clock=_clock,
+        )
+    assert code != 0
+    assert not target.exists()
+
+
+def test_future_last_evaluation_removes_preexisting_report(tmp_path: Path) -> None:
+    rules = tmp_path / "rules"
+    _write_rules(rules, [("AlertA", "1m")])
+    target = _preexisting(tmp_path)
+    routes = _ready_routes(
+        _body([]),
+        ["AlertA"],
+        evaluated="2026-12-14T23:59:20Z",
+        interval=15,
+    )
+    with _prometheus(200, b"", routes=routes) as url:
+        code = main(
+            ["--output", str(target), "--rules-dir", str(rules)],
+            environ={"TRADER_PROMETHEUS_URL": url},
+            clock=_clock,
+        )
+    assert code != 0
+    assert not target.exists()
+
+
+def test_missing_rule_duration_removes_preexisting_report(tmp_path: Path) -> None:
+    rules = tmp_path / "rules"
+    _write_rules(rules, [("AlertA", "1m")])
+    target = _preexisting(tmp_path)
+    routes = _ready_routes(_body([]), ["AlertA"], duration=None)
+    with _prometheus(200, b"", routes=routes) as url:
+        code = main(
+            ["--output", str(target), "--rules-dir", str(rules)],
+            environ={"TRADER_PROMETHEUS_URL": url},
+            clock=_clock,
+        )
+    assert code != 0
+    assert not target.exists()
+
+
+def test_file_for_does_not_set_the_uptime_threshold(tmp_path: Path) -> None:
+    rules = tmp_path / "rules"
+    _write_rules(rules, [("AlertA", "1h")])
+    target = tmp_path / "gate.json"
+    routes = _ready_routes(
+        _body([]),
+        ["AlertA"],
+        start_time="2026-12-14T23:57:01Z",
+        duration=30,
+    )
+    with _prometheus(200, b"", routes=routes) as url:
+        code = main(
+            ["--output", str(target), "--rules-dir", str(rules)],
+            environ={"TRADER_PROMETHEUS_URL": url},
+            clock=_clock,
+        )
+    assert code == 0
+    assert target.exists()
+
+
+def _deep_json() -> bytes:
+    return b"[" * 200_000 + b"0" + b"]" * 200_000
+
+
+def test_client_runtime_error_removes_preexisting_report(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    target = _preexisting(tmp_path)
+
+    def client(url: str, timeout: float) -> tuple[int, bytes]:
+        raise RuntimeError("boom")
+
+    caplog.set_level(logging.ERROR)
+    code = main(
+        ["--output", str(target)],
+        environ={"TRADER_PROMETHEUS_URL": "http://127.0.0.1:9"},
+        client=client,
+    )
+    assert code == 1
+    assert not target.exists()
+    assert "gate report refused: unexpected error" in caplog.text
+    assert "127.0.0.1" not in caplog.text
+
+
+def test_deeply_nested_alerts_remove_preexisting_report(tmp_path: Path) -> None:
+    target = _preexisting(tmp_path)
+    body = b'{"status":"success","data":{"alerts":' + _deep_json() + b"}}"
+
+    def client(url: str, timeout: float) -> tuple[int, bytes]:
+        return 200, body
+
+    code = main(
+        ["--output", str(target)],
+        environ={"TRADER_PROMETHEUS_URL": "http://127.0.0.1:9"},
+        client=client,
+    )
+    assert code == 1
+    assert not target.exists()
+
+
+def test_deeply_nested_config_removes_preexisting_report(tmp_path: Path) -> None:
+    target = _preexisting(tmp_path)
+    config = tmp_path / "gate-config.json"
+    config.write_bytes(_deep_json())
+    code = main(
+        ["--output", str(target), "--config", str(config)],
+        environ={"TRADER_PROMETHEUS_URL": "http://127.0.0.1:9"},
+    )
+    assert code == 1
+    assert not target.exists()
 
 
 def test_mlflow_params_thresholds_version_matches_gate_report() -> None:
