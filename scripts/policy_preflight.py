@@ -178,7 +178,7 @@ EXPECTED_SOURCE_HASHES = {
         "3c5a269be1ff6d7b2172f3f37d1f20d1c6ecce7cd6473e0aee62c7c48b06675a"
     ),
     "src/jev_trading_lab/gate_report.py": (
-        "782bc7ad094a74019b5251b3a6cf24d169cb031020d0e751c8982df3121cc5ee"
+        "c8377348fde908509614b14d01a3a5732f8496856db11ff3af1dc954a2dcbcf8"
     ),
 }
 EXPECTED_PROJECT = {
