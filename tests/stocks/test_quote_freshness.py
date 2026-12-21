@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from jev_trading_lab.core.manifest import parse_manifest_bytes
+from jev_trading_lab.exporter import MetricsExporter
 from jev_trading_lab.stocks import slice as stock_slice
 
 FIXTURE = (
@@ -447,3 +448,262 @@ def test_manifest_rejects_exchange_date_quote_semantics() -> None:
 
     with pytest.raises(ValueError, match="timestamp"):
         parse_manifest_bytes(json.dumps(example).encode())
+
+
+def _sample_lines(text: str, metric: str) -> list[str]:
+    return [
+        line
+        for line in text.splitlines()
+        if line.startswith(f"{metric}{{") or line.startswith(f"{metric} ")
+    ]
+
+
+def _spy_observe_quote_age(
+    monkeypatch: pytest.MonkeyPatch, exporter: MetricsExporter
+) -> list[tuple[str, float]]:
+    calls: list[tuple[str, float]] = []
+    original = exporter.observe_quote_age
+
+    def wrapped(venue: str, age_seconds: float) -> None:
+        calls.append((venue, age_seconds))
+        original(venue, age_seconds)
+
+    monkeypatch.setattr(exporter, "observe_quote_age", wrapped)
+    return calls
+
+
+def test_observe_public_exporter_stale_records_rejection_and_exact_age(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exporter = MetricsExporter()
+    age_calls = _spy_observe_quote_age(monkeypatch, exporter)
+    _rejecting_fetch(monkeypatch, _snapshot(CLOCK - timedelta(seconds=61)))
+
+    summary = stock_slice.observe_public("AAPL", tmp_path, exporter=exporter)
+
+    assert summary["arms"] == {"cycle": "failed"}
+    assert (
+        exporter.registry.get_sample_value(
+            "trader_quote_rejections_total",
+            {"venue": "stocks", "reason": "stale"},
+        )
+        == 1.0
+    )
+    assert len(_sample_lines(exporter.render(), "trader_quote_rejections_total")) == 1
+    assert age_calls == [("stocks", 61.0)]
+    assert (
+        exporter.registry.get_sample_value(
+            "trader_quote_age_seconds_count", {"venue": "stocks"}
+        )
+        == 1.0
+    )
+    assert exporter.registry.get_sample_value(
+        "trader_quote_age_seconds_sum", {"venue": "stocks"}
+    ) == pytest.approx(61.0)
+    assert "trader_quote_age_seconds" not in (tmp_path / "stocks.prom").read_text()
+
+
+def test_observe_public_exporter_future_skips_quote_age_without_clamping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exporter = MetricsExporter()
+    age_calls = _spy_observe_quote_age(monkeypatch, exporter)
+    _rejecting_fetch(monkeypatch, _snapshot(CLOCK + timedelta(seconds=3)))
+
+    summary = stock_slice.observe_public("AAPL", tmp_path, exporter=exporter)
+
+    assert summary["arms"] == {"cycle": "failed"}
+    assert (
+        exporter.registry.get_sample_value(
+            "trader_quote_rejections_total",
+            {"venue": "stocks", "reason": "future"},
+        )
+        == 1.0
+    )
+    assert len(_sample_lines(exporter.render(), "trader_quote_rejections_total")) == 1
+    assert age_calls == []
+    assert (
+        exporter.registry.get_sample_value(
+            "trader_quote_age_seconds_count", {"venue": "stocks"}
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "naive_timestamp",
+        "missing_timestamp",
+        "invalid_timestamp",
+        "missing_regular_market_time",
+        "missing_fetch_time",
+    ],
+)
+def test_observe_public_exporter_non_age_rejections_record_reason_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    exporter = MetricsExporter()
+    age_calls = _spy_observe_quote_age(monkeypatch, exporter)
+
+    if reason == "naive_timestamp":
+        _rejecting_fetch(monkeypatch, _snapshot(datetime(2026, 12, 8, 16, 52, 40)))
+    elif reason == "missing_timestamp":
+        _rejecting_fetch(monkeypatch, _snapshot(None))
+    elif reason == "invalid_timestamp":
+        _rejecting_fetch(
+            monkeypatch, _snapshot(CLOCK) | {"timestamp": "not-a-timestamp"}
+        )
+    elif reason == "missing_regular_market_time":
+        payload = _chart()
+        meta = _meta(payload)
+        meta["regularMarketTime"] = None
+        _install_chart(monkeypatch, payload)
+    elif reason == "missing_fetch_time":
+        _rejecting_fetch(monkeypatch, _snapshot(CLOCK, symbol="MSFT"))
+
+    summary = stock_slice.observe_public("AAPL", tmp_path, exporter=exporter)
+
+    assert summary["arms"] == {"cycle": "failed"}
+    assert (
+        exporter.registry.get_sample_value(
+            "trader_quote_rejections_total",
+            {"venue": "stocks", "reason": reason},
+        )
+        == 1.0
+    )
+    assert len(_sample_lines(exporter.render(), "trader_quote_rejections_total")) == 1
+    assert age_calls == []
+    assert (
+        exporter.registry.get_sample_value(
+            "trader_quote_age_seconds_count", {"venue": "stocks"}
+        )
+        is None
+    )
+
+
+def test_observe_public_exporter_outside_session_old_quote_records_only_outside_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exporter = MetricsExporter()
+    age_calls = _spy_observe_quote_age(monkeypatch, exporter)
+    monkeypatch.setattr(
+        stock_slice, "_fetch_quote", lambda _symbol: _snapshot(BAR_OPEN)
+    )
+    monkeypatch.setattr(stock_slice, "_utc_now", lambda: AFTER_CLOSE)
+
+    summary = stock_slice.observe_public("AAPL", tmp_path, exporter=exporter)
+
+    expected_age_s = (AFTER_CLOSE - BAR_OPEN).total_seconds()
+    assert expected_age_s > 60
+    assert summary["arms"] == {"cycle": "skipped"}
+    assert (
+        exporter.registry.get_sample_value(
+            "trader_quote_rejections_total",
+            {"venue": "stocks", "reason": "outside_session"},
+        )
+        == 1.0
+    )
+    assert (
+        exporter.registry.get_sample_value(
+            "trader_quote_rejections_total",
+            {"venue": "stocks", "reason": "stale"},
+        )
+        is None
+    )
+    assert len(_sample_lines(exporter.render(), "trader_quote_rejections_total")) == 1
+    assert age_calls == [("stocks", expected_age_s)]
+    assert (
+        exporter.registry.get_sample_value(
+            "trader_quote_age_seconds_count", {"venue": "stocks"}
+        )
+        == 1.0
+    )
+    assert exporter.registry.get_sample_value(
+        "trader_quote_age_seconds_sum", {"venue": "stocks"}
+    ) == pytest.approx(expected_age_s)
+
+
+def test_observe_public_exporter_accepted_fresh_quote_observes_age_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exporter = MetricsExporter()
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    _rejecting_fetch(monkeypatch, _snapshot(CLOCK - timedelta(seconds=10)))
+
+    summary = stock_slice.observe_public("AAPL", tmp_path, exporter=exporter)
+
+    assert summary["arms"] == {"ai": "failed", "deterministic": "completed"}
+    assert _sample_lines(exporter.render(), "trader_quote_rejections_total") == []
+    assert (
+        exporter.registry.get_sample_value(
+            "trader_quote_age_seconds_count", {"venue": "stocks"}
+        )
+        == 1.0
+    )
+    assert exporter.registry.get_sample_value(
+        "trader_quote_age_seconds_sum", {"venue": "stocks"}
+    ) == pytest.approx(10.0)
+    assert "trader_quote_age_seconds" not in (tmp_path / "stocks.prom").read_text()
+
+
+def test_observe_public_exporter_accepted_future_skew_does_not_observe_age(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exporter = MetricsExporter()
+    age_calls = _spy_observe_quote_age(monkeypatch, exporter)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    _rejecting_fetch(monkeypatch, _snapshot(CLOCK + timedelta(seconds=1)))
+
+    summary = stock_slice.observe_public("AAPL", tmp_path, exporter=exporter)
+
+    assert summary["arms"] == {"ai": "failed", "deterministic": "completed"}
+    assert _sample_lines(exporter.render(), "trader_quote_rejections_total") == []
+    assert age_calls == []
+    assert (
+        exporter.registry.get_sample_value(
+            "trader_quote_age_seconds_count", {"venue": "stocks"}
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("price", [None, "bad", False])
+def test_missing_regular_market_price_raises_value_error_not_quote_rejected(
+    price: object,
+) -> None:
+    payload = _chart()
+    chart = payload["chart"]["result"][0]
+    assert isinstance(chart, dict)
+    meta = chart["meta"]
+    assert isinstance(meta, dict)
+    meta["regularMarketPrice"] = price
+
+    with pytest.raises(ValueError, match="missing_regular_market_price") as caught:
+        stock_slice._last_trade_quote("AAPL", chart)
+
+    assert not isinstance(caught.value, stock_slice.QuoteRejected)
+
+
+def test_observe_public_missing_regular_market_price_fails_without_rejection_counter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exporter = MetricsExporter()
+    age_calls = _spy_observe_quote_age(monkeypatch, exporter)
+    payload = _chart()
+    meta = _meta(payload)
+    del meta["regularMarketPrice"]
+    _install_chart(monkeypatch, payload)
+
+    summary = stock_slice.observe_public("AAPL", tmp_path, exporter=exporter)
+
+    row = json.loads((tmp_path / "results.jsonl").read_text().splitlines()[0])
+    prom = (tmp_path / "stocks.prom").read_text()
+    assert summary["arms"] == {"cycle": "failed"}
+    assert row["terminal_status"] == "failed"
+    assert "rejection_reasons" not in row
+    assert _sample_lines(exporter.render(), "trader_quote_rejections_total") == []
+    assert "trader_quote_rejections_total" not in prom
+    assert age_calls == []

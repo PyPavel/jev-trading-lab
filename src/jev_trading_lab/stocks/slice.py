@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 from jev_trading_lab.core.ids import canonical_json_bytes
 from jev_trading_lab.core.time import datetime_to_utc_us
+from jev_trading_lab.exporter import MetricsExporter
 from jev_trading_lab.stocks.calendar import CALENDAR_TIMEZONE, XnysCalendar
 
 DEFAULT_SYMBOLS: Final = ("AAPL", "MSFT", "NVDA")
@@ -240,7 +241,7 @@ def _last_trade_quote(symbol: str, chart: object) -> Quote:
         _reject_quote(symbol, ["missing_regular_market_time"])
     price = meta.get("regularMarketPrice")
     if type(price) is not int and type(price) is not float:
-        _reject_quote(symbol, ["missing_regular_market_price"])
+        raise ValueError("missing_regular_market_price")
     return Quote(
         price=_microdollars(price),
         ts_utc=datetime.fromtimestamp(stamp, UTC),
@@ -1374,7 +1375,19 @@ def _record_cycle_stop(
     }
 
 
-def observe_public(symbols: str, output_dir: Path) -> dict[str, object]:
+def _observe_quote_ages(
+    exporter: MetricsExporter, quote_age_ms: Mapping[str, int | None]
+) -> None:
+    for age_ms in quote_age_ms.values():
+        if age_ms is not None and age_ms >= 0:
+            exporter.observe_quote_age("stocks", age_ms / 1000.0)
+
+
+def observe_public(
+    symbols: str,
+    output_dir: Path,
+    exporter: MetricsExporter | None = None,
+) -> dict[str, object]:
     """Fetch one Yahoo snapshot and make paper-only decisions; never place orders."""
     started = time.perf_counter_ns()
     selected = _symbols(symbols)
@@ -1388,6 +1401,11 @@ def observe_public(symbols: str, output_dir: Path) -> dict[str, object]:
             fetched_at[symbol] = _utc_now()
         quotes = _validate_quotes(quotes, selected, fetched_at=fetched_at)
     except QuoteRejected as rejected:
+        quote_age_ms = _quote_age_ms(selected, quotes, fetched_at)
+        if exporter is not None:
+            for reason in rejected.reasons:
+                exporter.add_quote_rejection("stocks", reason)
+            _observe_quote_ages(exporter, quote_age_ms)
         outside = "outside_session" in rejected.reasons
         return _record_cycle_stop(
             selected,
@@ -1396,12 +1414,15 @@ def observe_public(symbols: str, output_dir: Path) -> dict[str, object]:
             output_dir,
             terminal_status="skipped" if outside else "failed",
             rejection_reasons=rejected.reasons,
-            quote_age_ms=_quote_age_ms(selected, quotes, fetched_at),
+            quote_age_ms=quote_age_ms,
         )
     except (OSError, ValueError, urllib.error.URLError):
         return _record_cycle_stop(
             selected, started, request_count, output_dir, terminal_status="failed"
         )
+    quote_age_ms = _quote_age_ms(selected, quotes, fetched_at)
+    if exporter is not None:
+        _observe_quote_ages(exporter, quote_age_ms)
     observed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     snapshot = canonical_json_bytes({"observed_at": observed_at, "quotes": quotes})
     observation_id = "stocks-" + hashlib.sha256(snapshot).hexdigest()[:20]
@@ -1416,5 +1437,5 @@ def observe_public(symbols: str, output_dir: Path) -> dict[str, object]:
         started,
         "live_public",
         stages,
-        _quote_age_ms(selected, quotes, fetched_at),
+        quote_age_ms,
     )
