@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import re
 import socket
+import subprocess
+import sys
 import urllib.request
 from datetime import date
 from pathlib import Path
@@ -433,6 +435,77 @@ def test_connect_error_and_wrong_role_hide_secrets(
     assert dsn not in role_body
     assert password not in caplog.text
     assert dsn not in caplog.text
+
+
+def test_refresh_role_mismatch_after_startup_db_outage_exits_1() -> None:
+    password = "supersecret"
+    script = """
+from jev_trading_lab.exporter import main, require_trader_app
+
+calls = {"n": 0}
+
+def query(sql: str) -> str:
+    calls["n"] += 1
+    if calls["n"] == 1:
+        raise RuntimeError("could not connect")
+    require_trader_app("postgres")
+    return "1"
+
+main(
+    environ={
+        "TRADER_APP_PASSWORD": "supersecret",
+        "TRADER_PG_HOST": "postgres",
+        "TRADER_PG_PORT": "5432",
+        "TRADER_PG_DATABASE": "trader",
+        "TRADER_METRICS_PORT": "9108",
+        "TRADER_METRICS_REFRESH_SECONDS": "15",
+    },
+    query=query,
+    serve_metrics=lambda _exporter: None,
+    sleep=lambda _seconds: None,
+    cycles=2,
+)
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 1
+    assert password not in completed.stdout
+    assert password not in completed.stderr
+
+
+def test_refresh_connection_error_suppresses_series_and_keeps_running() -> None:
+    password = "supersecret"
+    dsn = f"postgresql://trader_app:{password}@postgres:5432/trader"
+    calls: list[str] = []
+
+    def query(sql: str) -> str:
+        calls.append(sql)
+        if len(calls) == 1:
+            return "4"
+        raise RuntimeError(f"could not connect to {dsn}")
+
+    served: list[MetricsExporter] = []
+
+    def fake_serve(exporter: MetricsExporter) -> None:
+        served.append(exporter)
+
+    main(
+        environ=_password_env(password),
+        query=query,
+        serve_metrics=fake_serve,
+        sleep=lambda _seconds: None,
+        cycles=2,
+    )
+    assert len(calls) == 2
+    failed = served[-1].render()
+    assert _rows_sample(failed) is None
+    assert "trader_trial_registry_rows_decrease_total" in failed
+    assert dsn not in failed
+    assert password not in failed
 
 
 def test_metrics_port_rejects_values_outside_1_to_65535(
