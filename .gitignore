@@ -1,6 +1,8 @@
 .env
 .env.*
 !.env.example
+secrets/
+/secrets/
 *.db
 *.db-*
 *.sqlite

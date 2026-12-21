@@ -15,7 +15,7 @@
     "tm_rule": "tenth_nyse_session_strictly_after_e_plus_30_calendar_days",
     "tm_rule_version": "phase1-v1",
     "tm_rule_sha256": "8f827b89de3ed73872c9935f4c3efb619b9fb922e47cc1009ef0820ce7597186",
-    "lock_sha256": "6a98087350f8d82ec745b2bc2fa4377b0035fa4be710470dbd964405f6dc2aba",
+    "lock_sha256": "00082d4360e31d44dcaf5276dd918397462b43b783e2073aef96fe42fde72c3b",
     "artifact_sha256": "ade5009ba938836a5d17e298b0e704fc3635b8b1eef329ba4b43cba5c40fc978"
   },
   "accounts": {
@@ -199,7 +199,7 @@
       "validation": "phase1_xnys_calendar_v1",
       "fallback_enabled": false,
       "contract_version": "phase1-provider-contract-v1",
-      "contract_sha256": "3307ab34992f7d16f0c00e89df394f287b18abf7e363e159385c5c30e17ab31f"
+      "contract_sha256": "88d4a3cd06d61703301c64eb73fcc97ebfd5112b75c7e7ca603b96c3857bb97e"
     },
     "stock_spread_model": {
       "source_name": "Frozen Phase-1 spread model",

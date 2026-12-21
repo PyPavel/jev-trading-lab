@@ -4,7 +4,7 @@ rule_files:
 evaluation_interval: 1m
 
 tests:
-  # 1. Drop 4 -> 3 with continuous scrapes: all three alerts fire.
+  # 1. Drop 4 -> 3 with continuous scrapes: both remaining alerts fire.
   - interval: 1m
     input_series:
       - series: trader_trial_registry_rows
@@ -43,16 +43,6 @@ tests:
                 deleted or lost. Check the hash chain with verify_trial_chain /
                 verify_event_chain and restore from backup if needed.
       - eval_time: 5m
-        alertname: TrialRegistryRowsDropped
-        exp_alerts:
-          - exp_labels:
-              severity: critical
-            exp_annotations:
-              summary: trial_registry row count fell in the last 10 minutes
-              description: >-
-                delta(trader_trial_registry_rows[10m]) is -1.1. Rows of the
-                append-only registry disappeared. Check the hash chain.
-      - eval_time: 5m
         alertname: TrialRegistryRowsDecreaseObserved
         exp_alerts:
           - exp_labels:
@@ -69,9 +59,8 @@ tests:
         exp_alerts: []
 
   # 2. Drop 4 -> 3 across a 2 hour scrape gap (stale marker at 5m, nothing
-  #    until 2h05m). delta[10m] cannot see it once the gap is over; the main
-  #    max_over_time rule still fires. The exporter restart resets its counter,
-  #    so the counter alert does not fire either.
+  #    until 2h05m). The main max_over_time rule still fires. The exporter
+  #    restart resets its counter, so the counter alert does not fire either.
   - interval: 1m
     input_series:
       - series: trader_trial_registry_rows
@@ -106,12 +95,6 @@ tests:
                 seen in the last 30 days. The registry is append-only, so rows were
                 deleted or lost. Check the hash chain with verify_trial_chain /
                 verify_event_chain and restore from backup if needed.
-      - eval_time: 2h7m
-        alertname: TrialRegistryRowsDropped
-        exp_alerts: []
-      - eval_time: 2h16m
-        alertname: TrialRegistryRowsDropped
-        exp_alerts: []
       - eval_time: 2h7m
         alertname: TrialRegistryRowsDecreaseObserved
         exp_alerts: []
@@ -150,9 +133,6 @@ tests:
         alertname: TrialRegistryRowsBelowMax
         exp_alerts: []
       - eval_time: 9m
-        alertname: TrialRegistryRowsDropped
-        exp_alerts: []
-      - eval_time: 9m
         alertname: TrialRegistryRowsDecreaseObserved
         exp_alerts: []
 
@@ -186,13 +166,10 @@ tests:
       - eval_time: 3m
         alertname: TrialRegistryRowsBelowMax
         exp_alerts: []
-      - eval_time: 3m
-        alertname: TrialRegistryRowsDropped
-        exp_alerts: []
 
   # 5. Series absent from the start (exporter not wired, as on the current
   #    compose stack): TrialRegistryRowsAbsent is pending before 5m and fires
-  #    from 5m. The three drop rules cannot see anything and stay silent.
+  #    from 5m. The two drop rules cannot see anything and stay silent.
   - interval: 1m
     input_series: []
     alert_rule_test:
@@ -225,9 +202,6 @@ tests:
                 the registry is not observed and deletions would go unnoticed.
       - eval_time: 10m
         alertname: TrialRegistryRowsBelowMax
-        exp_alerts: []
-      - eval_time: 10m
-        alertname: TrialRegistryRowsDropped
         exp_alerts: []
       - eval_time: 10m
         alertname: TrialRegistryRowsDecreaseObserved
@@ -418,9 +392,6 @@ tests:
         alertname: TrialRegistryRowsBelowMax
         exp_alerts: []
       - eval_time: 15m
-        alertname: TrialRegistryRowsDropped
-        exp_alerts: []
-      - eval_time: 15m
         alertname: TrialRegistryRowsDecreaseObserved
         exp_alerts: []
 
@@ -465,15 +436,12 @@ tests:
         alertname: TrialRegistryRowsBelowMax
         exp_alerts: []
       - eval_time: 14m
-        alertname: TrialRegistryRowsDropped
-        exp_alerts: []
-      - eval_time: 14m
         alertname: TrialRegistryRowsDecreaseObserved
         exp_alerts: []
 
   # 12. Drop 4 -> 3 across a 7 day scrape gap: the earlier maximum is still
   #     inside the 30d window, so TrialRegistryRowsBelowMax fires (pending at
-  #     7d0m, firing from 7d1m). delta and the counter do not see it.
+  #     7d0m, firing from 7d1m). The counter does not see it.
   - interval: 1m
     input_series:
       - series: trader_trial_registry_rows
@@ -509,9 +477,6 @@ tests:
                 deleted or lost. Check the hash chain with verify_trial_chain /
                 verify_event_chain and restore from backup if needed.
       - eval_time: 7d1m
-        alertname: TrialRegistryRowsDropped
-        exp_alerts: []
-      - eval_time: 7d1m
         alertname: TrialRegistryRowsDecreaseObserved
         exp_alerts: []
 
@@ -529,5 +494,30 @@ tests:
         alertname: TrialRegistryRowsBelowMax
         exp_alerts: []
       - eval_time: 31d8m
+        alertname: TrialRegistryRowsBelowMax
+        exp_alerts: []
+
+  # 14. Counter increased between 5m and 1h ago and stayed flat in the last
+  #     5m: TrialRegistryRowsDecreaseObserved still fires because the window
+  #     is 1h. This kills a mutation of [1h] to [5m].
+  - interval: 1m
+    input_series:
+      - series: trader_trial_registry_rows
+        values: 4 4 4 4 4 4 4 4 4 4 4 4
+      - series: trader_trial_registry_rows_decrease_total
+        values: 0 0 0 1 1 1 1 1 1 1 1 1
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: TrialRegistryRowsDecreaseObserved
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: exporter observed a decrease of the trial_registry row count
+              description: >-
+                trader_trial_registry_rows_decrease_total increased by
+                1 in the last hour. The append-only registry
+                lost rows. Check the hash chain.
+      - eval_time: 10m
         alertname: TrialRegistryRowsBelowMax
         exp_alerts: []

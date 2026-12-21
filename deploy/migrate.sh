@@ -5,8 +5,8 @@
 # either fully applied and recorded, or not applied at all. Applied files are
 # skipped; a recorded file whose content changed is an error (no silent drift).
 #
-# The owner password is read INSIDE the postgres container from its own
-# environment (TRADER_OWNER_PASSWORD, set by compose.yaml). It is never an
+# The owner password is read INSIDE the postgres container from the Compose
+# secret copied to /run/pg-secrets/trader_owner_password. It is never an
 # argument of docker or psql, and never printed; this script needs no .env.
 #
 # Usage: deploy/migrate.sh   (repo root; the stack must be up and healthy)
@@ -16,7 +16,14 @@ cd "$(dirname "$0")/.."
 owner_psql() {
   # sh -c '...' sh "$@": the extra arguments become psql's arguments.
   docker compose exec -T postgres sh -c \
-    'PGPASSWORD="$TRADER_OWNER_PASSWORD" exec psql -X -q -h 127.0.0.1 -U trader_owner -d trader -v ON_ERROR_STOP=1 "$@"' \
+    'pwfile=/run/pg-secrets/trader_owner_password
+     if [ ! -r "$pwfile" ]; then
+       echo "migrate: owner password secret is missing or unreadable" >&2
+       exit 1
+     fi
+     PGPASSWORD="$(cat "$pwfile")"
+     export PGPASSWORD
+     exec psql -X -q -h 127.0.0.1 -U trader_owner -d trader -v ON_ERROR_STOP=1 "$@"' \
     sh "$@"
 }
 
