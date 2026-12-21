@@ -184,7 +184,7 @@ EXPECTED_SOURCE_HASHES = {
         "7761e84bdbf581be0bd014316bb3fad7def8755985cd1b2afad6659d0b939d38"
     ),
     "src/jev_trading_lab/ledger.py": (
-        "655fcf23da52ad83624e79846fc76a3d71c45337aa7227c651f467791872e81b"
+        "bbaad02f7f0e6805f4d8fe25b64cf2d173ddc7f800da4142129a112d48607780"
     ),
 }
 EXPECTED_PROJECT = {
