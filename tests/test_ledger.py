@@ -1,4 +1,4 @@
-"""Unit and property tests for PortfolioLedger (P2-2a + P2-2b: T2, T5, T6, G3)."""
+"""Unit and property tests for PortfolioLedger (P2-2a + P2-2b + P2-2c)."""
 
 from __future__ import annotations
 
@@ -13,10 +13,15 @@ from hypothesis import strategies as st
 
 from jev_trading_lab.ledger import (
     MICRO,
+    TWO_YEARS_US,
     Bar,
     ClosedTrade,
     ConservationError,
+    CorporateAction,
     CostModel,
+    DelistingAction,
+    DelistingHaircutSensitivity,
+    DividendAction,
     EndOfRunSummary,
     ExecutionConfig,
     Fill,
@@ -26,10 +31,16 @@ from jev_trading_lab.ledger import (
     Order,
     OrderCancel,
     OrderReject,
+    PendingDividend,
     PortfolioLedger,
     Position,
+    SplitAction,
+    UniverseSurvivorshipCheck,
+    UnmodelledCorporateAction,
     ceil_div,
     round_half_to_even,
+    validate_raw_bars,
+    validate_universe_survivorship,
 )
 
 BASE_TS = 1_700_000_000_000_000
@@ -100,11 +111,13 @@ def _assert_exact_conservation(ledger: PortfolioLedger) -> None:
     rhs_net = (
         snap.realized_pnl_micros
         + snap.unrealized_pnl_micros
+        + snap.dividends_total_micros
         - snap.llm_cost_total_micros
     )
     rhs_gross = (
         snap.gross_realized_pnl_micros
         + snap.gross_unrealized_pnl_micros
+        + snap.dividends_total_micros
         - snap.fees_total_micros
         - snap.llm_cost_total_micros
     )
@@ -2905,3 +2918,1134 @@ def test_p2_2b_hypothesis_exits_and_partial_fills_conservation(
     )
     assert ledger.state_hash() == hash_before
     _assert_exact_conservation(ledger)
+
+
+# ---------------------------------------------------------------------------
+# P2-2c: T9 Raw-Only Bar Guard (Adjusted Input Rejected Fail-Closed)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_adjustment",
+    (
+        "split_adjusted",
+        "dividend_adjusted",
+        "adjusted",
+        "total_return",
+        "RAW",
+        "",
+    ),
+)
+def test_t9_adjusted_price_adjustment_rejected_fail_closed(
+    bad_adjustment: str,
+) -> None:
+    with pytest.raises(ValueError, match="adjusted bar rejected"):
+        MarketBar(
+            instrument_id="AAPL",
+            bar_ts_open=BASE_TS,
+            bar_ts_close=BASE_TS + SESSION_US,
+            available_ts=BASE_TS + SESSION_US,
+            open_micros=100 * MICRO,
+            high_micros=101 * MICRO,
+            low_micros=99 * MICRO,
+            close_micros=100 * MICRO,
+            price_adjustment=bad_adjustment,  # type: ignore[arg-type]
+        )
+
+
+def test_t9_adjusted_flag_true_and_validate_raw_bars_rejected_fail_closed() -> None:
+    with pytest.raises(ValueError, match="adjusted bar rejected"):
+        MarketBar(
+            instrument_id="AAPL",
+            bar_ts_open=BASE_TS,
+            bar_ts_close=BASE_TS + SESSION_US,
+            available_ts=BASE_TS + SESSION_US,
+            open_micros=100 * MICRO,
+            high_micros=101 * MICRO,
+            low_micros=99 * MICRO,
+            close_micros=100 * MICRO,
+            adjusted=True,
+        )
+
+    raw_bar = _make_bar("AAPL", day=0, open_px=100 * MICRO, close_px=100 * MICRO)
+    assert raw_bar.price_adjustment == "raw"
+    assert raw_bar.adjusted is False
+    assert validate_raw_bars([raw_bar]) == (raw_bar,)
+
+    # Even if a bar is tampered with via object.__setattr__, validate_raw_bars
+    # and process_bars both reject it fail-closed without mutating ledger state.
+    tampered_adj = _make_bar("MSFT", day=0, open_px=200 * MICRO, close_px=200 * MICRO)
+    object.__setattr__(tampered_adj, "adjusted", True)
+    with pytest.raises(ValueError, match="adjusted bar rejected"):
+        validate_raw_bars([raw_bar, tampered_adj])
+
+    ledger = PortfolioLedger(initial_cash_micros=10_000 * MICRO)
+    with pytest.raises(ValueError, match="adjusted bar rejected"):
+        ledger.process_bars([raw_bar, tampered_adj], asof_ts=raw_bar.bar_ts_close)
+    assert ledger.asof_ts is None
+    assert ledger.event_seq == 0
+    assert ledger.events == ()
+
+    tampered_mode = _make_bar("GOOG", day=0, open_px=150 * MICRO, close_px=150 * MICRO)
+    object.__setattr__(tampered_mode, "price_adjustment", "split_adjusted")
+    with pytest.raises(ValueError, match="adjusted bar rejected"):
+        ledger.on_bar(tampered_mode)
+    assert ledger.event_seq == 0
+
+
+# ---------------------------------------------------------------------------
+# P2-2c: T9 Splits (2:1 Exact, 3:2, Reverse 1:3 Cash-in-Lieu, Order Rescaling)
+# ---------------------------------------------------------------------------
+
+
+def test_t9_two_for_one_split_mid_hold_on_raw_bars() -> None:
+    cost_model = CostModel(
+        cost_model_version="split-2to1",
+        commission_per_order_micros=2 * MICRO,
+    )
+    ledger = PortfolioLedger(initial_cash_micros=50_000 * MICRO, cost_model=cost_model)
+
+    bar0 = _make_bar("AAPL", day=0, open_px=100 * MICRO, close_px=100 * MICRO)
+    bar1 = _make_bar("AAPL", day=1, open_px=100 * MICRO, close_px=120 * MICRO)
+    # Day 2: 2:1 split at open; raw bar trades at $60 open, dips to $46 (above
+    # rescaled $45 stop, well below unscaled $90 stop!), closes at $62.
+    bar2 = _make_bar(
+        "AAPL",
+        day=2,
+        open_px=60 * MICRO,
+        high_px=63 * MICRO,
+        low_px=46 * MICRO,
+        close_px=62 * MICRO,
+    )
+
+    ledger.on_bar(bar0)
+    # Buy 10 shares on Day 1 with stop @ $90
+    ledger.submit_order(
+        Order(
+            client_order_id="buy-10",
+            signal_id="sig-entry",
+            instrument_id="AAPL",
+            side="BUY",
+            qty_units=10 * MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=bar0.bar_ts_close,
+            earliest_fill_bar_ts=bar1.bar_ts_open,
+            stop_micros=90 * MICRO,
+        )
+    )
+    ledger.on_bar(bar1)
+    pos_pre = ledger.get_position("AAPL")
+    assert pos_pre.qty_units == 10 * MICRO
+    assert pos_pre.cost_basis_micros == 1_002 * MICRO  # $1,000 + $2 fee
+    assert pos_pre.gross_cost_basis_micros == 1_000 * MICRO
+    assert pos_pre.stop_micros == 90 * MICRO
+    equity_pre_split = ledger.equity_micros  # cash ($48,998) + 10*$120 ($1,200)
+    assert equity_pre_split == 50_198 * MICRO
+
+    # Also submit a pending add-on BUY order for 5 pre-split shares (with stop $88)
+    # to verify pending order qty & stop rescaling before open fills!
+    ledger.submit_order(
+        Order(
+            client_order_id="addon-5",
+            signal_id="sig-addon",
+            instrument_id="AAPL",
+            side="BUY",
+            qty_units=5 * MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=bar1.bar_ts_close,
+            earliest_fill_bar_ts=bar2.bar_ts_open + DAY_US,  # waits for Day 3
+            stop_micros=88 * MICRO,
+        )
+    )
+
+    split = SplitAction(
+        instrument_id="AAPL",
+        ex_date_ts=bar2.bar_ts_open,
+        numerator=2,
+        denominator=1,
+    )
+    # Verify explicit apply_corporate_actions continuity right at ex-date open
+    # (before bar2 close mark!) on a shadow ledger first, and via Phase 0 on main.
+    res2 = ledger.on_bar(bar2, corporate_actions=[split])
+    assert res2.fills == ()  # stop rescaled to $45 -> $46 low did NOT trigger!
+    assert res2.rejects == ()
+
+    pos_post = ledger.get_position("AAPL")
+    assert pos_post.qty_units == 20 * MICRO  # doubled
+    assert pos_post.cost_basis_micros == 1_002 * MICRO  # total basis unchanged
+    assert pos_post.gross_cost_basis_micros == 1_000 * MICRO  # gross basis unchanged
+    assert pos_post.stop_micros == 45 * MICRO  # rescaled by 1/2
+    # Basis per share halved: $100.20 -> $50.10 (gross $100 -> $50)
+    assert pos_post.cost_basis_micros * MICRO // pos_post.qty_units == 50_100_000
+    assert pos_post.gross_cost_basis_micros * MICRO // pos_post.qty_units == 50 * MICRO
+
+    # Pending order rescaled: 5 -> 10 shares, stop $88 -> $44
+    assert len(ledger.open_orders) == 1
+    rescaled_ord = ledger.open_orders[0]
+    assert rescaled_ord.client_order_id == "addon-5"
+    assert rescaled_ord.qty_units == 10 * MICRO
+    assert rescaled_ord.stop_micros == 44 * MICRO
+
+    # Equity at Day 2 open ($60 * 20 = $1,200) was continuous with Day 1 close
+    # ($120 * 10 = $1,200); at Day 2 close ($62 * 20 = $1,240), equity = $50,238
+    assert ledger.positions_value_micros == 1_240 * MICRO
+    assert ledger.equity_micros == 50_238 * MICRO
+
+    split_events = [
+        e for e in ledger.events if e.event_type == "CORPORATE_ACTION_SPLIT"
+    ]
+    assert len(split_events) == 1
+    ev = split_events[0]
+    assert ev.instrument_id == "AAPL"
+    assert ev.payload["old_qty_units"] == 10 * MICRO
+    assert ev.payload["new_qty_units"] == 20 * MICRO
+    assert ev.payload["cash_in_lieu_micros"] == 0
+    assert ev.payload["old_stop_micros"] == 90 * MICRO
+    assert ev.payload["new_stop_micros"] == 45 * MICRO
+    assert ev.payload["rescaled_order_ids"] == ("addon-5",)
+    _assert_exact_conservation(ledger)
+
+    # Direct apply_corporate_actions() continuity check at ex-date open
+    ledger_direct = PortfolioLedger(
+        initial_cash_micros=50_000 * MICRO, cost_model=cost_model
+    )
+    ledger_direct.on_bar(bar0)
+    ledger_direct.submit_order(
+        _make_order("b1", "AAPL", "BUY", 10 * MICRO, created_asof_ts=bar0.bar_ts_close)
+    )
+    ledger_direct.on_bar(bar1)
+    eq_before = ledger_direct.equity_micros
+    ledger_direct.apply_corporate_actions([split])
+    assert ledger_direct.last_mark_micros["AAPL"] == 60 * MICRO  # $120 / 2
+    assert ledger_direct.get_position("AAPL").qty_units == 20 * MICRO
+    assert ledger_direct.equity_micros == eq_before  # exact equity continuity!
+    _assert_exact_conservation(ledger_direct)
+
+
+def test_t9_reverse_split_1_for_3_cash_in_lieu_and_basis_conservation() -> None:
+    ledger = PortfolioLedger(initial_cash_micros=10_000 * MICRO)
+    bar0 = _make_bar("REV", day=0, open_px=9 * MICRO, close_px=9 * MICRO)
+    bar1 = _make_bar("REV", day=1, open_px=9 * MICRO, close_px=10 * MICRO)
+    # Day 2: 1:3 reverse split (whole-share step); raw open = $30/post-split share
+    bar2 = _make_bar("REV", day=2, open_px=30 * MICRO, close_px=33 * MICRO)
+
+    ledger.on_bar(bar0)
+    ledger.submit_order(
+        _make_order("b10", "REV", "BUY", 10 * MICRO, created_asof_ts=bar0.bar_ts_close)
+    )
+    ledger.on_bar(bar1)
+    # Held: 10 shares, basis = $90 ($9/share), cash = $9,910
+    assert ledger.get_position("REV").qty_units == 10 * MICRO
+    assert ledger.get_position("REV").cost_basis_micros == 90 * MICRO
+    assert ledger.cash_micros == 9_910 * MICRO
+
+    # Pending 1-share order rounds to 0 under 1:3 whole-share split -> cancelled!
+    ledger.submit_order(
+        _make_order(
+            "tiny-ord", "REV", "BUY", 1 * MICRO, created_asof_ts=bar1.bar_ts_close
+        )
+    )
+
+    rev_split = SplitAction(
+        instrument_id="REV",
+        ex_date_ts=bar2.bar_ts_open,
+        numerator=1,
+        denominator=3,
+        min_qty_step_units=MICRO,  # whole shares
+    )
+    res2 = ledger.on_bar(bar2, corporate_actions=[rev_split])
+
+    # 10 shares -> 3 post-split shares + cash-in-lieu for 1/3 share @ $30 = $10
+    # Removed basis = 1/10 * $90 = $9; remaining basis = $81 ($27/post-split share)
+    # Realized PnL from cash-in-lieu = $10 - $9 = +$1
+    pos = ledger.get_position("REV")
+    assert pos.qty_units == 3 * MICRO
+    assert pos.cost_basis_micros == 81 * MICRO
+    assert pos.gross_cost_basis_micros == 81 * MICRO
+    assert ledger.cash_micros == 9_920 * MICRO  # $9,910 + $10
+    assert ledger.realized_pnl_micros == 1 * MICRO
+    assert ledger.gross_realized_pnl_micros == 1 * MICRO
+    # Unrealized at Day 2 close ($33): 3 * $33 - $81 = $99 - $81 = +$18
+    assert ledger.unrealized_pnl_micros == 18 * MICRO
+    assert ledger.equity_micros == 10_019 * MICRO
+
+    # Tiny pending order was cancelled in Phase 0
+    assert ledger.open_orders == ()
+    assert len(res2.cancels) == 1
+    assert res2.cancels[0].client_order_id == "tiny-ord"
+    assert res2.cancels[0].reason == "split_qty_rounded_to_zero"
+    _assert_exact_conservation(ledger)
+
+    # Full liquidation on Day 3 removes exact remaining basis with 0 residual
+    bar3 = _make_bar("REV", day=3, open_px=35 * MICRO, close_px=35 * MICRO)
+    ledger.submit_signal_exit(
+        "REV",
+        asof_ts=bar2.bar_ts_close,
+        client_order_id="exit-rev",
+        signal_id="sig-exit",
+    )
+    ledger.on_bar(bar3)
+    assert "REV" not in ledger.positions
+    # Total proceeds = $10 (cash-in-lieu) + $105 (3 * $35) = $115; basis = $90 -> +$25
+    assert ledger.realized_pnl_micros == 25 * MICRO
+    assert ledger.cash_micros == 10_025 * MICRO
+    assert len(ledger.closed_trades) == 1
+    assert ledger.closed_trades[0].realized_pnl_micros == 25 * MICRO
+    _assert_exact_conservation(ledger)
+
+
+def test_t9_reverse_split_full_cash_out_and_missing_price_fail_closed() -> None:
+    ledger = PortfolioLedger(initial_cash_micros=1_000 * MICRO)
+    bar0 = _make_bar("TINY", day=0, open_px=10 * MICRO, close_px=10 * MICRO)
+    bar1 = _make_bar("TINY", day=1, open_px=10 * MICRO, close_px=10 * MICRO)
+    ledger.on_bar(bar0)
+    ledger.submit_order(
+        _make_order("b1", "TINY", "BUY", 1 * MICRO, created_asof_ts=bar0.bar_ts_close)
+    )
+    ledger.on_bar(bar1)
+
+    # Calling apply_corporate_actions with fractional remainder & NO price fails closed
+    no_px_split = SplitAction(
+        instrument_id="TINY",
+        ex_date_ts=bar1.bar_ts_close + 1,
+        numerator=1,
+        denominator=3,
+        min_qty_step_units=MICRO,
+    )
+    seq_before = ledger.event_seq
+    with pytest.raises(ValueError, match="cash_in_lieu_px_micros"):
+        ledger.apply_corporate_actions([no_px_split])
+    assert ledger.event_seq == seq_before
+    assert ledger.get_position("TINY").qty_units == 1 * MICRO
+
+    # With explicit cash_in_lieu_px_micros=$36 (post-split share price):
+    # 1 pre-split share = 1/3 post-split share -> cash_in_lieu = $12; new_qty = 0
+    full_cil_split = SplitAction(
+        instrument_id="TINY",
+        ex_date_ts=bar1.bar_ts_close + 1,
+        numerator=1,
+        denominator=3,
+        cash_in_lieu_px_micros=36 * MICRO,
+        min_qty_step_units=MICRO,
+    )
+    ledger.apply_corporate_actions([full_cil_split])
+    assert "TINY" not in ledger.positions
+    assert ledger.cash_micros == 1_002 * MICRO  # $990 + $12
+    assert ledger.realized_pnl_micros == 2 * MICRO  # $12 - $10 full basis
+    _assert_exact_conservation(ledger)
+
+
+# ---------------------------------------------------------------------------
+# P2-2c: T9 Cash Dividends (Ex-Date Default & Optional Pay-Date Timing)
+# ---------------------------------------------------------------------------
+
+
+def test_t9_cash_dividend_ex_date_eligibility_before_open_fills() -> None:
+    ledger = PortfolioLedger(initial_cash_micros=20_000 * MICRO)
+    bar0 = _make_bar("DIV", day=0, open_px=100 * MICRO, close_px=100 * MICRO)
+    bar1 = _make_bar("DIV", day=1, open_px=100 * MICRO, close_px=100 * MICRO)
+    # Day 2 is ex-date ($2.50/share dividend); stock drops $2.50 to $97.50 open
+    bar2 = _make_bar("DIV", day=2, open_px=97_500_000, close_px=97_500_000)
+
+    ledger.on_bar(bar0)
+    # Enter 10.5 shares on Day 1
+    ledger.submit_order(
+        _make_order(
+            "buy-div", "DIV", "BUY", 10_500_000, created_asof_ts=bar0.bar_ts_close
+        )
+    )
+    ledger.on_bar(bar1)
+    assert ledger.cash_micros == 18_950 * MICRO
+
+    # Submit SELL on Day 1 close to exit at Day 2 (ex-date) open!
+    # Phase 0 runs BEFORE Phase 1a open SELL fills, so seller MUST receive dividend.
+    ledger.submit_signal_exit(
+        "DIV",
+        asof_ts=bar1.bar_ts_close,
+        client_order_id="sell-on-ex",
+        signal_id="sig-sell",
+    )
+    div = DividendAction(
+        instrument_id="DIV",
+        ex_date_ts=bar2.bar_ts_open,
+        cash_per_unit_micros=2_500_000,  # $2.50/share
+    )
+    ledger.on_bar(bar2, corporate_actions=[div])
+
+    # Exact dividend: (10_500_000 * 2_500_000) // 1_000_000 = 26_250_000 ($26.25)
+    assert ledger.dividends_total_micros == 26_250_000
+    # Capital loss from ex-date drop: 10.5 * ($97.50 - $100.00) = -$26.25
+    assert ledger.realized_pnl_micros == -26_250_000
+    # Total equity unchanged ($20,000): -$26.25 capital + $26.25 dividend = $0!
+    assert ledger.cash_micros == 20_000 * MICRO
+    assert ledger.equity_micros == 20_000 * MICRO
+    assert ledger.snapshot().dividends_total_micros == 26_250_000
+    assert ledger.finalize_run().dividends_total_micros == 26_250_000
+    _assert_exact_conservation(ledger)
+
+    # Buyer entering on ex-date open while flat receives NO dividend!
+    ledger_flat = PortfolioLedger(initial_cash_micros=20_000 * MICRO)
+    ledger_flat.on_bar(bar1)
+    ledger_flat.submit_order(
+        _make_order(
+            "buy-on-ex", "DIV", "BUY", 10 * MICRO, created_asof_ts=bar1.bar_ts_close
+        )
+    )
+    ledger_flat.on_bar(bar2, corporate_actions=[div])
+    assert ledger_flat.dividends_total_micros == 0
+    assert ledger_flat.get_position("DIV").qty_units == 10 * MICRO
+    div_evs = [
+        e for e in ledger_flat.events if e.event_type == "CORPORATE_ACTION_DIVIDEND"
+    ]
+    assert len(div_evs) == 1
+    assert div_evs[0].payload["status"] == "not_eligible"
+    assert div_evs[0].payload["amount_micros"] == 0
+    _assert_exact_conservation(ledger_flat)
+
+
+def test_t9_cash_dividend_pay_date_timing_credits_on_pay_date_even_after_exit() -> None:
+    ledger = PortfolioLedger(
+        initial_cash_micros=10_000 * MICRO,
+        dividend_credit_timing="pay_date",
+    )
+    bar0 = _make_bar("PAY", day=0, open_px=50 * MICRO, close_px=50 * MICRO)
+    bar1 = _make_bar("PAY", day=1, open_px=50 * MICRO, close_px=50 * MICRO)
+    bar2 = _make_bar("PAY", day=2, open_px=49 * MICRO, close_px=49 * MICRO)
+    bar3 = _make_bar("PAY", day=3, open_px=49 * MICRO, close_px=49 * MICRO)
+    bar4 = _make_bar("PAY", day=4, open_px=49 * MICRO, close_px=49 * MICRO)
+
+    ledger.on_bar(bar0)
+    ledger.submit_order(
+        _make_order("b1", "PAY", "BUY", 100 * MICRO, created_asof_ts=bar0.bar_ts_close)
+    )
+    ledger.on_bar(bar1)
+    assert ledger.cash_micros == 5_000 * MICRO
+
+    # Ex-date is Day 2 open, pay_date is Day 4 open ($1.00/share = $100)
+    div = DividendAction(
+        instrument_id="PAY",
+        ex_date_ts=bar2.bar_ts_open,
+        cash_per_unit_micros=1 * MICRO,
+        pay_date_ts=bar4.bar_ts_open,
+    )
+    # Exit position on Day 2 open (after ex-date eligibility!)
+    ledger.submit_signal_exit(
+        "PAY",
+        asof_ts=bar1.bar_ts_close,
+        client_order_id="s1",
+        signal_id="sig-s1",
+    )
+    ledger.on_bar(bar2, corporate_actions=[div])
+
+    # Not credited yet on Day 2 -> queued as PendingDividend
+    assert ledger.dividends_total_micros == 0
+    assert ledger.cash_micros == 9_900 * MICRO  # $5,000 + 100*$49
+    assert len(ledger.pending_dividends) == 1
+    pending = ledger.pending_dividends[0]
+    assert isinstance(pending, PendingDividend)
+    assert pending.amount_micros == 100 * MICRO
+    assert pending.pay_date_ts == bar4.bar_ts_open
+    _assert_exact_conservation(ledger)
+
+    # Day 3: still before pay_date
+    ledger.on_bar(bar3)
+    assert ledger.dividends_total_micros == 0
+    assert len(ledger.pending_dividends) == 1
+    _assert_exact_conservation(ledger)
+
+    # Day 4: pay_date reached -> $100 credited automatically in Phase 0!
+    ledger.on_bar(bar4)
+    assert ledger.pending_dividends == ()
+    assert ledger.dividends_total_micros == 100 * MICRO
+    assert ledger.cash_micros == 10_000 * MICRO
+    assert ledger.equity_micros == 10_000 * MICRO
+    _assert_exact_conservation(ledger)
+
+
+# ---------------------------------------------------------------------------
+# P2-2c: T8 Delisting Forced Exit, Haircut, Sensitivity & Unmodelled Actions
+# ---------------------------------------------------------------------------
+
+
+def test_t8_delisting_forced_exit_cancels_orders_rejects_future_and_haircut() -> None:
+    cost_model = CostModel(
+        cost_model_version="delist-v1",
+        commission_per_order_micros=1 * MICRO,
+        reg_fee_bps_ppm=100,  # 1 bps on sells
+    )
+
+    def run_delist(haircut_ppm: int) -> PortfolioLedger:
+        ledger = PortfolioLedger(
+            initial_cash_micros=20_000 * MICRO,
+            cost_model=cost_model,
+            delist_haircut_ppm=haircut_ppm,
+        )
+        bar0 = _make_bar("DEAD", day=0, open_px=20 * MICRO, close_px=20 * MICRO)
+        bar1 = _make_bar("DEAD", day=1, open_px=20 * MICRO, close_px=10 * MICRO)
+        bar2_other = _make_bar("LIVE", day=2, open_px=100 * MICRO, close_px=101 * MICRO)
+
+        ledger.on_bar(bar0)
+        ledger.submit_order(
+            Order(
+                client_order_id="buy-dead",
+                signal_id="sig-1",
+                instrument_id="DEAD",
+                side="BUY",
+                qty_units=100 * MICRO,
+                order_type="MKT_NEXT_OPEN",
+                created_asof_ts=bar0.bar_ts_close,
+                earliest_fill_bar_ts=bar1.bar_ts_open,
+                stop_micros=5 * MICRO,
+            )
+        )
+        ledger.on_bar(bar1)
+        assert ledger.get_position("DEAD").stop_micros == 5 * MICRO
+
+        # Queue a pending order for DEAD that should be cancelled upon delisting
+        ledger.submit_order(
+            _make_order(
+                "pending-dead",
+                "DEAD",
+                "BUY",
+                50 * MICRO,
+                created_asof_ts=bar1.bar_ts_close,
+            )
+        )
+
+        # Day 2: DEAD delists (no bar for DEAD; LIVE continues trading)
+        delist = DelistingAction(
+            instrument_id="DEAD",
+            delist_ts=bar2_other.bar_ts_open,
+        )
+        ledger.process_bars([bar2_other], corporate_actions=[delist])
+        _assert_exact_conservation(ledger)
+        return ledger
+
+    base = run_delist(haircut_ppm=0)
+    haircut_30 = run_delist(haircut_ppm=300_000)  # 30% haircut -> $7.00/share
+    haircut_100 = run_delist(haircut_ppm=MICRO)  # 100% haircut -> $0.00 bankruptcy
+
+    # Base (0% haircut): forced exit @ last close ($10)
+    assert "DEAD" not in base.positions
+    assert "DEAD" in base.delisted_instruments
+    assert base.get_position("DEAD") == Position("DEAD", 0, 0, 0)  # stop cleared!
+    assert len(base.closed_trades) == 1
+    trade = base.closed_trades[0]
+    assert trade.exit_reason == "delisted"
+    assert trade.instrument_id == "DEAD"
+    assert trade.qty_units == 100 * MICRO
+    assert trade.exit_proceeds_micros == 1_000 * MICRO  # 100 * $10
+    # Pending order cancelled with reason="delisted"
+    assert base.open_orders == ()
+    assert len(base.cancels) == 1
+    assert base.cancels[0].client_order_id == "pending-dead"
+    assert base.cancels[0].reason == "delisted"
+
+    # 30% haircut: effective price = ($10 * 700_000) // 1_000_000 = $7.00
+    assert haircut_30.closed_trades[0].exit_reason == "delisted"
+    assert haircut_30.closed_trades[0].exit_proceeds_micros == 700 * MICRO
+    assert haircut_30.fills[-1].px_micros == 7 * MICRO
+    assert haircut_30.fills[-1].ref_px_micros == 10 * MICRO
+    assert haircut_30.fills[-1].slippage_micros == 300 * MICRO
+
+    # 100% haircut (bankruptcy): effective price = $0.00, exact conservation
+    assert haircut_100.fills[-1].px_micros == 0
+    assert haircut_100.fills[-1].notional_micros == 0
+    assert haircut_100.closed_trades[0].exit_reason == "delisted"
+    _assert_exact_conservation(haircut_100)
+
+    # Non-mutating delisting_haircut_sensitivity on base matches 30% & 100% runs!
+    hash_before = base.state_hash()
+    events_before = base.events_hash()
+    sens_30 = base.delisting_haircut_sensitivity(300_000)
+    assert isinstance(sens_30, DelistingHaircutSensitivity)
+    assert sens_30.adjusted_cash_micros == haircut_30.cash_micros
+    assert sens_30.adjusted_equity_micros == haircut_30.equity_micros
+    assert sens_30.adjusted_realized_pnl_micros == haircut_30.realized_pnl_micros
+    assert base.state_hash() == hash_before
+    assert base.events_hash() == events_before
+
+    sens_100 = base.delisting_haircut_sensitivity(MICRO)
+    assert sens_100.adjusted_cash_micros == haircut_100.cash_micros
+    assert sens_100.adjusted_equity_micros == haircut_100.equity_micros
+    assert base.state_hash() == hash_before
+
+    # Subsequent orders for delisted instrument are rejected fail-closed
+    asof = base.asof_ts
+    assert asof is not None
+    reject_ev = base.submit_order(
+        _make_order("after-delist", "DEAD", "BUY", 10 * MICRO, created_asof_ts=asof)
+    )
+    assert reject_ev.event_type == "ORDER_REJECTED"
+    assert reject_ev.payload["reason"] == "delisted"
+    assert base.open_orders == ()
+    assert len(base.rejects) == 1
+    assert base.rejects[0].reason == "delisted"
+    _assert_exact_conservation(base)
+
+
+def test_t8_delisting_at_close_of_final_bar_and_no_exit_fees_option() -> None:
+    cost_model = CostModel(
+        cost_model_version="no-delist-fee",
+        commission_per_order_micros=5 * MICRO,
+    )
+    ledger = PortfolioLedger(
+        initial_cash_micros=10_000 * MICRO,
+        cost_model=cost_model,
+        delist_apply_exit_fees=False,
+    )
+    bar0 = _make_bar("FIN", day=0, open_px=40 * MICRO, close_px=40 * MICRO)
+    bar1 = _make_bar("FIN", day=1, open_px=40 * MICRO, close_px=30 * MICRO)
+    ledger.on_bar(bar0)
+    ledger.submit_order(
+        Order(
+            client_order_id="b-fin",
+            signal_id="sig-fin",
+            instrument_id="FIN",
+            side="BUY",
+            qty_units=10 * MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=bar0.bar_ts_close,
+            earliest_fill_bar_ts=bar1.bar_ts_open,
+            horizon_bars=1,  # would emit horizon exit if not delisted at close!
+        )
+    )
+    # Delist at bar1 close -> trades Day 1 open, closes at Day 1 close ($30), no fees
+    delist = DelistingAction(instrument_id="FIN", delist_ts=bar1.bar_ts_close)
+    res1 = ledger.on_bar(bar1, corporate_actions=[delist])
+    assert len(res1.fills) == 2  # entry BUY + delisting SELL
+    assert res1.fills[1].exit_reason == "delisted"
+    assert res1.fills[1].px_micros == 30 * MICRO
+    assert res1.fills[1].total_fee_micros == 0
+    assert ledger.open_orders == ()  # no horizon order created for delisted symbol!
+    assert ledger.fees_total_micros == 5 * MICRO  # entry fee only
+    assert ledger.closed_trades[0].exit_reason == "delisted"
+    _assert_exact_conservation(ledger)
+
+
+def test_t8_unmodelled_corporate_action_forced_exit_and_summary_reporting() -> None:
+    ledger = PortfolioLedger(initial_cash_micros=25_000 * MICRO)
+    bar0 = _make_bar("MRGR", day=0, open_px=80 * MICRO, close_px=80 * MICRO)
+    bar1 = _make_bar("MRGR", day=1, open_px=80 * MICRO, close_px=95 * MICRO)
+
+    ledger.on_bar(bar0)
+    ledger.submit_order(
+        _make_order(
+            "buy-m", "MRGR", "BUY", 20 * MICRO, created_asof_ts=bar0.bar_ts_close
+        )
+    )
+    ledger.on_bar(bar1)
+    ledger.submit_order(
+        _make_order(
+            "pending-m", "MRGR", "BUY", 5 * MICRO, created_asof_ts=bar1.bar_ts_close
+        )
+    )
+
+    merger = UnmodelledCorporateAction(
+        instrument_id="MRGR",
+        effective_ts=bar1.bar_ts_close + DAY_US,
+        action_type="merger",
+        detail="stock-for-stock acquisition into ACQ",
+    )
+    events = ledger.apply_corporate_actions([merger])
+    assert any(e.event_type == "UNMODELLED_CORPORATE_ACTION" for e in events)
+    unmod_ev = next(e for e in events if e.event_type == "UNMODELLED_CORPORATE_ACTION")
+    assert unmod_ev.payload["unmodelled_corporate_action"] is True
+    assert unmod_ev.payload["action_type"] == "merger"
+    assert unmod_ev.payload["effective_exit_px_micros"] == 95 * MICRO
+    assert unmod_ev.payload["closed_qty_units"] == 20 * MICRO
+    assert unmod_ev.payload["cancelled_order_ids"] == ("pending-m",)
+
+    assert "MRGR" not in ledger.positions
+    assert "MRGR" in ledger.delisted_instruments
+    assert len(ledger.closed_trades) == 1
+    assert ledger.closed_trades[0].exit_reason == "delisted"
+    assert ledger.closed_trades[0].realized_pnl_micros == 300 * MICRO  # 20 * ($95-$80)
+
+    summary = ledger.finalize_run()
+    assert summary.unmodelled_corporate_actions == (merger,)
+    assert ledger.unmodelled_corporate_actions == (merger,)
+
+    # Subsequent orders for MRGR rejected fail-closed
+    rej_ev = ledger.submit_order(
+        _make_order(
+            "post-merger",
+            "MRGR",
+            "BUY",
+            1 * MICRO,
+            created_asof_ts=merger.effective_ts + 1,
+        )
+    )
+    assert rej_ev.event_type == "ORDER_REJECTED"
+    assert rej_ev.payload["reason"] == "delisted"
+    _assert_exact_conservation(ledger)
+
+
+# ---------------------------------------------------------------------------
+# P2-2c: T8 Universe Survivorship Check
+# ---------------------------------------------------------------------------
+
+
+def test_t8_validate_universe_survivorship_window_enforcement() -> None:
+    start = BASE_TS
+    under_two_years = start + TWO_YEARS_US
+    over_two_years = start + TWO_YEARS_US + DAY_US
+
+    # <= 2 years with zero delisted symbols passes
+    short_check = validate_universe_survivorship(
+        ["AAPL", "MSFT"],
+        delisted_symbols=[],
+        window_start_ts=start,
+        window_end_ts=under_two_years,
+    )
+    assert isinstance(short_check, UniverseSurvivorshipCheck)
+    assert short_check.requires_delisted is False
+    assert short_check.delisted_symbols == ()
+
+    # > 2 years with zero delisted symbols FAILS CLOSED
+    with pytest.raises(ValueError, match="zero delisted symbols"):
+        validate_universe_survivorship(
+            ["AAPL", "MSFT"],
+            delisted_symbols=[],
+            window_start_ts=start,
+            window_end_ts=over_two_years,
+        )
+
+    # > 2 years WITH delisted symbols in universe passes
+    long_check = validate_universe_survivorship(
+        ["AAPL", "MSFT", "SIVB", "FRC"],
+        delisted_symbols=["SIVB", "FRC"],
+        window_start_ts=start,
+        window_end_ts=over_two_years,
+    )
+    assert long_check.requires_delisted is True
+    assert long_check.total_symbols == 4
+    assert long_check.delisted_symbols == ("FRC", "SIVB")
+
+    # Delisted symbol not in universe fails closed
+    with pytest.raises(ValueError, match="subset of symbols"):
+        validate_universe_survivorship(
+            ["AAPL", "MSFT"],
+            delisted_symbols=["GHOST"],
+            window_start_ts=start,
+            window_end_ts=over_two_years,
+        )
+
+    # Backwards window fails closed
+    with pytest.raises(ValueError, match="window_end_ts"):
+        validate_universe_survivorship(
+            ["AAPL"],
+            delisted_symbols=[],
+            window_start_ts=over_two_years,
+            window_end_ts=start,
+        )
+
+
+# ---------------------------------------------------------------------------
+# P2-2c: Scheduled Corporate Actions, Strict Int-Only & Deep Immutability
+# ---------------------------------------------------------------------------
+
+
+def test_p2_2c_scheduled_corporate_actions_and_deep_payload_immutability() -> None:
+    bar0 = _make_bar("SCHED", day=0, open_px=100 * MICRO, close_px=100 * MICRO)
+    bar1 = _make_bar("SCHED", day=1, open_px=100 * MICRO, close_px=100 * MICRO)
+    bar2 = _make_bar("SCHED", day=2, open_px=50 * MICRO, close_px=50 * MICRO)
+    bar3 = _make_bar("SCHED", day=3, open_px=50 * MICRO, close_px=50 * MICRO)
+
+    split = SplitAction(
+        "SCHED", ex_date_ts=bar2.bar_ts_open, numerator=2, denominator=1
+    )
+    div = DividendAction(
+        "SCHED", ex_date_ts=bar2.bar_ts_open, cash_per_unit_micros=500_000
+    )
+    delist = DelistingAction("SCHED", delist_ts=bar3.bar_ts_open)
+
+    ledger = PortfolioLedger(
+        initial_cash_micros=10_000 * MICRO,
+        corporate_actions=[delist, div, split],  # deliberately unsorted
+    )
+    ledger.on_bar(bar0)
+    ledger.submit_order(
+        _make_order("b1", "SCHED", "BUY", 10 * MICRO, created_asof_ts=bar0.bar_ts_close)
+    )
+    ledger.on_bar(bar1)
+    ledger.on_bar(bar2)
+    # Split (2:1) ran first -> 20 shares, then dividend ($0.50 * 20 = $10)!
+    assert ledger.get_position("SCHED").qty_units == 20 * MICRO
+    assert ledger.dividends_total_micros == 10 * MICRO
+
+    ledger.on_bar(bar3)
+    assert "SCHED" not in ledger.positions
+    assert "SCHED" in ledger.delisted_instruments
+    _assert_exact_conservation(ledger)
+
+    # Verify deep payload immutability on all corporate-action events
+    ca_types = {
+        "CORPORATE_ACTION_SPLIT",
+        "CORPORATE_ACTION_DIVIDEND",
+        "CORPORATE_ACTION_DELISTING",
+    }
+    ca_events = [e for e in ledger.events if e.event_type in ca_types]
+    assert {e.event_type for e in ca_events} == ca_types
+    for ev in ca_events:
+        assert isinstance(ev.payload, MappingProxyType)
+        with pytest.raises(TypeError):
+            ev.payload["tamper"] = 1  # type: ignore[index]
+        for val in ev.payload.values():
+            assert not isinstance(val, (list, dict, set))
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    (1.0, 0.5, Decimal("1"), True, False, _IntSubclass(1), "1"),
+)
+def test_p2_2c_strict_int_rejects_non_builtin_int_on_actions_and_helpers(
+    bad_value: Any,
+) -> None:
+    with pytest.raises(TypeError):
+        SplitAction("A", ex_date_ts=BASE_TS, numerator=bad_value, denominator=1)
+    with pytest.raises(TypeError):
+        SplitAction("A", ex_date_ts=BASE_TS, numerator=2, denominator=bad_value)
+    with pytest.raises(TypeError):
+        SplitAction(
+            "A",
+            ex_date_ts=BASE_TS,
+            numerator=2,
+            denominator=1,
+            cash_in_lieu_px_micros=bad_value,
+        )
+    with pytest.raises(TypeError):
+        SplitAction(
+            "A",
+            ex_date_ts=BASE_TS,
+            numerator=2,
+            denominator=1,
+            min_qty_step_units=bad_value,
+        )
+    with pytest.raises(TypeError):
+        DividendAction("A", ex_date_ts=BASE_TS, cash_per_unit_micros=bad_value)
+    with pytest.raises(TypeError):
+        DividendAction(
+            "A", ex_date_ts=BASE_TS, cash_per_unit_micros=100, pay_date_ts=bad_value
+        )
+    with pytest.raises(TypeError):
+        DelistingAction("A", delist_ts=BASE_TS, delisting_price_micros=bad_value)
+    with pytest.raises(TypeError):
+        DelistingAction("A", delist_ts=BASE_TS, delist_haircut_ppm=bad_value)
+    with pytest.raises(TypeError):
+        UnmodelledCorporateAction(
+            "A", effective_ts=BASE_TS, exit_price_micros=bad_value
+        )
+    with pytest.raises(TypeError):
+        ExecutionConfig(delist_haircut_ppm=bad_value)
+    with pytest.raises(TypeError):
+        validate_universe_survivorship(
+            ["A"],
+            delisted_symbols=[],
+            window_start_ts=bad_value,
+            window_end_ts=BASE_TS + DAY_US,
+        )
+    ledger = PortfolioLedger(initial_cash_micros=1_000)
+    with pytest.raises(TypeError):
+        ledger.delisting_haircut_sensitivity(bad_value)
+
+
+def test_p2_2c_domain_invariants_rejected() -> None:
+    with pytest.raises(ValueError):
+        SplitAction("A", ex_date_ts=BASE_TS, numerator=0, denominator=1)
+    with pytest.raises(ValueError):
+        SplitAction("A", ex_date_ts=BASE_TS, numerator=2, denominator=0)
+    with pytest.raises(ValueError):
+        SplitAction(
+            "A", ex_date_ts=BASE_TS, numerator=2, denominator=1, min_qty_step_units=0
+        )
+    with pytest.raises(ValueError):
+        SplitAction(
+            "A",
+            ex_date_ts=BASE_TS,
+            numerator=2,
+            denominator=1,
+            cash_in_lieu_px_micros=0,
+        )
+    with pytest.raises(ValueError):
+        DividendAction("A", ex_date_ts=BASE_TS, cash_per_unit_micros=0)
+    with pytest.raises(ValueError):
+        DividendAction(
+            "A",
+            ex_date_ts=BASE_TS + 10,
+            cash_per_unit_micros=100,
+            pay_date_ts=BASE_TS + 9,
+        )
+    with pytest.raises(ValueError):
+        DelistingAction("A", delist_ts=BASE_TS, delisting_price_micros=-1)
+    with pytest.raises(ValueError):
+        DelistingAction("A", delist_ts=BASE_TS, delist_haircut_ppm=-1)
+    with pytest.raises(ValueError):
+        DelistingAction("A", delist_ts=BASE_TS, delist_haircut_ppm=MICRO + 1)
+    with pytest.raises(ValueError):
+        ExecutionConfig(dividend_credit_timing="record_date")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        ExecutionConfig(delist_haircut_ppm=MICRO + 1)
+    with pytest.raises(ValueError):
+        UnmodelledCorporateAction("A", effective_ts=BASE_TS, exit_price_micros=-1)
+
+    # Duplicate delisting on already-delisted symbol fails closed
+    ledger = PortfolioLedger(initial_cash_micros=1_000 * MICRO)
+    ledger.apply_corporate_actions([DelistingAction("X", delist_ts=BASE_TS)])
+    with pytest.raises(ValueError, match="already delisted"):
+        ledger.apply_corporate_actions([DelistingAction("X", delist_ts=BASE_TS + 1)])
+    with pytest.raises(ValueError, match="already delisted"):
+        ledger.apply_corporate_actions(
+            [DividendAction("X", ex_date_ts=BASE_TS + 1, cash_per_unit_micros=100)]
+        )
+
+
+# ---------------------------------------------------------------------------
+# P2-2c: T6 Conservation & T7 Determinism with Mixed Corporate Actions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("seed", (3, 19, 77, 20261221))
+def test_p2_2c_seeded_corporate_actions_conservation_and_determinism(
+    seed: int,
+) -> None:
+    def run_once(*, reverse_inputs: bool) -> PortfolioLedger:
+        rng = random.Random(seed)
+        instruments = ["AAA", "BBB", "CCC", "DDD"]
+        alive = set(instruments)
+        cost_model = CostModel(
+            cost_model_version=f"p2-2c-{seed}",
+            commission_per_order_micros=rng.choice((0, 500_000)),
+            commission_bps_ppm=rng.choice((0, 100)),
+            half_spread_bps_ppm=rng.choice((0, 150)),
+            slippage_bps_ppm=rng.choice((0, 100)),
+            reg_fee_bps_ppm=rng.choice((0, 28)),
+        )
+        ledger = PortfolioLedger(
+            initial_cash_micros=200_000 * MICRO,
+            cost_model=cost_model,
+            participation_cap_ppm=rng.choice((None, 250_000)),
+            default_carry_bars=rng.choice((0, 1)),
+            dividend_credit_timing=rng.choice(("ex_date", "pay_date")),
+            delist_haircut_ppm=rng.choice((0, 200_000, 500_000)),
+        )
+        prices = {sym: rng.randint(40, 200) * MICRO for sym in instruments}
+        order_counter = 0
+
+        for day in range(25):
+            day_open_ts = BASE_TS + day * DAY_US
+            actions: list[CorporateAction] = []
+
+            # Occasionally apply splits, dividends, delistings, or unmodelled actions
+            if day >= 2:
+                for sym in sorted(alive):
+                    roll = rng.random()
+                    if roll < 0.08:
+                        num, den = rng.choice(((2, 1), (3, 2), (1, 3), (1, 2)))
+                        prices[sym] = max(
+                            2 * MICRO, round_half_to_even(prices[sym] * den, num)
+                        )
+                        actions.append(
+                            SplitAction(
+                                instrument_id=sym,
+                                ex_date_ts=day_open_ts,
+                                numerator=num,
+                                denominator=den,
+                                min_qty_step_units=rng.choice((1, MICRO)),
+                            )
+                        )
+                    elif roll < 0.20:
+                        pay_ts = day_open_ts + rng.randint(0, 3) * DAY_US
+                        actions.append(
+                            DividendAction(
+                                instrument_id=sym,
+                                ex_date_ts=day_open_ts,
+                                cash_per_unit_micros=rng.randint(100_000, 3 * MICRO),
+                                pay_date_ts=pay_ts,
+                            )
+                        )
+                    elif roll < 0.23 and len(alive) > 1 and day >= 5:
+                        if rng.random() < 0.65:
+                            actions.append(
+                                DelistingAction(
+                                    instrument_id=sym,
+                                    delist_ts=day_open_ts,
+                                )
+                            )
+                        else:
+                            actions.append(
+                                UnmodelledCorporateAction(
+                                    instrument_id=sym,
+                                    effective_ts=day_open_ts,
+                                    action_type=rng.choice(("merger", "spin-off")),
+                                )
+                            )
+                        alive.remove(sym)
+
+            batch: list[MarketBar] = []
+            for sym in sorted(alive):
+                op = max(2 * MICRO, prices[sym] + rng.randint(-8, 8) * MICRO)
+                cl = max(2 * MICRO, op + rng.randint(-8, 8) * MICRO)
+                hi = max(op, cl) + rng.randint(0, 3 * MICRO)
+                lo = max(
+                    1 * MICRO,
+                    min(op, cl)
+                    - rng.randint(0, min(6 * MICRO, min(op, cl) - 1 * MICRO)),
+                )
+                prices[sym] = cl
+                batch.append(
+                    _make_bar(
+                        sym,
+                        day=day,
+                        open_px=op,
+                        high_px=hi,
+                        low_px=lo,
+                        close_px=cl,
+                        volume_units=rng.randint(100, 800) * MICRO,
+                    )
+                )
+
+            if reverse_inputs:
+                batch.reverse()
+                actions.reverse()
+            asof = batch[0].bar_ts_close
+            ledger.process_bars(batch, asof_ts=asof, corporate_actions=actions)
+            _assert_exact_conservation(ledger)
+
+            for sym in sorted(alive):
+                held = ledger.get_position(sym).qty_units
+                if held == 0 and rng.random() < 0.5:
+                    order_counter += 1
+                    ledger.submit_order(
+                        Order(
+                            client_order_id=f"c2c-b-{seed}-{order_counter}",
+                            signal_id=f"sig-{order_counter}",
+                            instrument_id=sym,
+                            side="BUY",
+                            qty_units=rng.randint(2, 30) * MICRO,
+                            order_type="MKT_NEXT_OPEN",
+                            created_asof_ts=asof,
+                            earliest_fill_bar_ts=asof + 1,
+                            stop_micros=max(1 * MICRO, prices[sym] - 10 * MICRO),
+                            horizon_bars=rng.choice((None, 2, 4)),
+                        )
+                    )
+                elif held > 0 and rng.random() < 0.3:
+                    order_counter += 1
+                    ledger.submit_signal_exit(
+                        sym,
+                        asof_ts=asof,
+                        client_order_id=f"c2c-s-{seed}-{order_counter}",
+                        signal_id=f"sig-{order_counter}",
+                        qty_units=held if rng.random() < 0.7 else max(1, held // 2),
+                    )
+
+        summary = ledger.finalize_run()
+        assert summary.dividends_total_micros == ledger.dividends_total_micros
+        assert summary.trades == ledger.closed_trade_count
+        hash_before = ledger.state_hash()
+        _ = ledger.delisting_haircut_sensitivity(400_000)
+        assert ledger.state_hash() == hash_before
+        _assert_exact_conservation(ledger)
+        return ledger
+
+    run_fwd = run_once(reverse_inputs=False)
+    run_rev = run_once(reverse_inputs=True)
+    assert run_fwd.events_hash() == run_rev.events_hash()
+    assert run_fwd.state_hash() == run_rev.state_hash()
+    assert run_fwd.closed_trades == run_rev.closed_trades
+    assert run_fwd.dividends_total_micros == run_rev.dividends_total_micros
+
+
+@settings(max_examples=30, deadline=None)
+@given(
+    initial_cash=st.integers(min_value=20_000 * MICRO, max_value=200_000 * MICRO),
+    timing=st.sampled_from(("ex_date", "pay_date")),
+    haircut_ppm=st.sampled_from((0, 250_000, 500_000, MICRO)),
+    steps=st.lists(
+        st.tuples(
+            st.sampled_from(("A", "B")),
+            st.integers(min_value=10 * MICRO, max_value=150 * MICRO),
+            st.integers(min_value=10 * MICRO, max_value=150 * MICRO),
+            st.sampled_from(
+                ("BUY", "SELL", "SPLIT_2_1", "SPLIT_1_3", "DIV", "DELIST", "NONE")
+            ),
+            st.integers(min_value=1 * MICRO, max_value=20 * MICRO),
+        ),
+        min_size=2,
+        max_size=12,
+    ),
+)
+def test_p2_2c_hypothesis_corporate_actions_conservation_and_replay(
+    initial_cash: int,
+    timing: str,
+    haircut_ppm: int,
+    steps: list[tuple[str, int, int, str, int]],
+) -> None:
+    def run_replay() -> PortfolioLedger:
+        cost_model = CostModel(
+            cost_model_version="hyp-p2-2c",
+            commission_per_order_micros=100_000,
+            half_spread_bps_ppm=100,
+            reg_fee_bps_ppm=20,
+        )
+        ledger = PortfolioLedger(
+            initial_cash_micros=initial_cash,
+            cost_model=cost_model,
+            dividend_credit_timing=timing,  # type: ignore[arg-type]
+            delist_haircut_ppm=haircut_ppm,
+        )
+        delisted: set[str] = set()
+        for idx, (sym, op, cl, kind, qty) in enumerate(steps):
+            day_open = BASE_TS + idx * DAY_US
+            actions: list[CorporateAction] = []
+            if sym not in delisted:
+                if kind == "SPLIT_2_1":
+                    actions.append(SplitAction(sym, day_open, 2, 1))
+                elif kind == "SPLIT_1_3":
+                    actions.append(
+                        SplitAction(sym, day_open, 1, 3, min_qty_step_units=MICRO)
+                    )
+                elif kind == "DIV":
+                    actions.append(
+                        DividendAction(
+                            sym,
+                            day_open,
+                            cash_per_unit_micros=500_000,
+                            pay_date_ts=day_open + DAY_US,
+                        )
+                    )
+                elif kind == "DELIST" and idx >= 1:
+                    actions.append(DelistingAction(sym, day_open))
+                    delisted.add(sym)
+
+            bar = _make_bar(sym, day=idx, open_px=op, close_px=cl)
+            ledger.on_bar(bar, asof_ts=bar.bar_ts_close, corporate_actions=actions)
+            _assert_exact_conservation(ledger)
+
+            if sym not in delisted:
+                if kind == "BUY":
+                    ledger.submit_order(
+                        _make_order(
+                            f"hb-{idx}",
+                            sym,
+                            "BUY",
+                            qty,
+                            created_asof_ts=bar.bar_ts_close,
+                        )
+                    )
+                elif kind == "SELL":
+                    ledger.submit_signal_exit(
+                        sym,
+                        asof_ts=bar.bar_ts_close,
+                        client_order_id=f"hs-{idx}",
+                        signal_id=f"hsig-{idx}",
+                    )
+        ledger.finalize_run()
+        _assert_exact_conservation(ledger)
+        return ledger
+
+    r1 = run_replay()
+    r2 = run_replay()
+    assert r1.events_hash() == r2.events_hash()
+    assert r1.state_hash() == r2.state_hash()

@@ -312,7 +312,7 @@ _APPROVED_SOURCE_HASHES = {
         "7761e84bdbf581be0bd014316bb3fad7def8755985cd1b2afad6659d0b939d38"
     ),
     "src/jev_trading_lab/ledger.py": (
-        "655fcf23da52ad83624e79846fc76a3d71c45337aa7227c651f467791872e81b"
+        "bbaad02f7f0e6805f4d8fe25b64cf2d173ddc7f800da4142129a112d48607780"
     ),
 }
 _ALLOWED_TOOL_CONFIG = {
@@ -372,10 +372,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "ff91932e8ea60b113ab0d40ba38aaa14f986c2e8f4937831d9a7139dfafd92a2"
+    "bc0ba0b519cee295bc4075090b4455669830ad8d5e44886966377ac4da33fbe4"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "e94b77aec6aee4b7a06a2ef218bbc859bd2e19dea1d191c50468c36eac76e321"
+    "97deba0f144069bcf083d14fbbf96c2e975a5a840a2613966e9f682d49aaea70"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",
