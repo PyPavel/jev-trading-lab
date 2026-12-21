@@ -4,6 +4,8 @@
 # mlflow, and databases trader (owned by trader_owner) and mlflow (owned by mlflow).
 # It deliberately contains NO GRANT/REVOKE/ALTER DEFAULT PRIVILEGES on trader objects:
 # every trader grant lives in the migrations (PR #5), the single source of truth.
+# grafana_ro and the CONNECT lockdowns live in deploy/postgres/db-roles.sh, which
+# compose runs on every up (this init script does not see existing volumes).
 # Passwords are read from Compose secret files (copied to /run/pg-secrets by the
 # postgres entrypoint) and passed to psql via \getenv, so they are never on a
 # command line, in this file, or echoed. Statement logging is disabled for the
@@ -18,7 +20,7 @@ read_secret() {
     echo "init: secret file is missing or unreadable" >&2
     exit 1
   fi
-  IFS= read -r value <"$path" || true
+  value="$(tr -d '\r\n' <"$path")"
   if [ -z "$value" ]; then
     echo "init: secret file is empty" >&2
     exit 1

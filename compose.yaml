@@ -1,4 +1,6 @@
 # P1 docker compose skeleton: postgres, mlflow, prometheus, grafana, trader.
+# db-roles ensures grafana_ro on every up. mlflow-grants grants it read-only
+# on the mlflow tables.
 # Passwords come from Compose secret files (gitignored; see .env.example and
 # docs/compose.md), never from environment variables. Required values use the
 # ${VAR:?} form, so a missing or empty value fails closed at
@@ -41,6 +43,30 @@ services:
       retries: 20
       start_period: 20s
 
+  # One-shot: create grafana_ro if missing, set its SCRAM-SHA-256 password from
+  # the secret file (rotation without a new volume), enforce read-only defaults
+  # and statement_timeout, and lock CONNECT on databases trader and mlflow.
+  # Runs on every `docker compose up` after postgres is healthy. Exits 0.
+  db-roles:
+    <<: *hardening
+    image: postgres:16.11-bookworm@sha256:a2420e9555e2224583fe84d0bb3f0b967e69354ae3a0be55a9c14e251388c4eb
+    restart: "no"
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGDATABASE: postgres
+      PGSSLMODE: disable
+    secrets:
+      - postgres_password
+      - grafana_ro_password
+    volumes:
+      - ./deploy/postgres/db-roles.sh:/db-roles.sh:ro
+    entrypoint: ["bash", "/db-roles.sh"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   mlflow:
     <<: *hardening
     build:
@@ -73,6 +99,31 @@ services:
       timeout: 5s
       retries: 12
       start_period: 30s
+
+  # One-shot: after MLflow has created its tables and db-roles has created
+  # grafana_ro, grant grafana_ro SELECT on runs, metrics, and params. Exits 0.
+  # No ALTER DEFAULT PRIVILEGES; the next `docker compose up` runs it again.
+  # Grafana waits until it has exited 0.
+  mlflow-grants:
+    <<: *hardening
+    image: postgres:16.11-bookworm@sha256:a2420e9555e2224583fe84d0bb3f0b967e69354ae3a0be55a9c14e251388c4eb
+    restart: "no"
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: mlflow
+      PGDATABASE: mlflow
+      PGSSLMODE: disable
+    secrets:
+      - mlflow_db_password
+    volumes:
+      - ./deploy/postgres/mlflow-grants.sh:/mlflow-grants.sh:ro
+    entrypoint: ["bash", "/mlflow-grants.sh"]
+    depends_on:
+      mlflow:
+        condition: service_healthy
+      db-roles:
+        condition: service_completed_successfully
 
   trader:
     <<: *hardening
@@ -152,6 +203,7 @@ services:
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
     secrets:
       - grafana_admin_password
+      - grafana_ro_password
     volumes:
       - grafana-data:/var/lib/grafana
       - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
@@ -162,6 +214,8 @@ services:
     depends_on:
       prometheus:
         condition: service_healthy
+      mlflow-grants:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/api/health"]
       interval: 10s
@@ -178,6 +232,8 @@ secrets:
     file: ${SECRETS_DIR:-./secrets}/trader_app_password
   mlflow_db_password:
     file: ${SECRETS_DIR:-./secrets}/mlflow_db_password
+  grafana_ro_password:
+    file: ${SECRETS_DIR:-./secrets}/grafana_ro_password
   grafana_admin_password:
     file: ${SECRETS_DIR:-./secrets}/grafana_admin_password
 
