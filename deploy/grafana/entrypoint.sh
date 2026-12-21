@@ -23,6 +23,7 @@ copy_secret() {
     exit 1
   fi
   umask 077
+  rm -f "$dest"
   printf '%s' "$pw" >"$dest"
   chown 472:0 "$dest"
   chmod 400 "$dest"
