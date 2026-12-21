@@ -183,6 +183,9 @@ EXPECTED_SOURCE_HASHES = {
     "src/jev_trading_lab/smoke_backtest.py": (
         "7761e84bdbf581be0bd014316bb3fad7def8755985cd1b2afad6659d0b939d38"
     ),
+    "src/jev_trading_lab/ledger.py": (
+        "97407d4e9a9e99002f87a017bdb101049df74ea0aa8f990a95940a1b90e42526"
+    ),
 }
 EXPECTED_PROJECT = {
     "name": "jev-trading-lab",
