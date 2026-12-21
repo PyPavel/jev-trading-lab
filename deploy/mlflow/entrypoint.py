@@ -23,10 +23,7 @@ def _read_secret(path: Path) -> str:
     except OSError:
         sys.stderr.write("mlflow: password secret is missing or unreadable\n")
         raise SystemExit(1) from None
-    if raw.endswith(b"\r\n"):
-        raw = raw[:-2]
-    elif raw.endswith(b"\n") or raw.endswith(b"\r"):
-        raw = raw[:-1]
+    raw = raw.replace(b"\r", b"").replace(b"\n", b"")
     if not raw:
         sys.stderr.write("mlflow: password secret is empty\n")
         raise SystemExit(1)

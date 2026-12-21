@@ -15,6 +15,12 @@ if [ ! -r "$src" ]; then
   exit 1
 fi
 
+pw="$(tr -d '\r\n' <"$src")"
+if [ -z "$pw" ]; then
+  echo "grafana: secret ${src} is empty" >&2
+  exit 1
+fi
+
 mkdir -p "$dest_dir"
 chmod 700 "$dest_dir"
 umask 077

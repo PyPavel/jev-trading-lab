@@ -47,8 +47,9 @@ Postgres is initialized with `scram-sha-256` for both local (Unix socket) and ho
 
 - `POSTGRES_HOST_AUTH_METHOD: scram-sha-256`
 - `POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=scram-sha-256`
+- mounted read-only `deploy/postgres/pg_hba.conf` at `/etc/postgresql/pg_hba.conf`, selected with `hba_file=/etc/postgresql/pg_hba.conf`
 
-`pg_hba.conf` therefore contains no `trust` lines. `psql -U postgres` without a password is rejected on the socket and on `127.0.0.1`. Healthchecks stay credential-free: `pg_isready` never sends a password. Role passwords created by the init script use `password_encryption = scram-sha-256`.
+`POSTGRES_HOST_AUTH_METHOD` applies only on a fresh `initdb`. The mounted `hba_file` is what the running server uses, including after an upgrade of an existing volume, so leftover `trust` rules in `$PGDATA/pg_hba.conf` are not active. The active file contains no `trust` lines. `psql -U postgres` without a password is rejected on the socket and on `127.0.0.1`. Healthchecks stay credential-free: `pg_isready` never sends a password. Role passwords created by the init script use `password_encryption = scram-sha-256`. Empty secret files fail closed at container start.
 
 The official Postgres image reads the superuser password from `POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password`. Init scripts read the role passwords from files (via `\getenv` after loading those files) with statement logging disabled.
 
@@ -138,7 +139,7 @@ The init script only **creates** roles and databases. It runs no `GRANT`/`REVOKE
 5. the Prometheus target `trader` is up;
 6. Grafana's provisioned datasource reports health `OK` (no dashboard panels are provisioned yet);
 7. no password value appears in `docker compose logs`;
-8. `pg_hba.conf` contains no `trust` lines, and unauthenticated `psql -U postgres` is rejected on the local socket and on `127.0.0.1`;
+8. `SHOW hba_file` is `/etc/postgresql/pg_hba.conf`, that file contains no `trust` lines, and unauthenticated `psql -U postgres` is rejected on the local socket and on `127.0.0.1`;
 9. no password value appears in `docker compose config` or in container environment from `docker inspect`;
 10. the running trader image tag equals `${TRADER_IMAGE_TAG}`.
 

@@ -219,11 +219,20 @@ if grep -qF -f <(printf '%s\n' \
   bad "a password value appears in compose logs"; else ok "no password values in compose logs"; fi
 
 # 8. Postgres authentication is scram-sha-256; unauthenticated local logins fail
-hba="$(docker compose exec -T postgres cat /var/lib/postgresql/data/pg_hba.conf)"
+hba_file="$(docker compose exec -T postgres sh -c '
+  pwfile=/run/pg-secrets/postgres_password
+  PGPASSWORD="$(tr -d "\r\n" < "$pwfile")"
+  export PGPASSWORD
+  exec psql -X -q -tA -h 127.0.0.1 -U postgres -d postgres -c "SHOW hba_file"
+')"
+if [ "$hba_file" = "/etc/postgresql/pg_hba.conf" ]; then
+  ok "SHOW hba_file is /etc/postgresql/pg_hba.conf"
+else bad "SHOW hba_file is '${hba_file}', expected /etc/postgresql/pg_hba.conf"; fi
+hba="$(docker compose exec -T postgres cat /etc/postgresql/pg_hba.conf)"
 trust_lines="$(grep -E '^[[:space:]]*[^#[:space:]].*[[:space:]]trust([[:space:]]|$)' <<<"$hba" || true)"
 if [ -z "$trust_lines" ]; then
-  ok "pg_hba.conf has no trust authentication lines"
-else bad "pg_hba.conf still contains trust authentication"; fi
+  ok "active hba_file has no trust authentication lines"
+else bad "active hba_file still contains trust authentication"; fi
 
 if docker compose exec -T -e PGPASSWORD= postgres \
      psql -X -U postgres -d postgres -c 'SELECT 1' >/dev/null 2>&1; then
@@ -236,7 +245,8 @@ if docker compose exec -T -e PGPASSWORD= postgres \
 else ok "unauthenticated TCP login as postgres on 127.0.0.1 is rejected"; fi
 
 # 9. passwords are absent from compose config and container inspect Env
-config_out="$(docker compose config 2>/dev/null || true)"
+config_status=0
+config_out="$(docker compose config 2>/dev/null)" || config_status=$?
 inspect_env=""
 while IFS= read -r cid; do
   [ -n "$cid" ] || continue
@@ -245,7 +255,9 @@ done < <(docker compose ps -q)
 secret_blob="$(printf '%s\n' \
   "$POSTGRES_SUPERUSER_PASSWORD" "$TRADER_OWNER_PASSWORD" "$TRADER_APP_PASSWORD" \
   "$MLFLOW_DB_PASSWORD" "$GRAFANA_ADMIN_PASSWORD")"
-if grep -qF -f <(printf '%s\n' "$secret_blob") <<<"$config_out"; then
+if [ "$config_status" -ne 0 ] || [ -z "$config_out" ]; then
+  bad "docker compose config failed or produced empty output"
+elif grep -qF -f <(printf '%s\n' "$secret_blob") <<<"$config_out"; then
   bad "a password value appears in docker compose config"
 else ok "no password values in docker compose config"; fi
 if grep -qF -f <(printf '%s\n' "$secret_blob") <<<"$inspect_env"; then

@@ -4,19 +4,27 @@
 # Postgres entrypoint. Secret values are never printed.
 set -euo pipefail
 
+require_secret() {
+  local src="$1"
+  local pw=""
+  if [ ! -r "$src" ]; then
+    echo "postgres: secret ${src} is missing or unreadable" >&2
+    exit 1
+  fi
+  pw="$(tr -d '\r\n' <"$src")"
+  if [ -z "$pw" ]; then
+    echo "postgres: secret ${src} is empty" >&2
+    exit 1
+  fi
+}
+
 if [ "$(id -u)" = "0" ]; then
   install -d -m 700 -o postgres -g postgres /run/pg-secrets
-  for name in trader_owner_password trader_app_password mlflow_db_password; do
+  for name in postgres_password trader_owner_password trader_app_password mlflow_db_password; do
     src="/run/secrets/${name}"
     dest="/run/pg-secrets/${name}"
-    if [ ! -r "$src" ]; then
-      echo "postgres: secret ${name} is missing or unreadable" >&2
-      exit 1
-    fi
-    umask 077
-    cat "$src" >"$dest"
-    chown postgres:postgres "$dest"
-    chmod 400 "$dest"
+    require_secret "$src"
+    install -m 400 -o postgres -g postgres "$src" "$dest"
   done
   exec docker-entrypoint.sh "$@"
 fi
