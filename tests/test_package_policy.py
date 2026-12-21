@@ -311,6 +311,9 @@ _APPROVED_SOURCE_HASHES = {
     "src/jev_trading_lab/smoke_backtest.py": (
         "7761e84bdbf581be0bd014316bb3fad7def8755985cd1b2afad6659d0b939d38"
     ),
+    "src/jev_trading_lab/ledger.py": (
+        "97407d4e9a9e99002f87a017bdb101049df74ea0aa8f990a95940a1b90e42526"
+    ),
 }
 _ALLOWED_TOOL_CONFIG = {
     "hatch": {
@@ -369,10 +372,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "a93ed226ca44ede7d24aaca08f96263248b83e9a07dfac805b32585cd177864d"
+    "8d8b0a3dce2f1eae046ed2415720e42e498b678e8204f39dd232b7f2a8a4c36f"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "93cdac3a7711d4ba7f9b9e2c2f4f68aba79032fa2158ec1d2d9c860bfb92b5f3"
+    "1a9e89beaa3925ce10bb0965198da9946c6613eb39aec54706e67dcc7bb3867e"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",
@@ -1729,6 +1732,7 @@ def test_built_artifacts_exclude_repository_and_host_junk(tmp_path: Path) -> Non
         "jev_trading_lab/metrics.py",
         "jev_trading_lab/exporter.py",
         "jev_trading_lab/gate_report.py",
+        "jev_trading_lab/ledger.py",
         "jev_trading_lab/mlflow_params.py",
         "jev_trading_lab/smoke_backtest.py",
         "jev_trading_lab/trial_registry.py",
