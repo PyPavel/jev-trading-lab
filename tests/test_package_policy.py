@@ -149,6 +149,7 @@ _APPROVED_SOURCE_DIRS = frozenset(
         "src/jev_trading_lab",
         "src/jev_trading_lab/artifacts",
         "src/jev_trading_lab/core",
+        "src/jev_trading_lab/eval",
         "src/jev_trading_lab/persistence",
         "src/jev_trading_lab/persistence/schema",
         "src/jev_trading_lab/polymarket",
@@ -196,6 +197,18 @@ _APPROVED_SOURCE_HASHES = {
     ),
     "src/jev_trading_lab/core/values.py": (
         "806e4d4681da763cd78efa8b636ad51be74f61b425c9ad833b44781d43b10087"
+    ),
+    "src/jev_trading_lab/eval/__init__.py": (
+        "4ad7e3db972fdf27b78dbdfc49cbd118760105f2e375425ca7bba2ee189fe82c"
+    ),
+    "src/jev_trading_lab/eval/baselines.py": (
+        "22e357116b61466a8462aadebd136dc3a56cd25506c8de7c6556e52f7660fabc"
+    ),
+    "src/jev_trading_lab/eval/pit_gateway.py": (
+        "c9a380da30407cbdbc3b15245f995577258032652633982f74da9555b67377c8"
+    ),
+    "src/jev_trading_lab/eval/walk_forward.py": (
+        "e29fbd99101e6dcf59c845b6113fe2767365f9330a2dc76206c2c1e7de308d61"
     ),
     "src/jev_trading_lab/persistence/__init__.py": (
         "be5cdea878ba9575ad6a83bc43819e3c1cbaecdf8ad351b2d8374f94b6c496e9"
@@ -372,10 +385,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "9c7a5080f1455c3d416a19d1cb3790ef9127f0e3378b7af2bd519dbbf2720a8e"
+    "43ab66300566a939b96942fa7ab4a9982685b7db41eea865cc168ad66b9de7a5"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "9652000150fa6b1d2bc4d6057e76ccda4695ef6a124fc664af782397aaf41ad4"
+    "7fda18ea3976662275662896565a4d5fb5630cc0e71070dc8c7987de923c8655"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",
@@ -1697,6 +1710,10 @@ def test_built_artifacts_exclude_repository_and_host_junk(tmp_path: Path) -> Non
         "jev_trading_lab/core/run_window.py",
         "jev_trading_lab/core/time.py",
         "jev_trading_lab/core/values.py",
+        "jev_trading_lab/eval/__init__.py",
+        "jev_trading_lab/eval/baselines.py",
+        "jev_trading_lab/eval/pit_gateway.py",
+        "jev_trading_lab/eval/walk_forward.py",
         "jev_trading_lab/persistence/__init__.py",
         "jev_trading_lab/persistence/blobs.py",
         "jev_trading_lab/persistence/core_repo.py",

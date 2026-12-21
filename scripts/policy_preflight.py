@@ -21,6 +21,7 @@ EXPECTED_SOURCE_DIRS = frozenset(
         "src/jev_trading_lab",
         "src/jev_trading_lab/artifacts",
         "src/jev_trading_lab/core",
+        "src/jev_trading_lab/eval",
         "src/jev_trading_lab/persistence",
         "src/jev_trading_lab/persistence/schema",
         "src/jev_trading_lab/polymarket",
@@ -68,6 +69,18 @@ EXPECTED_SOURCE_HASHES = {
     ),
     "src/jev_trading_lab/core/values.py": (
         "806e4d4681da763cd78efa8b636ad51be74f61b425c9ad833b44781d43b10087"
+    ),
+    "src/jev_trading_lab/eval/__init__.py": (
+        "4ad7e3db972fdf27b78dbdfc49cbd118760105f2e375425ca7bba2ee189fe82c"
+    ),
+    "src/jev_trading_lab/eval/baselines.py": (
+        "22e357116b61466a8462aadebd136dc3a56cd25506c8de7c6556e52f7660fabc"
+    ),
+    "src/jev_trading_lab/eval/pit_gateway.py": (
+        "c9a380da30407cbdbc3b15245f995577258032652633982f74da9555b67377c8"
+    ),
+    "src/jev_trading_lab/eval/walk_forward.py": (
+        "e29fbd99101e6dcf59c845b6113fe2767365f9330a2dc76206c2c1e7de308d61"
     ),
     "src/jev_trading_lab/persistence/__init__.py": (
         "be5cdea878ba9575ad6a83bc43819e3c1cbaecdf8ad351b2d8374f94b6c496e9"
