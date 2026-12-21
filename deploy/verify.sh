@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Verifies a running compose stack. Reads .env (never prints secret values).
+# Verifies a running compose stack. Reads .env and the local secrets directory
+# (never prints secret values).
 # Usage: deploy/verify.sh   (from the repo root, after "docker compose up -d")
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -7,6 +8,41 @@ set -a; . ./.env; set +a
 fail=0
 ok()  { echo "PASS  $1"; }
 bad() { echo "FAIL  $1"; fail=1; }
+
+secrets_dir="${SECRETS_DIR:-./secrets}"
+
+read_secret() { # read_secret <file>  -> prints the password with \r/\n stripped
+  local path="$1" value=""
+  if [ ! -r "$path" ]; then
+    echo "verify: secret file is missing or unreadable" >&2
+    return 1
+  fi
+  value="$(tr -d '\r\n' <"$path")"
+  if [ -z "$value" ]; then
+    echo "verify: secret file is empty" >&2
+    return 1
+  fi
+  printf '%s' "$value"
+}
+
+POSTGRES_SUPERUSER_PASSWORD="$(read_secret "$secrets_dir/postgres_password")" || exit 1
+TRADER_OWNER_PASSWORD="$(read_secret "$secrets_dir/trader_owner_password")" || exit 1
+TRADER_APP_PASSWORD="$(read_secret "$secrets_dir/trader_app_password")" || exit 1
+MLFLOW_DB_PASSWORD="$(read_secret "$secrets_dir/mlflow_db_password")" || exit 1
+GRAFANA_RO_PASSWORD="$(read_secret "$secrets_dir/grafana_ro_password")" || exit 1
+GRAFANA_ADMIN_PASSWORD="$(read_secret "$secrets_dir/grafana_admin_password")" || exit 1
+export POSTGRES_SUPERUSER_PASSWORD TRADER_OWNER_PASSWORD TRADER_APP_PASSWORD
+export MLFLOW_DB_PASSWORD GRAFANA_RO_PASSWORD GRAFANA_ADMIN_PASSWORD
+
+secret_name_for_role() {
+  case "$1" in
+    postgres) printf '%s' postgres_password ;;
+    trader_owner) printf '%s' trader_owner_password ;;
+    trader_app) printf '%s' trader_app_password ;;
+    mlflow) printf '%s' mlflow_db_password ;;
+    *) return 1 ;;
+  esac
+}
 
 # 1. every long-running service healthy. db-roles and mlflow-grants are one-shots
 #    (exit 0) and are not part of this health list (`ps` without -a omits them).
@@ -30,48 +66,72 @@ oneshot_ok mlflow-grants
 #    migrations; CONNECT on the database is separate), so the app role has no
 #    implicit privilege on an owner-created table. This is NOT a check of
 #    trial_registry; step 3 does that after migrate.sh.
-pg() { # pg <role> <password> <sql>  -> prints psql output (errors included)
-  PGPASSWORD="$2" docker compose exec -T -e PGPASSWORD postgres \
-    psql -X -h 127.0.0.1 -U "$1" -d trader -v ON_ERROR_STOP=0 -c "$3" 2>&1
+pg() { # pg <role> <sql>  -> prints psql output (errors included) on db trader
+  local role="$1" sql="$2" secret
+  secret="$(secret_name_for_role "$role")"
+  docker compose exec -T postgres sh -c '
+    role="$1"; secret="$2"; sql="$3"
+    pwfile="/run/pg-secrets/$secret"
+    PGPASSWORD="$(tr -d "\r\n" < "$pwfile")"
+    export PGPASSWORD
+    exec psql -X -h 127.0.0.1 -U "$role" -d trader -v ON_ERROR_STOP=0 -c "$sql"
+  ' sh "$role" "$secret" "$sql" 2>&1
 }
-pgdb() { # pgdb <role> <password> <database> <sql>
+pgdb_secret() { # pgdb_secret <role> <database> <sql>
+  local role="$1" db="$2" sql="$3" secret
+  secret="$(secret_name_for_role "$role")"
+  docker compose exec -T postgres sh -c '
+    role="$1"; secret="$2"; db="$3"; sql="$4"
+    pwfile="/run/pg-secrets/$secret"
+    PGPASSWORD="$(tr -d "\r\n" < "$pwfile")"
+    export PGPASSWORD
+    exec psql -X -h 127.0.0.1 -U "$role" -d "$db" -v ON_ERROR_STOP=0 -c "$sql"
+  ' sh "$role" "$secret" "$db" "$sql" 2>&1
+}
+pgdb_pw() { # pgdb_pw <role> <password> <database> <sql>
   PGPASSWORD="$2" docker compose exec -T -e PGPASSWORD postgres \
     psql -X -h 127.0.0.1 -U "$1" -d "$3" -v ON_ERROR_STOP=0 -c "$4" 2>&1
 }
-pgq() { # pgq <role> <password> <sql>  -> bare value, fails loudly on error
-  PGPASSWORD="$2" docker compose exec -T -e PGPASSWORD postgres \
-    psql -X -q -tA -h 127.0.0.1 -U "$1" -d trader -v ON_ERROR_STOP=1 -c "$3"
+pgq() { # pgq <role> <sql>  -> bare value, fails loudly on error
+  local role="$1" sql="$2" secret
+  secret="$(secret_name_for_role "$role")"
+  docker compose exec -T postgres sh -c '
+    role="$1"; secret="$2"; sql="$3"
+    pwfile="/run/pg-secrets/$secret"
+    PGPASSWORD="$(tr -d "\r\n" < "$pwfile")"
+    export PGPASSWORD
+    exec psql -X -q -tA -h 127.0.0.1 -U "$role" -d trader -v ON_ERROR_STOP=1 -c "$sql"
+  ' sh "$role" "$secret" "$sql"
 }
-pg trader_owner "$TRADER_OWNER_PASSWORD" "DROP TABLE IF EXISTS compose_probe" >/dev/null
-pg trader_owner "$TRADER_OWNER_PASSWORD" "CREATE TABLE compose_probe(id int primary key, v text)" >/dev/null
-pg trader_owner "$TRADER_OWNER_PASSWORD" "INSERT INTO compose_probe VALUES (1,'x')" >/dev/null
+pg trader_owner "DROP TABLE IF EXISTS compose_probe" >/dev/null
+pg trader_owner "CREATE TABLE compose_probe(id int primary key, v text)" >/dev/null
+pg trader_owner "INSERT INTO compose_probe VALUES (1,'x')" >/dev/null
 for stmt in "INSERT INTO compose_probe VALUES (2,'y')" \
             "UPDATE compose_probe SET v='z'" \
             "DELETE FROM compose_probe" \
             "TRUNCATE compose_probe" \
             "CREATE TABLE app_made(i int)"; do
-  out="$(pg trader_app "$TRADER_APP_PASSWORD" "$stmt")"
+  out="$(pg trader_app "$stmt")"
   if grep -q 'permission denied' <<<"$out"; then
     ok "baseline (probe table, no grants): trader_app denied (permission denied): $stmt"
   else bad "baseline: trader_app NOT denied: $stmt"; fi
 done
-pg trader_owner "$TRADER_OWNER_PASSWORD" "DROP TABLE compose_probe" >/dev/null
+pg trader_owner "DROP TABLE compose_probe" >/dev/null
 
 # 3. REAL trial_registry grants. Apply the migrations as trader_owner, then check
 #    what trader_app can and cannot do on the real tables and functions.
 if deploy/migrate.sh; then ok "migrations applied (deploy/migrate.sh)"
 else bad "deploy/migrate.sh failed"; fi
 
-deny() { # deny <role> <password> <regex> <label> <sql>
+deny() { # deny <role> <regex> <label> <sql>
   # Wrapped in BEGIN/ROLLBACK so a missing guard can never change the registry.
   local out
-  out="$(pg "$1" "$2" "BEGIN; $5; ROLLBACK")"
-  if grep -Eq "$3" <<<"$out"; then ok "$4"
-  else bad "$4 (got: $(head -c 160 <<<"$out" | tr '\n' ' '))"; fi
+  out="$(pg "$1" "BEGIN; $4; ROLLBACK")"
+  if grep -Eq "$2" <<<"$out"; then ok "$3"
+  else bad "$3 (got: $(head -c 160 <<<"$out" | tr '\n' ' '))"; fi
 }
-app_pw="$TRADER_APP_PASSWORD"; own_pw="$TRADER_OWNER_PASSWORD"
-n0="$(pgq trader_app "$app_pw" "SELECT count(*) FROM trial_registry" || true)"
-e0="$(pgq trader_app "$app_pw" "SELECT count(*) FROM trial_registry_event" || true)"
+n0="$(pgq trader_app "SELECT count(*) FROM trial_registry" || true)"
+e0="$(pgq trader_app "SELECT count(*) FROM trial_registry_event" || true)"
 if [[ "$n0" =~ ^[0-9]+$ && "$e0" =~ ^[0-9]+$ ]]; then
   ok "trader_app can SELECT trial_registry ($n0 rows) and trial_registry_event ($e0 rows)"
 else bad "trader_app cannot read the registry tables"; n0=0; e0=0; fi
@@ -79,35 +139,35 @@ else bad "trader_app cannot read the registry tables"; n0=0; e0=0; fi
 for t in trial_registry trial_registry_event; do
   for stmt in "INSERT INTO $t DEFAULT VALUES" "UPDATE $t SET row_hash = row_hash" \
               "DELETE FROM $t" "TRUNCATE $t"; do
-    deny trader_app "$app_pw" "permission denied for table $t" \
+    deny trader_app "permission denied for table $t" \
       "trader_app denied (permission denied) on $t: ${stmt%% *}" "$stmt"
   done
-  deny trader_app "$app_pw" "must be owner of table $t" \
+  deny trader_app "must be owner of table $t" \
     "trader_app denied (must be owner) on $t: DROP TABLE" "DROP TABLE $t"
-  deny trader_app "$app_pw" "must be owner of table $t" \
+  deny trader_app "must be owner of table $t" \
     "trader_app denied (must be owner) on $t: ALTER TABLE ... DISABLE TRIGGER ALL" \
     "ALTER TABLE $t DISABLE TRIGGER ALL"
 done
-deny trader_app "$app_pw" "permission denied for sequence trial_registry_trial_id_seq" \
+deny trader_app "permission denied for sequence trial_registry_trial_id_seq" \
   "trader_app denied (permission denied): nextval trial_registry_trial_id_seq" \
   "SELECT nextval('trial_registry_trial_id_seq')"
-deny trader_app "$app_pw" "permission denied for sequence trial_registry_event_event_id_seq" \
+deny trader_app "permission denied for sequence trial_registry_event_event_id_seq" \
   "trader_app denied (permission denied): nextval trial_registry_event_event_id_seq" \
   "SELECT nextval('trial_registry_event_event_id_seq')"
-deny trader_app "$app_pw" "permission denied for function trial_registry_hash" \
+deny trader_app "permission denied for function trial_registry_hash" \
   "trader_app denied (permission denied): trial_registry_hash()" \
   "SELECT public.trial_registry_hash('x', '1')"
-deny trader_app "$app_pw" "permission denied for function trial_registry_json_string" \
+deny trader_app "permission denied for function trial_registry_json_string" \
   "trader_app denied (permission denied): trial_registry_json_string()" \
   "SELECT public.trial_registry_json_string('x')"
-deny trader_app "$app_pw" "permission denied for schema public" \
+deny trader_app "permission denied for schema public" \
   "trader_app denied (permission denied): CREATE TABLE in public" \
   "CREATE TABLE public.app_made(i int)"
-deny trader_app "$app_pw" "must be owner of function trial_registry_append" \
+deny trader_app "must be owner of function trial_registry_append" \
   "trader_app denied (must be owner): DROP FUNCTION trial_registry_append" \
   "DROP FUNCTION trial_registry_append(text,text,text,text,text,text,text,text,text,text,text,text,bigint,date,date,text)"
-n1="$(pgq trader_app "$app_pw" "SELECT count(*) FROM trial_registry" || true)"
-e1="$(pgq trader_app "$app_pw" "SELECT count(*) FROM trial_registry_event" || true)"
+n1="$(pgq trader_app "SELECT count(*) FROM trial_registry" || true)"
+e1="$(pgq trader_app "SELECT count(*) FROM trial_registry_event" || true)"
 if [ "$n1" = "$n0" ] && [ "$e1" = "$e0" ]; then
   ok "row counts unchanged by every denied statement ($n1 trials, $e1 events)"
 else bad "row counts changed during denied statements ($n0/$e0 -> $n1/$e1)"; fi
@@ -118,10 +178,21 @@ shim="$(mktemp -d)"; trap 'rm -rf "$shim"' EXIT
 cat >"$shim/psql" <<'SH'
 #!/bin/sh
 # Stand-in for PsqlSession: run psql in the compose postgres container.
-# $1 is the (ignored) DSN; role and password come from the environment.
+# $1 is the (ignored) DSN; role comes from TRIAL_PSQL_USER. The password is
+# read inside the container from the Compose secret copy.
 shift
-exec docker compose exec -T -e PGPASSWORD postgres \
-  psql -X -h 127.0.0.1 -U "$TRIAL_PSQL_USER" -d trader "$@"
+case "${TRIAL_PSQL_USER}" in
+  trader_app) secret=trader_app_password ;;
+  trader_owner) secret=trader_owner_password ;;
+  *) echo "verify: unexpected psql role" >&2; exit 1 ;;
+esac
+exec docker compose exec -T -e TRIAL_PSQL_USER postgres sh -c '
+  secret="$1"; shift
+  pwfile="/run/pg-secrets/$secret"
+  PGPASSWORD="$(tr -d "\r\n" < "$pwfile")"
+  export PGPASSWORD
+  exec psql -X -h 127.0.0.1 -U "$TRIAL_PSQL_USER" -d trader "$@"
+' sh "$secret" "$@"
 SH
 chmod +x "$shim/psql"
 if command -v uv >/dev/null 2>&1; then
@@ -140,11 +211,11 @@ fi
 # because a foreign key would otherwise reject the TRUNCATE before the trigger runs.
 for stmt in "UPDATE trial_registry SET seed = seed" "DELETE FROM trial_registry" \
             "TRUNCATE trial_registry, trial_registry_event"; do
-  deny trader_owner "$own_pw" "trial_registry (UPDATE|DELETE|TRUNCATE) is rejected" \
+  deny trader_owner "trial_registry (UPDATE|DELETE|TRUNCATE) is rejected" \
     "trader_owner blocked by the reject trigger: ${stmt%% *}" "$stmt"
 done
-n2="$(pgq trader_app "$app_pw" "SELECT count(*) FROM trial_registry" || true)"
-e2="$(pgq trader_app "$app_pw" "SELECT count(*) FROM trial_registry_event" || true)"
+n2="$(pgq trader_app "SELECT count(*) FROM trial_registry" || true)"
+e2="$(pgq trader_app "SELECT count(*) FROM trial_registry_event" || true)"
 if [ "$n2" = "$((n0 + 2))" ] && [ "$e2" = "$((e0 + 2))" ]; then
   ok "row counts are monotonic: $n0 -> $n2 trials, $e0 -> $e2 events (+2 each, no loss)"
 else bad "row counts not as expected: trials $n0 -> $n2, events $e0 -> $e2"; fi
@@ -161,7 +232,7 @@ targets="$(curl -fsS "http://127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}/api/v1/targ
 if grep -q '"job":"trader".*"health":"up"' <<<"$targets"; then
   ok "prometheus target trader is up"; else bad "prometheus target trader not up"; fi
 
-# 6. Grafana provisioned datasource works (password via stdin config, not argv)
+# 6. Grafana provisioned datasources and grafana_ro Postgres checks
 gf="http://127.0.0.1:${GRAFANA_HOST_PORT:-3000}"
 resp="$(printf 'user = "%s:%s"\n' "${GRAFANA_ADMIN_USER:-admin}" "$GRAFANA_ADMIN_PASSWORD" \
   | curl -fsS -K - "$gf/api/datasources/uid/prometheus/health" || true)"
@@ -181,7 +252,7 @@ if panel_out="$(PGPASSWORD="$GRAFANA_RO_PASSWORD" docker compose exec -T -e PGPA
 else
   bad "grafana_ro panel query failed (got: $(printf '%s' "$panel_out" | head -c 200 | tr '\n' ' '))"
 fi
-ro="$(pgdb grafana_ro "$GRAFANA_RO_PASSWORD" mlflow "BEGIN; INSERT INTO runs DEFAULT VALUES; ROLLBACK")"
+ro="$(pgdb_pw grafana_ro "$GRAFANA_RO_PASSWORD" mlflow "BEGIN; INSERT INTO runs DEFAULT VALUES; ROLLBACK")"
 if grep -q 'cannot execute INSERT in a read-only transaction' <<<"$ro"; then
   ok "grafana_ro write in a transaction rejected as read-only"
 else
@@ -194,20 +265,25 @@ if [ "$st" = "30s" ]; then
 else
   bad "grafana_ro statement_timeout is not 30s (got: $(printf '%s' "$st" | head -c 80 | tr '\n' ' '))"
 fi
-conn="$(pg grafana_ro "$GRAFANA_RO_PASSWORD" "SELECT 1")"
+conn="$(pgdb_pw grafana_ro "$GRAFANA_RO_PASSWORD" trader "SELECT 1")"
 if grep -q 'permission denied for database "trader"' <<<"$conn"; then
   ok "grafana_ro denied connecting to database trader"
 else
   bad "grafana_ro was not denied CONNECT on trader (got: $(printf '%s' "$conn" | head -c 200 | tr '\n' ' '))"
 fi
-app_mlflow="$(pgdb trader_app "$TRADER_APP_PASSWORD" mlflow "SELECT 1")"
+app_mlflow="$(pgdb_secret trader_app mlflow "SELECT 1")"
 if grep -q 'permission denied for database "mlflow"' <<<"$app_mlflow"; then
   ok "trader_app denied connecting to database mlflow"
 else
   bad "trader_app was not denied CONNECT on mlflow (got: $(printf '%s' "$app_mlflow" | head -c 200 | tr '\n' ' '))"
 fi
-hash="$(docker compose exec -T postgres psql -X -q -tA -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 \
-  -c "SELECT rolpassword FROM pg_authid WHERE rolname = 'grafana_ro'" || true)"
+hash="$(docker compose exec -T postgres sh -c '
+  pwfile=/run/pg-secrets/postgres_password
+  PGPASSWORD="$(tr -d "\r\n" < "$pwfile")"
+  export PGPASSWORD
+  exec psql -X -q -tA -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 \
+    -c "SELECT rolpassword FROM pg_authid WHERE rolname = '\''grafana_ro'\''"
+' || true)"
 if [[ "$hash" == SCRAM-SHA-256\$* && "$hash" != "$GRAFANA_RO_PASSWORD" ]]; then
   ok "grafana_ro password hash is SCRAM-SHA-256 and is not the password"
 else
@@ -215,10 +291,64 @@ else
 fi
 
 # 7. no secret value appears in any container log
+secret_blob="$(printf '%s\n' \
+  "$POSTGRES_SUPERUSER_PASSWORD" "$TRADER_OWNER_PASSWORD" "$TRADER_APP_PASSWORD" \
+  "$MLFLOW_DB_PASSWORD" "$GRAFANA_RO_PASSWORD" "$GRAFANA_ADMIN_PASSWORD")"
 logs="$(docker compose logs --no-color 2>&1)"
-if grep -qF -f <(printf '%s\n' \
-     "$POSTGRES_SUPERUSER_PASSWORD" "$TRADER_OWNER_PASSWORD" "$TRADER_APP_PASSWORD" \
-     "$MLFLOW_DB_PASSWORD" "$GRAFANA_ADMIN_PASSWORD" "$GRAFANA_RO_PASSWORD") <<<"$logs"; then
+if grep -qF -f <(printf '%s\n' "$secret_blob") <<<"$logs"; then
   bad "a password value appears in compose logs"; else ok "no password values in compose logs"; fi
+
+# 8. Postgres authentication is scram-sha-256; unauthenticated local logins fail
+hba_file="$(docker compose exec -T postgres sh -c '
+  pwfile=/run/pg-secrets/postgres_password
+  PGPASSWORD="$(tr -d "\r\n" < "$pwfile")"
+  export PGPASSWORD
+  exec psql -X -q -tA -h 127.0.0.1 -U postgres -d postgres -c "SHOW hba_file"
+')"
+if [ "$hba_file" = "/etc/postgresql/pg_hba.conf" ]; then
+  ok "SHOW hba_file is /etc/postgresql/pg_hba.conf"
+else bad "SHOW hba_file is '${hba_file}', expected /etc/postgresql/pg_hba.conf"; fi
+hba="$(docker compose exec -T postgres cat /etc/postgresql/pg_hba.conf)"
+trust_lines="$(grep -E '^[[:space:]]*[^#[:space:]].*[[:space:]]trust([[:space:]]|$)' <<<"$hba" || true)"
+if [ -z "$trust_lines" ]; then
+  ok "active hba_file has no trust authentication lines"
+else bad "active hba_file still contains trust authentication"; fi
+
+if docker compose exec -T -e PGPASSWORD= postgres \
+     psql -X -U postgres -d postgres -c 'SELECT 1' >/dev/null 2>&1; then
+  bad "unauthenticated local socket login as postgres succeeded"
+else ok "unauthenticated local socket login as postgres is rejected"; fi
+
+if docker compose exec -T -e PGPASSWORD= postgres \
+     psql -X -h 127.0.0.1 -U postgres -d postgres -c 'SELECT 1' >/dev/null 2>&1; then
+  bad "unauthenticated TCP login as postgres on 127.0.0.1 succeeded"
+else ok "unauthenticated TCP login as postgres on 127.0.0.1 is rejected"; fi
+
+# 9. passwords are absent from compose config and container inspect Env
+config_status=0
+config_out="$(docker compose config 2>/dev/null)" || config_status=$?
+inspect_env=""
+while IFS= read -r cid; do
+  [ -n "$cid" ] || continue
+  inspect_env="${inspect_env}$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid")"$'\n'
+done < <(docker compose ps -aq)
+if [ "$config_status" -ne 0 ] || [ -z "$config_out" ]; then
+  bad "docker compose config failed or produced empty output"
+elif grep -qF -f <(printf '%s\n' "$secret_blob") <<<"$config_out"; then
+  bad "a password value appears in docker compose config"
+else ok "no password values in docker compose config"; fi
+if grep -qF -f <(printf '%s\n' "$secret_blob") <<<"$inspect_env"; then
+  bad "a password value appears in docker inspect Env"
+else ok "no password values in docker inspect Env"; fi
+
+# 10. trader image tag is the required git SHA, never :dev or :latest
+expected_image="jev-trading-lab/trader:${TRADER_IMAGE_TAG}"
+actual_image="$(docker inspect --format '{{.Config.Image}}' "$(docker compose ps -q trader)")"
+if [ -n "${TRADER_IMAGE_TAG:-}" ] && [ "$actual_image" = "$expected_image" ]; then
+  ok "trader image tag matches TRADER_IMAGE_TAG (${TRADER_IMAGE_TAG})"
+else bad "trader image tag is '${actual_image}', expected '${expected_image}'"; fi
+if docker images --format '{{.Repository}}:{{.Tag}}' | grep -Eq '^jev-trading-lab/trader:(dev|latest)$'; then
+  bad "a jev-trading-lab/trader:dev or :latest image is present"
+else ok "no jev-trading-lab/trader:dev or :latest image"; fi
 
 exit "$fail"

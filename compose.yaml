@@ -1,9 +1,10 @@
 # P1 docker compose skeleton: postgres, mlflow, prometheus, grafana, trader.
 # db-roles ensures grafana_ro on every up. mlflow-grants grants it read-only
 # on the mlflow tables.
-# All secrets come from the environment (.env, gitignored; see .env.example).
-# Required variables use the ${VAR:?} form, so a missing or empty value fails
-# closed at "docker compose config/up" instead of falling back to a default.
+# Passwords come from Compose secret files (gitignored; see .env.example and
+# docs/compose.md), never from environment variables. Required values use the
+# ${VAR:?} form, so a missing or empty value fails closed at
+# "docker compose config/up" instead of falling back to a default.
 name: jev-trading-lab
 
 x-hardening: &hardening
@@ -15,16 +16,23 @@ services:
   postgres:
     <<: *hardening
     image: postgres:16.11-bookworm@sha256:a2420e9555e2224583fe84d0bb3f0b967e69354ae3a0be55a9c14e251388c4eb
+    entrypoint: ["/bin/bash", "/usr/local/bin/jev-postgres-entrypoint.sh"]
+    command: ["postgres", "-c", "hba_file=/etc/postgresql/pg_hba.conf"]
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?set POSTGRES_SUPERUSER_PASSWORD in .env}
-      # Consumed only by deploy/postgres/init/10-roles-and-databases.sh.
-      TRADER_OWNER_PASSWORD: ${TRADER_OWNER_PASSWORD:?set TRADER_OWNER_PASSWORD in .env}
-      TRADER_APP_PASSWORD: ${TRADER_APP_PASSWORD:?set TRADER_APP_PASSWORD in .env}
-      MLFLOW_DB_PASSWORD: ${MLFLOW_DB_PASSWORD:?set MLFLOW_DB_PASSWORD in .env}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    secrets:
+      - postgres_password
+      - trader_owner_password
+      - trader_app_password
+      - mlflow_db_password
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./deploy/postgres/init:/docker-entrypoint-initdb.d:ro
+      - ./deploy/postgres/entrypoint.sh:/usr/local/bin/jev-postgres-entrypoint.sh:ro
+      - ./deploy/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
     # No host port: reach it with "docker compose exec postgres psql ...".
     healthcheck:
       # Credential-free: pg_isready never sends a password. 127.0.0.1 (TCP) only
@@ -35,21 +43,23 @@ services:
       retries: 20
       start_period: 20s
 
-  # One-shot: create grafana_ro if missing, set its password from the env
-  # (rotation without a new volume), and lock CONNECT on database trader.
+  # One-shot: create grafana_ro if missing, set its SCRAM-SHA-256 password from
+  # the secret file (rotation without a new volume), enforce read-only defaults
+  # and statement_timeout, and lock CONNECT on databases trader and mlflow.
   # Runs on every `docker compose up` after postgres is healthy. Exits 0.
   db-roles:
     <<: *hardening
     image: postgres:16.11-bookworm@sha256:a2420e9555e2224583fe84d0bb3f0b967e69354ae3a0be55a9c14e251388c4eb
     restart: "no"
     environment:
-      POSTGRES_SUPERUSER_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?set POSTGRES_SUPERUSER_PASSWORD in .env}
-      GRAFANA_RO_PASSWORD: ${GRAFANA_RO_PASSWORD:?set GRAFANA_RO_PASSWORD in .env}
       PGHOST: postgres
       PGPORT: "5432"
       PGUSER: postgres
       PGDATABASE: postgres
       PGSSLMODE: disable
+    secrets:
+      - postgres_password
+      - grafana_ro_password
     volumes:
       - ./deploy/postgres/db-roles.sh:/db-roles.sh:ro
     entrypoint: ["bash", "/db-roles.sh"]
@@ -62,8 +72,6 @@ services:
     build:
       context: ./deploy/mlflow
     image: jev-trading-lab/mlflow:3.18.1
-    environment:
-      MLFLOW_BACKEND_STORE_URI: postgresql+psycopg2://mlflow:${MLFLOW_DB_PASSWORD:?set MLFLOW_DB_PASSWORD in .env}@postgres:5432/mlflow
     command:
       - mlflow
       - server
@@ -72,6 +80,8 @@ services:
       - --serve-artifacts
       - --artifacts-destination=/mlflow/artifacts
       - --allowed-hosts=mlflow:*,localhost:*,127.0.0.1:*
+    secrets:
+      - mlflow_db_password
     volumes:
       - mlflow-artifacts:/mlflow/artifacts
     ports:
@@ -90,20 +100,22 @@ services:
       retries: 12
       start_period: 30s
 
-  # One-shot: after MLflow has created its tables, grant grafana_ro SELECT on
-  # runs, metrics, and params. Exits 0. No ALTER DEFAULT PRIVILEGES; the next
-  # `docker compose up` runs it again. Grafana waits until it has exited 0.
+  # One-shot: after MLflow has created its tables and db-roles has created
+  # grafana_ro, grant grafana_ro SELECT on runs, metrics, and params. Exits 0.
+  # No ALTER DEFAULT PRIVILEGES; the next `docker compose up` runs it again.
+  # Grafana waits until it has exited 0.
   mlflow-grants:
     <<: *hardening
     image: postgres:16.11-bookworm@sha256:a2420e9555e2224583fe84d0bb3f0b967e69354ae3a0be55a9c14e251388c4eb
     restart: "no"
     environment:
-      MLFLOW_DB_PASSWORD: ${MLFLOW_DB_PASSWORD:?set MLFLOW_DB_PASSWORD in .env}
       PGHOST: postgres
       PGPORT: "5432"
       PGUSER: mlflow
       PGDATABASE: mlflow
       PGSSLMODE: disable
+    secrets:
+      - mlflow_db_password
     volumes:
       - ./deploy/postgres/mlflow-grants.sh:/mlflow-grants.sh:ro
     entrypoint: ["bash", "/mlflow-grants.sh"]
@@ -118,7 +130,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: jev-trading-lab/trader:dev
+      args:
+        TRADER_IMAGE_TAG: ${TRADER_IMAGE_TAG:?set TRADER_IMAGE_TAG to the git SHA}
+    image: jev-trading-lab/trader:${TRADER_IMAGE_TAG:?set TRADER_IMAGE_TAG to the git SHA}
     command: ["python", "-m", "jev_trading_lab.exporter"]
     read_only: true
     tmpfs:
@@ -127,9 +141,7 @@ services:
       # Application role. Grants come from the migrations, not from init (design:
       # SELECT + EXECUTE only, writes via owner-owned SECURITY DEFINER functions).
       # The owner (migration) role is deliberately NOT given to this service.
-      # Same pattern as TRADER_OWNER_PASSWORD: the secret stays in the
-      # environment. The exporter builds the connection URL at runtime.
-      TRADER_APP_PASSWORD: ${TRADER_APP_PASSWORD:?set TRADER_APP_PASSWORD in .env}
+      # The password is read from /run/secrets/trader_app_password at startup.
       TRADER_PG_HOST: postgres
       TRADER_PG_PORT: "5432"
       TRADER_PG_DATABASE: trader
@@ -137,6 +149,8 @@ services:
       TRADER_METRICS_HOST: "0.0.0.0"
       TRADER_METRICS_PORT: "9108"
       TRADER_METRICS_REFRESH_SECONDS: "15"
+    secrets:
+      - trader_app_password
     depends_on:
       postgres:
         condition: service_healthy
@@ -179,18 +193,22 @@ services:
   grafana:
     <<: *hardening
     image: grafana/grafana:11.6.0@sha256:62d2b9d20a19714ebfe48d1bb405086081bc602aa053e28cf6d73c7537640dfb
+    user: "0:0"
+    entrypoint: ["/bin/sh", "/usr/local/bin/jev-grafana-entrypoint.sh"]
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_AUTH_ANONYMOUS_ENABLED: "false"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
-      GRAFANA_RO_PASSWORD: ${GRAFANA_RO_PASSWORD:?set GRAFANA_RO_PASSWORD in .env}
+    secrets:
+      - grafana_admin_password
+      - grafana_ro_password
     volumes:
       - grafana-data:/var/lib/grafana
       - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ./deploy/grafana/entrypoint.sh:/usr/local/bin/jev-grafana-entrypoint.sh:ro
     ports:
       - "127.0.0.1:${GRAFANA_HOST_PORT:-3000}:3000"
     depends_on:
@@ -204,6 +222,20 @@ services:
       timeout: 5s
       retries: 12
       start_period: 20s
+
+secrets:
+  postgres_password:
+    file: ${SECRETS_DIR:-./secrets}/postgres_password
+  trader_owner_password:
+    file: ${SECRETS_DIR:-./secrets}/trader_owner_password
+  trader_app_password:
+    file: ${SECRETS_DIR:-./secrets}/trader_app_password
+  mlflow_db_password:
+    file: ${SECRETS_DIR:-./secrets}/mlflow_db_password
+  grafana_ro_password:
+    file: ${SECRETS_DIR:-./secrets}/grafana_ro_password
+  grafana_admin_password:
+    file: ${SECRETS_DIR:-./secrets}/grafana_admin_password
 
 volumes:
   postgres-data:

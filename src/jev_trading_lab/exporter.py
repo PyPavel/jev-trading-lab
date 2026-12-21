@@ -53,6 +53,7 @@ _DEFAULT_REFRESH_SECONDS = 15
 _REFRESH_MIN = 5
 _REFRESH_MAX = 300
 _REGISTRY_ROLE = "trader_app"
+_ROLE_ERROR = "connected role must be trader_app"
 _LOG = logging.getLogger(__name__)
 
 
@@ -269,7 +270,7 @@ def registry_dsn(env: Mapping[str, str]) -> str:
 def require_trader_app(role: object) -> None:
     """Refuse a connection whose session user is not ``trader_app``."""
     if role != _REGISTRY_ROLE:
-        raise ValueError("connected role must be trader_app")
+        raise ValueError(_ROLE_ERROR)
 
 
 def registry_query(dsn: str) -> Callable[[str], str]:
@@ -315,6 +316,8 @@ def refresh_registry(exporter: MetricsExporter, query: Callable[[str], str]) -> 
     try:
         exporter.refresh_trial_registry_rows(query)
     except Exception as exc:
+        if isinstance(exc, ValueError) and str(exc) == _ROLE_ERROR:
+            raise
         exporter.suppress_trial_registry_rows()
         _LOG.error("trial registry refresh failed: %s", type(exc).__name__)
 

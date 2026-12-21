@@ -14,5 +14,5 @@ datasources:
       postgresVersion: 1600
       timescaledb: false
     secureJsonData:
-      # Expanded by Grafana from the service environment. Never a literal secret.
-      password: "$__env{GRAFANA_RO_PASSWORD}"
+      # Expanded by Grafana from the 0400 copy created by deploy/grafana/entrypoint.sh.
+      password: "$__file{/run/grafana-secrets/grafana_ro_password}"

@@ -12,6 +12,8 @@ from typing import Any
 
 import pytest
 
+from jev_trading_lab.stocks.calendar import CALENDAR_LOCK_SHA256
+
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE = ROOT / "config/phase1.example.json"
 
@@ -882,7 +884,7 @@ def test_model_input_policy_is_required_content_addressed_and_identity_bound() -
 def test_required_review_contract_fields_and_exact_design_literals() -> None:
     expected: dict[str, object] = {
         "calendar.lock_sha256": (
-            "6a98087350f8d82ec745b2bc2fa4377b0035fa4be710470dbd964405f6dc2aba"
+            "00082d4360e31d44dcaf5276dd918397462b43b783e2073aef96fe42fde72c3b"
         ),
         "calendar.artifact_sha256": (
             "ade5009ba938836a5d17e298b0e704fc3635b8b1eef329ba4b43cba5c40fc978"
@@ -998,6 +1000,12 @@ def test_required_review_contract_fields_and_exact_design_literals() -> None:
             _parse_value(changed)
 
     assert value == _example()
+
+
+def test_calendar_lock_sha256_matches_repository_uv_lock() -> None:
+    lock_hash = hashlib.sha256((ROOT / "uv.lock").read_bytes()).hexdigest()
+    assert CALENDAR_LOCK_SHA256 == lock_hash
+    assert _example()["calendar"]["lock_sha256"] == lock_hash
 
 
 def test_nyse_provider_contract_version_is_exact_independent_of_hash() -> None:
