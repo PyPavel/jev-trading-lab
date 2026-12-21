@@ -124,9 +124,8 @@ Manual checks: Grafana at `http://127.0.0.1:3000` (admin user `GRAFANA_ADMIN_USE
 | Alert | Expression | `for` | Role |
 |---|---|---|---|
 | `TrialRegistryRowsBelowMax` | `trader_trial_registry_rows < max_over_time(trader_trial_registry_rows[30d])` | 1m | **Main.** The registry only grows, so any count below its 30 day maximum means rows were deleted or lost. It also catches a drop that happened during a scrape gap of any length under 30 days, and keeps firing until the count is back at the earlier maximum. |
-| `TrialRegistryRowsDropped` | `delta(trader_trial_registry_rows[10m]) < 0` | 0m | Fast secondary signal. Blind spot: a drop across a gap longer than 10 minutes. |
 | `TrialRegistryRowsDecreaseObserved` | `increase(trader_trial_registry_rows_decrease_total[1h]) > 0` | 0m | Fast secondary signal from the exporter's drop counter (+1 per observed drop). Blind spots: drops while the exporter was down or across an exporter restart. |
-| `TrialRegistryRowsAbsent` | `absent(trader_trial_registry_rows) or absent(trader_trial_registry_rows_decrease_total)` | 5m | The registry is not observed: the gauge or the drop counter is missing (exporter dead, target down, or the row gauge omitted after a failed refresh). While it fires, the three rules above cannot see deletions. |
+| `TrialRegistryRowsAbsent` | `absent(trader_trial_registry_rows) or absent(trader_trial_registry_rows_decrease_total)` | 5m | The registry is not observed: the gauge or the drop counter is missing (exporter dead, target down, or the row gauge omitted after a failed refresh). While it fires, the two rules above cannot see deletions. |
 | `TraderTargetDown` | `up{job="trader"} == 0` | 2m | The Prometheus scrape of the `trader` target fails. A target that answers without the registry series stays `up`, which is what `TrialRegistryRowsAbsent` covers. |
 
 - Metric names come from `docs/metrics_dictionary.yaml` v1.1 and `src/jev_trading_lab/exporter.py` (`trader_` + dictionary name).
