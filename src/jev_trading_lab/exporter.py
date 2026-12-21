@@ -34,6 +34,18 @@ BUDGETS = frozenset({"research", "live"})
 COLLECTOR_REASONS = frozenset(
     {"timeout", "http_4xx", "http_5xx", "rate_limited", "parse"}
 )
+QUOTE_REJECTION_REASONS = frozenset(
+    {
+        "stale",
+        "future",
+        "naive_timestamp",
+        "missing_timestamp",
+        "invalid_timestamp",
+        "outside_session",
+        "missing_regular_market_time",
+        "missing_fetch_time",
+    }
+)
 P1_METRIC_NAMES = frozenset(
     {
         "halt_state",
@@ -97,6 +109,12 @@ class MetricsExporter:
             "Unix time of the last successful loop",
             registry=self.registry,
         )
+        self.quote_rejections_total = Counter(
+            "trader_quote_rejections_total",
+            "Rejected quotes by venue and reason",
+            ["venue", "reason"],
+            registry=self.registry,
+        )
         self.quote_age_seconds = Histogram(
             "trader_quote_age_seconds",
             "Quote age in seconds",
@@ -141,6 +159,12 @@ class MetricsExporter:
         if type(unix_seconds) is not int:
             raise ValueError("heartbeat must be integer unix seconds")
         self.heartbeat_timestamp_seconds.set(unix_seconds)
+
+    def add_quote_rejection(self, venue: str, reason: str) -> None:
+        _venue(venue)
+        if reason not in QUOTE_REJECTION_REASONS:
+            raise ValueError("quote rejection reason is not in the dictionary")
+        self.quote_rejections_total.labels(venue=venue, reason=reason).inc()
 
     def observe_quote_age(self, venue: str, age_seconds: float) -> None:
         _venue(venue)

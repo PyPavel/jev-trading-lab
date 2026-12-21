@@ -18,6 +18,8 @@ from jev_trading_lab.exporter import (
     COLLECTOR_REASONS,
     P1_METRIC_NAMES,
     QUOTE_AGE_BUCKETS,
+    QUOTE_REJECTION_REASONS,
+    VENUES,
     MetricsExporter,
     main,
     refresh_registry,
@@ -263,6 +265,64 @@ def test_rejected_labels_and_quote_ages_do_not_change_series() -> None:
     rendered = exporter.render()
     assert _sample_lines(rendered, "trader_collector_errors_total") == before_errors
     assert 'reason="Live"' not in rendered
+
+
+def test_quote_rejections_total_accepts_every_dictionary_reason_and_venue() -> None:
+    assert len(QUOTE_REJECTION_REASONS) == 8
+    exporter = MetricsExporter()
+    for venue in sorted(VENUES):
+        for reason in sorted(QUOTE_REJECTION_REASONS):
+            exporter.add_quote_rejection(venue, reason)
+            assert (
+                exporter.registry.get_sample_value(
+                    "trader_quote_rejections_total",
+                    {"venue": venue, "reason": reason},
+                )
+                == 1.0
+            )
+    rendered = exporter.render()
+    for venue in sorted(VENUES):
+        for reason in sorted(QUOTE_REJECTION_REASONS):
+            assert (
+                f'trader_quote_rejections_total{{reason="{reason}",venue="{venue}"}} '
+                "1.0"
+            ) in rendered
+    exporter.add_quote_rejection("stocks", "stale")
+    assert (
+        exporter.registry.get_sample_value(
+            "trader_quote_rejections_total",
+            {"venue": "stocks", "reason": "stale"},
+        )
+        == 2.0
+    )
+
+
+def test_quote_rejections_total_rejects_unknown_venue_and_reason_without_series() -> (
+    None
+):
+    exporter = MetricsExporter()
+    assert _sample_lines(exporter.render(), "trader_quote_rejections_total") == []
+
+    for bad_reason in ("missing_regular_market_price", "Stale", "unknown", ""):
+        with pytest.raises(ValueError, match="reason"):
+            exporter.add_quote_rejection("stocks", bad_reason)
+        assert _sample_lines(exporter.render(), "trader_quote_rejections_total") == []
+
+    for bad_venue in ("crypto", "Stocks", ""):
+        with pytest.raises(ValueError, match="venue"):
+            exporter.add_quote_rejection(bad_venue, "stale")
+        assert _sample_lines(exporter.render(), "trader_quote_rejections_total") == []
+
+    exporter.add_quote_rejection("stocks", "stale")
+    before = _sample_lines(exporter.render(), "trader_quote_rejections_total")
+    with pytest.raises(ValueError, match="reason"):
+        exporter.add_quote_rejection("stocks", "missing_regular_market_price")
+    with pytest.raises(ValueError, match="venue"):
+        exporter.add_quote_rejection("crypto", "stale")
+    after = exporter.render()
+    assert _sample_lines(after, "trader_quote_rejections_total") == before
+    assert 'reason="missing_regular_market_price"' not in after
+    assert 'venue="crypto"' not in after
 
 
 def test_non_ascii_digits_are_rejected_for_port_and_count(
