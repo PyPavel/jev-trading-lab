@@ -53,7 +53,7 @@ def test_smoke_backtest_dashboard_json_contract() -> None:
     assert data["editable"] is False
 
     panels = data["panels"]
-    assert isinstance(panels, list) and len(panels) >= 1
+    assert isinstance(panels, list) and len(panels) >= 3
 
     all_tables: set[str] = set()
     for panel in panels:
@@ -79,6 +79,16 @@ def test_smoke_backtest_dashboard_json_contract() -> None:
                 f"panel {panel['id']} queries non-allowlisted tables: "
                 f"{sorted(tables - _ALLOWED_MLFLOW_TABLES)}"
             )
+            assert "strategy_id" in sql and "'smoke_swing'" in sql, (
+                f"panel {panel['id']} must filter active smoke runs via strategy_id"
+            )
             all_tables |= tables
+
+    # Panels 1 and 2 read metrics and must deduplicate multi-step rows via DISTINCT ON.
+    for panel_id in (1, 2):
+        panel = next(p for p in panels if p["id"] == panel_id)
+        sql = panel["targets"][0]["rawSql"]
+        assert "DISTINCT ON" in sql
+        assert "m.step DESC, m.timestamp DESC" in sql
 
     assert all_tables == _ALLOWED_MLFLOW_TABLES

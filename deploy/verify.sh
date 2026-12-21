@@ -185,7 +185,19 @@ else bad "row counts changed during denied statements ($n0/$e0 -> $n1/$e1)"; fi
 
 # Appends through the SECURITY DEFINER functions, chain verification with the
 # repository's own Python verifier, and a rolled-back tamper negative control.
-shim="$(mktemp -d)"; trap 'rm -rf "$shim"' EXIT
+shim="$(mktemp -d)"
+seed_run_id=""
+seed_run_deleted=1
+cleanup() {
+  if [ -n "${seed_run_id:-}" ] && [ "${seed_run_deleted:-1}" -eq 0 ] && [ -n "${base:-}" ]; then
+    curl -fsS -X POST -H 'Content-Type: application/json' \
+      -d "{\"run_id\":\"${seed_run_id}\"}" \
+      "${base}/api/2.0/mlflow/runs/delete" >/dev/null 2>&1 || true
+    seed_run_deleted=1
+  fi
+  rm -rf "${shim:-}"
+}
+trap cleanup EXIT
 cat >"$shim/psql" <<'SH'
 #!/bin/sh
 # Stand-in for PsqlSession: run psql in the compose postgres container.
@@ -272,6 +284,28 @@ else
   bad "FU-12: grafana_ro table grants in mlflow differ from allowlist (got: $(printf '%s' "$actual_grants" | tr '\n' ','))"
 fi
 
+# FU-12: exact column-privilege allowlist for grafana_ro in database mlflow.
+# Catches column-level grants (e.g. GRANT SELECT (experiment_id) ON public.experiments)
+# that do not appear in information_schema.role_table_grants.
+actual_col_grants="$(pgdb_secret_q postgres mlflow \
+  "SELECT DISTINCT table_schema || '|' || table_name || '|' || privilege_type
+   FROM information_schema.column_privileges
+   WHERE grantee = 'grafana_ro'
+   ORDER BY 1" || true)"
+if [ "$actual_col_grants" = "$expected_grants" ]; then
+  ok "FU-12: grafana_ro column privileges in mlflow match exact allowlist (public.metrics, public.params, public.runs SELECT only)"
+else
+  bad "FU-12: grafana_ro column privileges in mlflow differ from allowlist (got: $(printf '%s' "$actual_col_grants" | tr '\n' ','))"
+fi
+
+# FU-12: TEMP privilege on database mlflow must be revoked from grafana_ro (and PUBLIC).
+has_temp="$(pgdb_secret_q postgres mlflow "SELECT has_database_privilege('grafana_ro', 'mlflow', 'TEMP')" || true)"
+if [ "$has_temp" = "f" ]; then
+  ok "FU-12: has_database_privilege('grafana_ro', 'mlflow', 'TEMP') is false"
+else
+  bad "FU-12: has_database_privilege('grafana_ro', 'mlflow', 'TEMP') is '${has_temp}', expected 'f'"
+fi
+
 # FU-12: SELECT on other mlflow tables must be denied for grafana_ro.
 for denied_tbl in public.experiments public.tags; do
   denied_out="$(pgdb_pw grafana_ro "$GRAFANA_RO_PASSWORD" mlflow "SELECT 1 FROM ${denied_tbl} LIMIT 1")"
@@ -342,7 +376,10 @@ else
   bad "grafana_ro statement_timeout is not 30s (got: $(printf '%s' "$st" | head -c 80 | tr '\n' ' '))"
 fi
 
-# FU-12: pg_default_acl (\ddp) must be empty in mlflow (0 rows).
+# FU-12: pg_default_acl (\ddp) is checked globally across the entire mlflow
+# database (0 rows) so no role (including mlflow) has ALTER DEFAULT PRIVILEGES
+# that could silently grant grafana_ro or PUBLIC access to future tables created
+# by MLflow migrations.
 default_acl_count="$(pgdb_secret_q postgres mlflow "SELECT count(*) FROM pg_catalog.pg_default_acl" || true)"
 if [ "$default_acl_count" = "0" ]; then
   ok "FU-12: mlflow pg_default_acl is empty (0 rows)"
@@ -463,13 +500,38 @@ else
   bad "P2-1c: Grafana HTTP API dashboard check failed ($dash_api_check)"
 fi
 
-# P2-1c: seed one smoke-backtest-schema run via MLflow HTTP API, then execute
-# the ACTUAL rawSql queries from deploy/grafana/dashboards/smoke-backtest.json
-# through Grafana /api/ds/query against mlflow-ro and verify run_uuid + values.
-seed_run_id="$(MLFLOW_BASE="$base" python3 -B - <<'PY' 2>&1
+# P2-1c: execute the ACTUAL rawSql queries from deploy/grafana/dashboards/smoke-backtest.json
+# through Grafana /api/ds/query against mlflow-ro.
+# Default mode (VERIFY_SEED_MLFLOW unset or != 1) is strictly read-only on MLflow:
+# zero writes are made, and queries must return HTTP 200 with no errors.
+# Opt-in mode (VERIFY_SEED_MLFLOW=1) seeds a temporary run in a separate
+# 'verify-selftest' experiment (with no trial_id tag), asserts the dashboard
+# queries return that run's run_uuid + metrics + params, and deletes the run
+# via POST /api/2.0/mlflow/runs/delete (also guaranteed by the EXIT trap).
+python3 -B - <<'PY' >"$shim/ds_query.json"
+import json
+
+with open("deploy/grafana/dashboards/smoke-backtest.json", encoding="utf-8") as fh:
+    dash = json.load(fh)
+queries = []
+for idx, panel in enumerate(dash["panels"], start=1):
+    for t_idx, target in enumerate(panel["targets"], start=1):
+        queries.append(
+            {
+                "refId": f"P{idx}_{t_idx}",
+                "datasource": target["datasource"],
+                "rawSql": target["rawSql"],
+                "format": target.get("format", "table"),
+                "rawQuery": True,
+            }
+        )
+print(json.dumps({"from": "now-7d", "to": "now", "queries": queries}))
+PY
+
+if [ "${VERIFY_SEED_MLFLOW:-0}" = "1" ]; then
+  seed_run_id="$(MLFLOW_BASE="$base" python3 -B - <<'PY' 2>&1
 import json
 import os
-import sys
 import time
 import urllib.error
 import urllib.request
@@ -493,7 +555,7 @@ def get(path: str) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
-exp_name = "jev-trading-lab"
+exp_name = "verify-selftest"
 try:
     exp = get(f"/api/2.0/mlflow/experiments/get-by-name?experiment_name={exp_name}")
     exp_id = exp["experiment"]["experiment_id"]
@@ -506,7 +568,6 @@ created = post(
     {
         "experiment_id": exp_id,
         "start_time": now_ms,
-        "tags": [{"key": "trial_id", "value": "1"}],
     },
 )
 run_id = created["run"]["info"]["run_id"]
@@ -552,33 +613,15 @@ post(
 print(run_id)
 PY
 )"
-if [ $? -eq 0 ] && [ -n "$seed_run_id" ]; then
-  ok "P2-1c: seeded smoke-backtest-schema MLflow run ($seed_run_id)"
-  python3 -B - <<'PY' >"$shim/ds_query.json"
-import json
-
-with open("deploy/grafana/dashboards/smoke-backtest.json", encoding="utf-8") as fh:
-    dash = json.load(fh)
-queries = []
-for idx, panel in enumerate(dash["panels"], start=1):
-    for t_idx, target in enumerate(panel["targets"], start=1):
-        queries.append(
-            {
-                "refId": f"P{idx}_{t_idx}",
-                "datasource": target["datasource"],
-                "rawSql": target["rawSql"],
-                "format": target.get("format", "table"),
-                "rawQuery": True,
-            }
-        )
-print(json.dumps({"from": "now-7d", "to": "now", "queries": queries}))
-PY
-  ds_http_code="$(printf 'user = "%s:%s"\n' "${GRAFANA_ADMIN_USER:-admin}" "$GRAFANA_ADMIN_PASSWORD" \
-    | curl -sS -o "$shim/ds_resp.json" -w '%{http_code}' -K - \
-        -H 'Content-Type: application/json' \
-        --data-binary @"$shim/ds_query.json" \
-        "$gf/api/ds/query" || true)"
-  ds_check="$(SEED_RUN_ID="$seed_run_id" DS_HTTP_CODE="$ds_http_code" DS_RESP_FILE="$shim/ds_resp.json" python3 -B - <<'PY' 2>&1
+  if [ $? -eq 0 ] && [ -n "$seed_run_id" ]; then
+    seed_run_deleted=0
+    ok "P2-1c: seeded temporary verify-selftest MLflow run ($seed_run_id)"
+    ds_http_code="$(printf 'user = "%s:%s"\n' "${GRAFANA_ADMIN_USER:-admin}" "$GRAFANA_ADMIN_PASSWORD" \
+      | curl -sS -o "$shim/ds_resp.json" -w '%{http_code}' -K - \
+          -H 'Content-Type: application/json' \
+          --data-binary @"$shim/ds_query.json" \
+          "$gf/api/ds/query" || true)"
+    ds_check="$(SEED_RUN_ID="$seed_run_id" DS_HTTP_CODE="$ds_http_code" DS_RESP_FILE="$shim/ds_resp.json" python3 -B - <<'PY' 2>&1
 import json
 import math
 import os
@@ -641,13 +684,60 @@ if len(p3_map) != 12 or p3_map.get("data_snapshot_hash") != "verify-snapshot":
 print(f"HTTP 200; 3 panels returned non-empty frames matching run_id={expected_run_id}, 8 metrics, 12 params")
 PY
 )"
-  if [ $? -eq 0 ]; then
-    ok "P2-1c: Grafana /api/ds/query executes actual dashboard rawSql cleanly ($ds_check)"
+    if [ $? -eq 0 ]; then
+      ok "P2-1c: Grafana /api/ds/query executes actual dashboard rawSql cleanly ($ds_check)"
+    else
+      bad "P2-1c: Grafana /api/ds/query verification failed ($ds_check)"
+    fi
+    del_code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+      -H 'Content-Type: application/json' \
+      -d "{\"run_id\":\"${seed_run_id}\"}" \
+      "${base}/api/2.0/mlflow/runs/delete" || true)"
+    if [ "$del_code" = "200" ]; then
+      seed_run_deleted=1
+      ok "P2-1c: deleted temporary verify-selftest MLflow run ($seed_run_id)"
+    else
+      bad "P2-1c: failed to delete temporary verify-selftest MLflow run ($seed_run_id, HTTP $del_code)"
+    fi
   else
-    bad "P2-1c: Grafana /api/ds/query verification failed ($ds_check)"
+    bad "P2-1c: failed to seed verify-selftest MLflow run ($seed_run_id)"
   fi
 else
-  bad "P2-1c: failed to seed MLflow run for dashboard query verification ($seed_run_id)"
+  ds_http_code="$(printf 'user = "%s:%s"\n' "${GRAFANA_ADMIN_USER:-admin}" "$GRAFANA_ADMIN_PASSWORD" \
+    | curl -sS -o "$shim/ds_resp.json" -w '%{http_code}' -K - \
+        -H 'Content-Type: application/json' \
+        --data-binary @"$shim/ds_query.json" \
+        "$gf/api/ds/query" || true)"
+  ds_ro_check="$(DS_HTTP_CODE="$ds_http_code" DS_RESP_FILE="$shim/ds_resp.json" python3 -B - <<'PY' 2>&1
+import json
+import os
+import sys
+
+code = os.environ["DS_HTTP_CODE"]
+if code != "200":
+    sys.exit(f"expected HTTP 200 from /api/ds/query, got {code}")
+with open(os.environ["DS_RESP_FILE"], encoding="utf-8") as fh:
+    body = json.load(fh)
+results = body.get("results") or {}
+if not results:
+    sys.exit("empty results object from /api/ds/query")
+for ref_id in ("P1_1", "P2_1", "P3_1"):
+    res = results.get(ref_id)
+    if not isinstance(res, dict):
+        sys.exit(f"missing result for {ref_id}")
+    if res.get("error"):
+        sys.exit(f"query {ref_id} returned error: {res['error']}")
+    frames = res.get("frames")
+    if not isinstance(frames, list) or not frames:
+        sys.exit(f"query {ref_id} returned no frames")
+print("HTTP 200; 3 panel queries executed read-only with 0 errors (zero MLflow writes)")
+PY
+)"
+  if [ $? -eq 0 ]; then
+    ok "P2-1c: Grafana /api/ds/query executes dashboard rawSql read-only cleanly ($ds_ro_check)"
+  else
+    bad "P2-1c: Grafana /api/ds/query read-only verification failed ($ds_ro_check)"
+  fi
 fi
 
 # 7. no secret value appears in any container log
