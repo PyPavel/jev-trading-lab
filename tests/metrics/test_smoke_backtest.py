@@ -742,6 +742,230 @@ def test_tracking_uri_and_dsn_resolution_and_cli_module_help(
     assert "--gate-report-output" in completed.stdout
 
 
+def test_stale_gate_report_removed_on_early_smoke_backtest_error_in_main(
+    tmp_path: Path,
+) -> None:
+    report_path = tmp_path / "gate_report.json"
+    rules_dir = _write_rules(tmp_path / "rules")
+    tracking_uri = (tmp_path / "mlruns").resolve().as_uri()
+
+    # Case 1: T14 validation failure (missing git_commit) in main().
+    report_path.write_text('{"thresholds_version":"v1"}\n', encoding="utf-8")
+    code = main(
+        [
+            "--gate-report-output",
+            str(report_path),
+            "--tracking-uri",
+            tracking_uri,
+            "--prometheus-url",
+            "http://127.0.0.1:9090",
+            "--rules-dir",
+            str(rules_dir),
+            "--data-snapshot-hash",
+            "snap-1",
+        ],
+        registry=_InMemoryRegistry(),
+        clock=_clock,
+    )
+    assert code == 1
+    assert not report_path.exists()
+
+    # Case 2: Missing DB config in main() before run_smoke_backtest().
+    report_path.write_text('{"thresholds_version":"v1"}\n', encoding="utf-8")
+    code = main(
+        [
+            "--gate-report-output",
+            str(report_path),
+            "--tracking-uri",
+            tracking_uri,
+            "--prometheus-url",
+            "http://127.0.0.1:9090",
+            "--rules-dir",
+            str(rules_dir),
+            "--git-commit",
+            "2aea5c7",
+            "--data-snapshot-hash",
+            "snap-1",
+        ],
+        environ={},
+        clock=_clock,
+    )
+    assert code == 1
+    assert not report_path.exists()
+
+    # Case 3: Symlink target must never be deleted on early SmokeBacktestError.
+    target = tmp_path / "symlink_target.json"
+    target.write_text("keep\n", encoding="utf-8")
+    link = tmp_path / "gate_symlink.json"
+    link.symlink_to(target)
+    code = main(
+        [
+            "--gate-report-output",
+            str(link),
+            "--tracking-uri",
+            tracking_uri,
+            "--prometheus-url",
+            "http://127.0.0.1:9090",
+            "--rules-dir",
+            str(rules_dir),
+            "--git-commit",
+            "2aea5c7",
+            "--data-snapshot-hash",
+            "snap-1",
+        ],
+        environ={},
+        clock=_clock,
+    )
+    assert code == 1
+    assert target.read_text(encoding="utf-8") == "keep\n"
+
+
+def test_gate_report_removed_when_finished_event_append_fails(tmp_path: Path) -> None:
+    class _FailOnFinishedRegistry(_InMemoryRegistry):
+        def append_event(self, fields: Mapping[str, object]) -> dict[str, object]:
+            if fields.get("event") == "finished":
+                raise SmokeBacktestError("trial registry write failed")
+            return super().append_event(fields)
+
+    registry = _FailOnFinishedRegistry()
+    rules_dir = _write_rules(tmp_path / "rules")
+    report_path = tmp_path / "gate_report.json"
+    tracking_uri = (tmp_path / "mlruns").resolve().as_uri()
+
+    with _fake_prometheus(_prom_routes([])) as prom_url:
+        with pytest.raises(
+            SmokeBacktestError, match="trial registry write failed"
+        ) as exc:
+            run_smoke_backtest(
+                _sample_params(),
+                registry=registry,
+                tracking_uri=tracking_uri,
+                gate_report_output=report_path,
+                prometheus_url=prom_url,
+                clock=_clock,
+                rules_dir=rules_dir,
+            )
+
+    assert exc.value.trial_id == 1
+    assert exc.value.mlflow_run_id is not None
+    assert not report_path.exists()
+    assert len(registry.trials) == 1
+    assert [e["event"] for e in registry.events] == ["mlflow_linked"]
+
+
+def test_invalid_tracking_uri_does_not_leak_cause() -> None:
+    secret_pw = "super" + "secret-pw"
+    malformed = f"http://user:{secret_pw}@mlflow.internal:notaport"
+    with pytest.raises(SmokeBacktestError, match="invalid") as exc:
+        validate_tracking_uri(malformed)
+    assert exc.value.__cause__ is None
+    assert secret_pw not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    (
+        "sk-" + "secret-id",
+        " Bearer " + "sample-tok",
+        "postgresql://trader_app:" + "pw" + "@postgres:5432/trader",
+    ),
+)
+def test_secret_experiment_id_and_trial_key_rejected(
+    bad_value: str, tmp_path: Path
+) -> None:
+    registry = _InMemoryRegistry()
+    mlruns = tmp_path / "mlruns"
+    tracking_uri = mlruns.resolve().as_uri()
+    report_path = tmp_path / "gate_report.json"
+
+    with pytest.raises(SmokeBacktestError, match="experiment_id") as exc_exp:
+        run_smoke_backtest(
+            _sample_params(),
+            registry=registry,
+            tracking_uri=tracking_uri,
+            gate_report_output=report_path,
+            prometheus_url="http://127.0.0.1:9090",
+            experiment_id=bad_value,
+        )
+    assert bad_value not in str(exc_exp.value)
+
+    with pytest.raises(SmokeBacktestError, match="trial_key") as exc_key:
+        run_smoke_backtest(
+            _sample_params(),
+            registry=registry,
+            tracking_uri=tracking_uri,
+            gate_report_output=report_path,
+            prometheus_url="http://127.0.0.1:9090",
+            trial_key=bad_value,
+        )
+    assert bad_value not in str(exc_key.value)
+
+    with pytest.raises(SmokeBacktestError, match="experiment_id"):
+        log_mlflow_smoke_run(
+            tracking_uri,
+            bad_value,
+            _sample_params().to_mlflow_params(),
+            run_deterministic_smoke_backtest(_sample_params()),
+            1,
+        )
+
+    assert registry.trials == []
+    assert not mlruns.exists()
+
+
+def test_cli_stdout_stays_clean_json_when_mlflow_prints_to_stdout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    os.environ["MLFLOW_ALLOW_FILE_STORE"] = "true"
+    os.environ["MLFLOW_DISABLE_AGENT_HINT"] = "1"
+    from mlflow.tracking import MlflowClient
+
+    original_set_terminated = MlflowClient.set_terminated
+
+    def noisy_set_terminated(
+        self: MlflowClient, run_id: str, status: str = "FINISHED"
+    ) -> None:
+        original_set_terminated(self, run_id, status=status)
+        print(f"View run at http://mlflow:5000/#/experiments/1/runs/{run_id}")
+
+    monkeypatch.setattr(MlflowClient, "set_terminated", noisy_set_terminated)
+
+    registry = _InMemoryRegistry()
+    rules_dir = _write_rules(tmp_path / "rules")
+    report_path = tmp_path / "gate_report.json"
+    tracking_uri = (tmp_path / "mlruns").resolve().as_uri()
+
+    with _fake_prometheus(_prom_routes([])) as prom_url:
+        code = main(
+            [
+                "--gate-report-output",
+                str(report_path),
+                "--tracking-uri",
+                tracking_uri,
+                "--prometheus-url",
+                prom_url,
+                "--rules-dir",
+                str(rules_dir),
+                "--git-commit",
+                "2aea5c7",
+                "--data-snapshot-hash",
+                "snap-stdout-clean",
+            ],
+            registry=registry,
+            clock=_clock,
+        )
+
+    assert code == 0
+    captured = capsys.readouterr()
+    parsed = json.loads(captured.out)
+    assert parsed["trial_id"] == 1
+    assert parsed["mlflow_run_id"]
+    assert "View run at" not in captured.out
+    assert "View run at http://mlflow:5000/#/experiments/1/runs/" in captured.err
+
+
 # ---------------------------------------------------------------------------
 # Real PostgreSQL integration tests (automatically run in CI trial-registry)
 # ---------------------------------------------------------------------------

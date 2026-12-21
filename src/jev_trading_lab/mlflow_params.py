@@ -242,18 +242,23 @@ def _parse_date(value: object, name: str) -> date:
 def _reject_secret(value: str) -> None:
     if "\x00" in value or "\r" in value or "\n" in value:
         raise ValueError("parameter contains disallowed control characters")
-    if value.startswith(_SECRET_PREFIXES):
+    stripped = value.strip()
+    if stripped.startswith(_SECRET_PREFIXES):
         raise ValueError("parameter looks like a secret")
-    lowered = value.casefold()
+    lowered = stripped.casefold()
     if (
         lowered.startswith(("bearer ", "basic "))
         or "-----begin " in lowered
-        or _DSN_SCHEME.search(value) is not None
-        or _URI_CREDENTIALS.search(value) is not None
-        or _LIBPQ_SECRET.search(value) is not None
-        or _INLINE_SECRET_KV.search(value) is not None
+        or _DSN_SCHEME.search(stripped) is not None
+        or _URI_CREDENTIALS.search(stripped) is not None
+        or _LIBPQ_SECRET.search(stripped) is not None
+        or _INLINE_SECRET_KV.search(stripped) is not None
     ):
         raise ValueError("parameter looks like a secret")
     for name, env_value in os.environ.items():
-        if env_value and name.endswith(_SECRET_ENV_SUFFIXES) and value == env_value:
+        if (
+            env_value
+            and name.endswith(_SECRET_ENV_SUFFIXES)
+            and (value == env_value or stripped == env_value)
+        ):
             raise ValueError("parameter matches a secret environment variable")

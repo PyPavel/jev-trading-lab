@@ -25,6 +25,7 @@ Execution sequence (fail-closed):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import math
@@ -59,6 +60,7 @@ from jev_trading_lab.metrics import (
 from jev_trading_lab.mlflow_params import (
     MLFLOW_PARAM_KEYS,
     MlflowParams,
+    _reject_secret,
     reject_extra_or_secret_params,
     validate_logged_params,
     validate_mlflow_param_mapping,
@@ -272,8 +274,8 @@ def validate_tracking_uri(raw: str) -> str:
     try:
         parts = urlsplit(raw)
         _ = parts.port
-    except ValueError as error:
-        raise SmokeBacktestError("mlflow tracking uri is invalid") from error
+    except ValueError:
+        raise SmokeBacktestError("mlflow tracking uri is invalid") from None
     if parts.scheme not in {"file", "http", "https"}:
         raise SmokeBacktestError("mlflow tracking uri scheme is not supported")
     if parts.username is not None or parts.password is not None:
@@ -331,8 +333,7 @@ def log_mlflow_smoke_run(
 ) -> str:
     """Create and finish exactly one MLflow run with whitelisted params and metrics."""
     clean_uri = validate_tracking_uri(tracking_uri)
-    if type(experiment_name) is not str or experiment_name.strip() == "":
-        raise SmokeBacktestError("experiment_id must be a non-empty string")
+    _validate_identifier(experiment_name, "experiment_id")
     if type(trial_id) is not int or trial_id <= 0:
         raise SmokeBacktestError("trial_id must be a positive integer")
     try:
@@ -345,42 +346,48 @@ def log_mlflow_smoke_run(
     if clean_uri.startswith("file:"):
         os.environ["MLFLOW_ALLOW_FILE_STORE"] = "true"
 
-    from mlflow.entities import Metric, Param
-    from mlflow.tracking import MlflowClient
-
     run_id: str | None = None
-    client: MlflowClient | None = None
+    client: object | None = None
     try:
-        client = MlflowClient(tracking_uri=clean_uri)
-        existing = client.get_experiment_by_name(experiment_name)
-        if existing is None:
-            mlflow_experiment_id = client.create_experiment(experiment_name)
-        else:
-            mlflow_experiment_id = existing.experiment_id
-        created = client.create_run(
-            experiment_id=mlflow_experiment_id,
-            tags={"trial_id": str(trial_id)},
-        )
-        run_id = created.info.run_id
-        if type(run_id) is not str or run_id == "":
-            raise RuntimeError("mlflow did not assign a run id")
-        timestamp_ms = int(time.time() * 1000)
-        client.log_batch(
-            run_id=run_id,
-            metrics=[
-                Metric(key=key, value=value, timestamp=timestamp_ms, step=0)
-                for key, value in sorted(validated_metrics.items())
-            ],
-            params=[
-                Param(key=key, value=value)
-                for key, value in sorted(validated_params.items())
-            ],
-        )
-        client.set_terminated(run_id, status="FINISHED")
+        with contextlib.redirect_stdout(sys.stderr):
+            from mlflow.entities import Metric, Param
+            from mlflow.tracking import MlflowClient
+
+            mlflow_client = MlflowClient(tracking_uri=clean_uri)
+            client = mlflow_client
+            existing = mlflow_client.get_experiment_by_name(experiment_name)
+            if existing is None:
+                mlflow_experiment_id = mlflow_client.create_experiment(experiment_name)
+            else:
+                mlflow_experiment_id = existing.experiment_id
+            created = mlflow_client.create_run(
+                experiment_id=mlflow_experiment_id,
+                tags={"trial_id": str(trial_id)},
+            )
+            run_id = created.info.run_id
+            if type(run_id) is not str or run_id == "":
+                raise RuntimeError("mlflow did not assign a run id")
+            timestamp_ms = int(time.time() * 1000)
+            mlflow_client.log_batch(
+                run_id=run_id,
+                metrics=[
+                    Metric(key=key, value=value, timestamp=timestamp_ms, step=0)
+                    for key, value in sorted(validated_metrics.items())
+                ],
+                params=[
+                    Param(key=key, value=value)
+                    for key, value in sorted(validated_params.items())
+                ],
+            )
+            mlflow_client.set_terminated(run_id, status="FINISHED")
     except Exception as error:
         if client is not None and run_id:
             try:
-                client.set_terminated(run_id, status="FAILED")
+                from mlflow.tracking import MlflowClient
+
+                if isinstance(client, MlflowClient):
+                    with contextlib.redirect_stdout(sys.stderr):
+                        client.set_terminated(run_id, status="FAILED")
             except Exception:
                 pass
         _LOG.error("mlflow run logging failed: %s", type(error).__name__)
@@ -407,43 +414,50 @@ def run_smoke_backtest(
     rules_dir: Path | None = None,
 ) -> SmokeBacktestResult:
     """Execute the full P2-1b smoke pipeline with append-only trial_registry guards."""
-    validated_params = _validate_inputs(params, extra_params)
-    clean_uri = validate_tracking_uri(tracking_uri)
-    if type(experiment_id) is not str or experiment_id.strip() == "":
-        raise SmokeBacktestError("experiment_id must be a non-empty string")
-    if role not in _VALID_ROLES:
-        raise SmokeBacktestError("role must be candidate or baseline")
-    exported_params = _checked_exported_params(validated_params)
-    params_hash = canonical_hash("mlflow_params", exported_params)
-    resolved_trial_key = f"smoke-{params_hash[:16]}" if trial_key is None else trial_key
-    if type(resolved_trial_key) is not str or resolved_trial_key.strip() == "":
-        raise SmokeBacktestError("trial_key must be a non-empty string")
-
     output_path = Path(gate_report_output)
-    trial_row = registry.append_trial(
-        {
-            "experiment_id": experiment_id,
-            "trial_key": resolved_trial_key,
-            "kind": _SMOKE_KIND,
-            "role": role,
-            "strategy_id": validated_params.strategy_id,
-            "strategy_version": validated_params.strategy_version,
-            "git_commit": validated_params.git_commit,
-            "data_snapshot_hash": validated_params.data_snapshot_hash,
-            "model_name_version": (
-                f"{validated_params.model_name}:{validated_params.model_version}"
-            ),
-            "prompt_hash": validated_params.prompt_hash,
-            "cost_model_version": validated_params.cost_model_version,
-            "thresholds_version": validated_params.thresholds_version,
-            "seed": validated_params.seed,
-            "window_start": validated_params.window_start,
-            "window_end": validated_params.window_end,
-            "params_hash": params_hash,
-        }
-    )
+    try:
+        validated_params = _validate_inputs(params, extra_params)
+        clean_uri = validate_tracking_uri(tracking_uri)
+        _validate_identifier(experiment_id, "experiment_id")
+        if role not in _VALID_ROLES:
+            raise SmokeBacktestError("role must be candidate or baseline")
+        exported_params = _checked_exported_params(validated_params)
+        params_hash = canonical_hash("mlflow_params", exported_params)
+        resolved_trial_key = (
+            f"smoke-{params_hash[:16]}" if trial_key is None else trial_key
+        )
+        _validate_identifier(resolved_trial_key, "trial_key")
+        trial_row = registry.append_trial(
+            {
+                "experiment_id": experiment_id,
+                "trial_key": resolved_trial_key,
+                "kind": _SMOKE_KIND,
+                "role": role,
+                "strategy_id": validated_params.strategy_id,
+                "strategy_version": validated_params.strategy_version,
+                "git_commit": validated_params.git_commit,
+                "data_snapshot_hash": validated_params.data_snapshot_hash,
+                "model_name_version": (
+                    f"{validated_params.model_name}:{validated_params.model_version}"
+                ),
+                "prompt_hash": validated_params.prompt_hash,
+                "cost_model_version": validated_params.cost_model_version,
+                "thresholds_version": validated_params.thresholds_version,
+                "seed": validated_params.seed,
+                "window_start": validated_params.window_start,
+                "window_end": validated_params.window_end,
+                "params_hash": params_hash,
+            }
+        )
+    except SmokeBacktestError:
+        _discard_stale_report(output_path)
+        raise
+    except Exception:
+        _discard_stale_report(output_path)
+        raise
     raw_trial_id = trial_row.get("trial_id")
     if type(raw_trial_id) is not int or raw_trial_id <= 0:
+        _discard_stale_report(output_path)
         raise SmokeBacktestError("trial registry did not return a valid trial_id")
     trial_id = raw_trial_id
 
@@ -510,6 +524,9 @@ def run_smoke_backtest(
         raise SmokeBacktestError(
             error.reason, trial_id=trial_id, mlflow_run_id=run_id
         ) from None
+    except Exception:
+        _discard_stale_report(output_path)
+        raise
 
     try:
         gate_report.run(
@@ -556,9 +573,13 @@ def run_smoke_backtest(
             }
         )
     except SmokeBacktestError as error:
+        _discard_stale_report(output_path)
         raise SmokeBacktestError(
             error.reason, trial_id=trial_id, mlflow_run_id=run_id
         ) from None
+    except Exception:
+        _discard_stale_report(output_path)
+        raise
 
     return SmokeBacktestResult(
         trial_id=trial_id,
@@ -630,6 +651,7 @@ def main(
             rules_dir=resolved_rules_dir,
         )
     except SmokeBacktestError as error:
+        _discard_stale_report(args.gate_report_output)
         _LOG.error("smoke backtest failed: %s", error.reason)
         return 1
     except Exception as error:
@@ -746,6 +768,16 @@ def _read_json_mapping(path: Path, label: str) -> dict[str, object]:
     if type(data) is not dict:
         raise SmokeBacktestError(f"{label} has an unexpected schema")
     return data
+
+
+def _validate_identifier(value: object, name: str) -> str:
+    if type(value) is not str or value.strip() == "":
+        raise SmokeBacktestError(f"{name} must be a non-empty string")
+    try:
+        _reject_secret(value)
+    except ValueError as error:
+        raise SmokeBacktestError(f"{name} rejected: {error}") from None
+    return value
 
 
 def _validate_inputs(

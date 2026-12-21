@@ -137,6 +137,21 @@ def test_dsn_and_secret_values_are_rejected(
         _params(prompt_hash="custom-dsn-env-value")
 
 
+def test_leading_and_trailing_whitespace_secrets_are_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("JEV_TEST_TOKEN", "padded-env-val")
+    for bad in (
+        " sk-" + "live-placeholder",
+        "  ghp_" + "a" * 24 + " ",
+        " Bearer " + "sample-tok",
+        "\tBasic " + "dXNlcjpwdw==",
+        "  padded-env-val  ",
+    ):
+        with pytest.raises(ValueError, match="secret"):
+            _params(prompt_hash=bad)
+
+
 def test_validate_mlflow_param_mapping_whitelist_and_provenance() -> None:
     raw: dict[str, object] = {
         "strategy_id": "swing",
