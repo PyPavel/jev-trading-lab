@@ -7,8 +7,8 @@
 # Revokes CONNECT on database trader from grafana_ro and PUBLIC, and grants it
 # to the only non-superuser roles that connect to trader: trader_owner
 # (migrations) and trader_app (exporter and verify). The superuser bypasses
-# CONNECT. On database mlflow, CONNECT is revoked from PUBLIC and granted to
-# mlflow and grafana_ro.
+# CONNECT. On database mlflow, CONNECT and TEMP are revoked from PUBLIC (and
+# TEMP from grafana_ro), and CONNECT is granted to mlflow and grafana_ro.
 # Every up also sets grafana_ro default_transaction_read_only and
 # statement_timeout. The role is created without a password (\gexec); the
 # password is applied only by ALTER ROLE. psql does not substitute :'var'
@@ -63,6 +63,8 @@ ALTER ROLE grafana_ro SET statement_timeout = '30s';
 REVOKE CONNECT ON DATABASE trader FROM grafana_ro, PUBLIC;
 GRANT CONNECT ON DATABASE trader TO trader_owner, trader_app;
 REVOKE CONNECT ON DATABASE mlflow FROM PUBLIC;
+REVOKE TEMP ON DATABASE mlflow FROM PUBLIC;
+REVOKE TEMP ON DATABASE mlflow FROM grafana_ro;
 GRANT CONNECT ON DATABASE mlflow TO mlflow, grafana_ro;
 COMMIT;
 SQL

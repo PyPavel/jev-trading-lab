@@ -1,0 +1,191 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "description": "Read-only view of MLflow smoke backtest runs, dictionary metrics, and whitelisted provenance parameters via grafana_ro (public.runs, public.metrics, public.params only).",
+  "editable": false,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 0,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": {
+        "type": "postgres",
+        "uid": "mlflow-ro"
+      },
+      "description": "Recent active smoke backtest MLflow runs (strategy_id = 'smoke_swing') showing run_id (run_uuid), dictionary metrics from public.metrics, and whitelisted provenance parameters from public.params.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "countRows": false,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ],
+          "show": false
+        },
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "mlflow-ro"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "WITH recent_runs AS (\n  SELECT r.run_uuid, r.status, r.start_time\n  FROM public.runs AS r\n  WHERE r.lifecycle_stage = 'active'\n    AND EXISTS (\n      SELECT 1\n      FROM public.params AS sp\n      WHERE sp.run_uuid = r.run_uuid\n        AND sp.key = 'strategy_id'\n        AND sp.value = 'smoke_swing'\n    )\n  ORDER BY r.start_time DESC NULLS LAST, r.run_uuid DESC\n  LIMIT 50\n),\nlatest_metrics AS (\n  SELECT DISTINCT ON (m.run_uuid, m.key)\n    m.run_uuid,\n    m.key,\n    m.value\n  FROM public.metrics AS m\n  INNER JOIN recent_runs AS rr ON rr.run_uuid = m.run_uuid\n  WHERE m.is_nan = false\n  ORDER BY m.run_uuid, m.key, m.step DESC, m.timestamp DESC\n),\nrun_metrics AS (\n  SELECT\n    lm.run_uuid,\n    MAX(lm.value) FILTER (WHERE lm.key = 'net_return') AS net_return,\n    MAX(lm.value) FILTER (WHERE lm.key = 'sharpe') AS sharpe,\n    MAX(lm.value) FILTER (WHERE lm.key = 'max_drawdown') AS max_drawdown,\n    MAX(lm.value) FILTER (WHERE lm.key = 'trades') AS trades,\n    MAX(lm.value) FILTER (WHERE lm.key = 'hit_rate') AS hit_rate,\n    MAX(lm.value) FILTER (WHERE lm.key = 'fees_total_usd') AS fees_total_usd,\n    MAX(lm.value) FILTER (WHERE lm.key = 'slippage_total_usd') AS slippage_total_usd,\n    MAX(lm.value) FILTER (WHERE lm.key = 'llm_cost_total_usd') AS llm_cost_total_usd\n  FROM latest_metrics AS lm\n  GROUP BY lm.run_uuid\n),\nrun_params AS (\n  SELECT\n    p.run_uuid,\n    MAX(p.value) FILTER (WHERE p.key = 'strategy_id') AS strategy_id,\n    MAX(p.value) FILTER (WHERE p.key = 'strategy_version') AS strategy_version,\n    MAX(p.value) FILTER (WHERE p.key = 'git_commit') AS git_commit,\n    MAX(p.value) FILTER (WHERE p.key = 'data_snapshot_hash') AS data_snapshot_hash,\n    MAX(p.value) FILTER (WHERE p.key = 'thresholds_version') AS thresholds_version,\n    MAX(p.value) FILTER (WHERE p.key = 'seed') AS seed,\n    MAX(p.value) FILTER (WHERE p.key = 'window_start') AS window_start,\n    MAX(p.value) FILTER (WHERE p.key = 'window_end') AS window_end\n  FROM public.params AS p\n  INNER JOIN recent_runs AS rr ON rr.run_uuid = p.run_uuid\n  GROUP BY p.run_uuid\n)\nSELECT\n  r.run_uuid AS run_id,\n  r.status,\n  to_timestamp(r.start_time / 1000.0) AT TIME ZONE 'UTC' AS started_utc,\n  rm.net_return,\n  rm.sharpe,\n  rm.max_drawdown,\n  rm.trades,\n  rm.hit_rate,\n  rm.fees_total_usd,\n  rm.slippage_total_usd,\n  rm.llm_cost_total_usd,\n  rp.strategy_id,\n  rp.strategy_version,\n  rp.git_commit,\n  rp.data_snapshot_hash,\n  rp.thresholds_version,\n  rp.seed,\n  rp.window_start,\n  rp.window_end\nFROM recent_runs AS r\nLEFT JOIN run_metrics AS rm ON rm.run_uuid = r.run_uuid\nLEFT JOIN run_params AS rp ON rp.run_uuid = r.run_uuid\nORDER BY r.start_time DESC NULLS LAST, r.run_uuid DESC",
+          "refId": "A"
+        }
+      ],
+      "title": "Smoke Backtest Runs (run_id, Metrics & Provenance)",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "postgres",
+        "uid": "mlflow-ro"
+      },
+      "description": "Latest-step metric keys and values for the most recent active smoke backtest MLflow run (strategy_id = 'smoke_swing').",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 10
+      },
+      "id": 2,
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "countRows": false,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ],
+          "show": false
+        },
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "mlflow-ro"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "WITH latest_run AS (\n  SELECT r.run_uuid\n  FROM public.runs AS r\n  WHERE r.lifecycle_stage = 'active'\n    AND EXISTS (\n      SELECT 1\n      FROM public.params AS sp\n      WHERE sp.run_uuid = r.run_uuid\n        AND sp.key = 'strategy_id'\n        AND sp.value = 'smoke_swing'\n    )\n  ORDER BY r.start_time DESC NULLS LAST, r.run_uuid DESC\n  LIMIT 1\n)\nSELECT DISTINCT ON (m.key)\n  r.run_uuid AS run_id,\n  m.key AS metric_key,\n  m.value AS metric_value,\n  m.step\nFROM latest_run AS r\nINNER JOIN public.metrics AS m ON m.run_uuid = r.run_uuid\nWHERE m.is_nan = false\nORDER BY m.key ASC, m.step DESC, m.timestamp DESC",
+          "refId": "A"
+        }
+      ],
+      "title": "Latest Run Metrics (run_id <-> Value)",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "postgres",
+        "uid": "mlflow-ro"
+      },
+      "description": "Whitelisted MlflowParams logged for the most recent active smoke backtest MLflow run (strategy_id = 'smoke_swing').",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 10
+      },
+      "id": 3,
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "countRows": false,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ],
+          "show": false
+        },
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "mlflow-ro"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "WITH latest_run AS (\n  SELECT r.run_uuid\n  FROM public.runs AS r\n  WHERE r.lifecycle_stage = 'active'\n    AND EXISTS (\n      SELECT 1\n      FROM public.params AS sp\n      WHERE sp.run_uuid = r.run_uuid\n        AND sp.key = 'strategy_id'\n        AND sp.value = 'smoke_swing'\n    )\n  ORDER BY r.start_time DESC NULLS LAST, r.run_uuid DESC\n  LIMIT 1\n)\nSELECT\n  r.run_uuid AS run_id,\n  p.key AS param_key,\n  p.value AS param_value\nFROM latest_run AS r\nINNER JOIN public.params AS p ON p.run_uuid = r.run_uuid\nORDER BY p.key ASC",
+          "refId": "A"
+        }
+      ],
+      "title": "Latest Run Logged Params",
+      "type": "table"
+    }
+  ],
+  "refresh": "",
+  "schemaVersion": 39,
+  "tags": [
+    "jev-trading-lab",
+    "mlflow",
+    "smoke-backtest"
+  ],
+  "templating": {
+    "list": []
+  },
+  "time": {
+    "from": "now-7d",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "utc",
+  "title": "Smoke Backtest Runs",
+  "uid": "smoke-backtest",
+  "version": 1
+}
