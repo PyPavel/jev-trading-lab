@@ -6,7 +6,14 @@ from datetime import date
 
 import pytest
 
-from jev_trading_lab.mlflow_params import MlflowParams
+from jev_trading_lab.mlflow_params import (
+    MLFLOW_PARAM_KEYS,
+    PROVENANCE_KEYS,
+    MlflowParams,
+    reject_extra_or_secret_params,
+    validate_logged_params,
+    validate_mlflow_param_mapping,
+)
 
 
 def _params(**overrides: object) -> MlflowParams:
@@ -108,3 +115,57 @@ def test_value_equal_to_a_secret_env_var_is_rejected(
     with pytest.raises(ValueError, match="secret"):
         _params(prompt_hash="plain-looking-value")
     _params(prompt_hash="some-other-value")
+
+
+def test_dsn_and_secret_values_are_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dsn_val = "postgresql://trader_app:" + "pw" + "@postgres:5432/trader"
+    for bad in (
+        dsn_val,
+        "postgres://user@" + "127.0.0.1:5432/db",
+        "https://user:" + "pw" + "@example.test/path",
+        "host=db " + "password=" + "pw",
+        "Bearer " + "sample-tok",
+        "-----BEGIN " + "PRIVATE KEY-----",
+        "api_key=" + "sample",
+    ):
+        with pytest.raises(ValueError, match="secret"):
+            _params(data_snapshot_hash=bad)
+    monkeypatch.setenv("TRADER_PG_DSN", "custom-dsn-env-value")
+    with pytest.raises(ValueError, match="secret"):
+        _params(prompt_hash="custom-dsn-env-value")
+
+
+def test_validate_mlflow_param_mapping_whitelist_and_provenance() -> None:
+    raw: dict[str, object] = {
+        "strategy_id": "swing",
+        "strategy_version": "1",
+        "git_commit": "abc",
+        "data_snapshot_hash": "snap",
+        "model_name": "jev",
+        "model_version": "1",
+        "prompt_hash": "prompt",
+        "cost_model_version": "cost-1",
+        "thresholds_version": "v1",
+        "window_start": "2026-01-01",
+        "window_end": "2026-06-01",
+        "seed": 7,
+    }
+    parsed = validate_mlflow_param_mapping(raw)
+    exported = parsed.to_mlflow_params()
+    assert set(exported.keys()) == MLFLOW_PARAM_KEYS
+    assert PROVENANCE_KEYS <= MLFLOW_PARAM_KEYS
+    assert validate_logged_params(exported) == exported
+
+    with pytest.raises(ValueError, match="whitelist"):
+        validate_mlflow_param_mapping({**raw, "unknown_key": "x"})
+    with pytest.raises(ValueError, match="secret"):
+        validate_mlflow_param_mapping({**raw, "api_key": "x"})
+    with pytest.raises(ValueError, match="secret"):
+        reject_extra_or_secret_params({"password": "x"})
+    for field in PROVENANCE_KEYS:
+        incomplete = dict(raw)
+        del incomplete[field]
+        with pytest.raises(ValueError, match=field):
+            validate_mlflow_param_mapping(incomplete)

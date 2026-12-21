@@ -172,13 +172,16 @@ EXPECTED_SOURCE_HASHES = {
         "874c655d9e81cad93a110254da82a7d204ab43b4fad014fb3c118f57adffc66f"
     ),
     "src/jev_trading_lab/mlflow_params.py": (
-        "ae49191697071a7fcae080d48c082ca6facd290068307136c10a7d2087f6043e"
+        "241d0f245fc7e5f9035234e62a8c73c8915de9b1982f1fd839269a037c8381f9"
     ),
     "src/jev_trading_lab/exporter.py": (
         "1d865a35e25e1ca11aee1fcf8e9475fcaaed170971caf70b69adae720b79e985"
     ),
     "src/jev_trading_lab/gate_report.py": (
         "268fcd4fe424ecc4ad58bbc8d6a46ea4300e5fe0bac1cc67ab721f21fe5ed58b"
+    ),
+    "src/jev_trading_lab/smoke_backtest.py": (
+        "95b5c0632a2098db4699e042a989b8623dbbcd863661f1aa49e6c02b06267296"
     ),
 }
 EXPECTED_PROJECT = {
@@ -411,7 +414,8 @@ jobs:
       - name: Run trial registry guards against Postgres
         run: >
           TRADER_PG_DSN=postgresql://postgres@127.0.0.1:5432/postgres
-          uv run pytest tests/trial_registry/test_postgres_guards.py -q
+          uv run pytest tests/trial_registry/test_postgres_guards.py
+          tests/metrics/test_smoke_backtest.py -q
   prometheus-rules:
     runs-on: ubuntu-latest
     steps:
