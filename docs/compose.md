@@ -9,7 +9,7 @@ Local stack for the trading lab: **postgres 16**, **db-roles** (one-shot), **mlf
 | `mlflow` | Tracking server; Postgres backend store, artifacts in the `mlflow-artifacts` volume | 5000 (`MLFLOW_HOST_PORT`) |
 | `mlflow-grants` | One-shot. After MLflow is healthy and `db-roles` has exited 0, connects as `mlflow` using `/run/secrets/mlflow_db_password` and grants `grafana_ro` `CONNECT` on database `mlflow`, `USAGE` on schema `public`, and `SELECT` on `runs`, `metrics`, and `params`. Exits 0. Idempotent; `docker compose up` runs it again. | none |
 | `prometheus` | Scrapes `trader:9108/metrics` | 9090 (`PROMETHEUS_HOST_PORT`) |
-| `grafana` | Prometheus datasource (uid `prometheus`) and PostgreSQL datasource `mlflow-ro` (uid `mlflow-ro`, database `mlflow`, user `grafana_ro`). No `trader` datasource. Empty "Jev Trading Lab" dashboard folder. | 3000 (`GRAFANA_HOST_PORT`) |
+| `grafana` | Prometheus datasource (uid `prometheus`) and PostgreSQL datasource `mlflow-ro` (uid `mlflow-ro`, database `mlflow`, user `grafana_ro`). No `trader` datasource. Provisioned "Smoke Backtest Runs" dashboard (`uid: smoke-backtest`, `deploy/grafana/dashboards/smoke-backtest.json`) in the "Jev Trading Lab" folder. | 3000 (`GRAFANA_HOST_PORT`) |
 | `trader` | Built from `Dockerfile` and tagged `jev-trading-lab/trader:${TRADER_IMAGE_TAG}`. Runs `python -m jev_trading_lab.exporter` and serves `/metrics` on 9108. The `trader_app` password is read from `/run/secrets/trader_app_password` at startup. | none |
 
 ## Prerequisites
@@ -136,7 +136,10 @@ The init script **creates** `trader_owner`, `trader_app`, `mlflow`, and the two 
    - row counts are unchanged by every denied statement and grow by exactly the appended rows (monotonic);
 4. the MLflow API responds (and reads its Postgres backend);
 5. the Prometheus target `trader` is up;
-6. Grafana's provisioned datasources report health `OK` (Prometheus uid `prometheus` and PostgreSQL `mlflow-ro` uid `mlflow-ro`; no dashboard panels yet, no `trader` datasource); as `grafana_ro`, the panel query joining `runs` and `metrics` on `run_uuid` succeeds, `INSERT` inside a transaction is rejected as read-only, `SHOW statement_timeout` is `30s`, `pg_authid.rolpassword` starts with `SCRAM-SHA-256$` and is not the password, and connecting to `trader` is denied; as `trader_app`, connecting to `mlflow` is denied;
+6. Grafana provisioned datasources, FU-12 `grafana_ro` privilege allowlist, and P2-1c smoke-backtest dashboard verification:
+   - provisioned datasources report health `OK` (Prometheus uid `prometheus` and PostgreSQL `mlflow-ro` uid `mlflow-ro`; no `trader` datasource);
+   - **FU-12 `grafana_ro` privilege allowlist**: in database `mlflow`, `information_schema.role_table_grants` for `grantee = 'grafana_ro'` matches the exact set `{('public','metrics','SELECT'), ('public','params','SELECT'), ('public','runs','SELECT')}` (any missing or extra grant fails); `SELECT` on `public.experiments` and `public.tags` is denied; `has_schema_privilege('grafana_ro', 'public', 'CREATE')` is `false` and live `CREATE TABLE` is denied; `default_transaction_read_only` is `on`, writes in a default transaction are rejected as read-only, and `INSERT`/`UPDATE`/`DELETE` on `runs`/`metrics`/`params` under `SET TRANSACTION READ WRITE` are denied by table ACLs; `pg_roles` flags are least-privilege (`rolsuper=f`, `rolcreatedb=f`, `rolcreaterole=f`, `rolbypassrls=f`, `rolreplication=f`, `rolcanlogin=t`); `SHOW statement_timeout` is `30s`; `pg_default_acl` in `mlflow` has 0 rows; `pg_authid.rolpassword` is a `SCRAM-SHA-256$` verifier; connecting to `trader` is denied for `grafana_ro` and connecting to `mlflow` is denied for `trader_app`;
+   - **P2-1c smoke-backtest dashboard**: all `deploy/grafana/dashboards/*.json` files parse cleanly and bind to datasource `mlflow-ro`; Grafana HTTP API `/api/dashboards/uid/smoke-backtest` serves the provisioned dashboard; a smoke-backtest-schema run is seeded in MLflow and every `rawSql` query from `deploy/grafana/dashboards/smoke-backtest.json` is executed through Grafana `/api/ds/query` against `mlflow-ro`, returning HTTP 200 with non-empty frames matching the seeded `run_uuid`, metrics, and whitelisted params;
 7. no password value appears in `docker compose logs` (all 6 secret files);
 8. `SHOW hba_file` is `/etc/postgresql/pg_hba.conf`, that file contains no `trust` lines, and unauthenticated `psql -U postgres` is rejected on the local socket and on `127.0.0.1`;
 9. no password value appears in `docker compose config` or in container environment from `docker inspect` (including one-shot containers);
@@ -198,5 +201,5 @@ Rollback of a bad change: `git checkout` the previous commit, then `docker compo
 ## Not yet covered
 
 - A clean-VM rehearsal of this stack under libvirt comes later; the timings and checks above were run on the developer PC.
-- Dashboard panels, TLS and reverse proxy, backups/restore drills, and Alertmanager. The trader process serves `/metrics` on 9108.
+- Additional Prometheus/strategy dashboard panels beyond the provisioned `smoke-backtest` dashboard, TLS and reverse proxy, backups/restore drills, and Alertmanager. The trader process serves `/metrics` on 9108.
 - A CI job that runs `deploy/verify.sh` against a compose stack (the `trial-registry` CI job only tests the migration against a plain Postgres service).
