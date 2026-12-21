@@ -761,8 +761,10 @@ class PITGateway:
         """Return a narrower PITGateway capped at ``max_asof_ts`` (R4).
 
         Widening an existing ceiling raises :class:`LookAheadViolationError`.
-        Bars and records strictly past ``max_asof_ts`` are physically excluded
-        from the returned gateway in addition to enforcing the ceiling check.
+        Bars, records, and future-listed universe members strictly past
+        ``max_asof_ts`` are physically excluded from the returned gateway, and
+        any future ``delisted_ts > max_asof_ts`` is masked to ``None``, in
+        addition to enforcing the ceiling check.
         """
         cap_us = to_utc_us(max_asof_ts, name="max_asof_ts")
         if self._max_asof_ts is not None and cap_us > self._max_asof_ts:
@@ -794,11 +796,28 @@ class PITGateway:
                 ):
                     filtered_records.append(rec)
 
+        filtered_universe: list[UniverseMember] = []
+        for member in self._universe_members.values():
+            if member.listed_ts > cap_us:
+                continue
+            masked_delisted = (
+                None
+                if member.delisted_ts is None or member.delisted_ts > cap_us
+                else member.delisted_ts
+            )
+            filtered_universe.append(
+                UniverseMember(
+                    instrument_id=member.instrument_id,
+                    listed_ts=member.listed_ts,
+                    delisted_ts=masked_delisted,
+                )
+            )
+
         resolved_clock = fixed_clock(cap_us) if clock is None else clock
         return PITGateway(
             filtered_bars,
             clock=resolved_clock,
             records=filtered_records,
-            universe=tuple(self._universe_members.values()),
+            universe=tuple(filtered_universe),
             max_asof_ts=cap_us,
         )

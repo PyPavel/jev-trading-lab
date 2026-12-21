@@ -200,13 +200,18 @@ StrategyOrFactory = Strategy | Callable[[], Strategy]
 
 @dataclass(frozen=True, slots=True)
 class WalkForwardConfig:
-    """Pre-registered walk-forward validation configuration (Q3 defaults)."""
+    """Pre-registered walk-forward validation configuration (``METRICS.md`` v1).
+
+    Defaults: 24-month training window (``train_bars=504``), 3-month OOS window
+    (``test_bars=63``), 3-month step (``step_bars=63``), and
+    ``embargo_bars=6`` (``max_horizon_bars + 1`` for ``max_horizon_bars=5``).
+    """
 
     mode: WalkForwardMode = "rolling"
-    train_bars: int = 252
+    train_bars: int = 504
     test_bars: int = 63
     step_bars: int = 63
-    embargo_bars: int = 5
+    embargo_bars: int = 6
     max_horizon_bars: int = 5
 
     def __post_init__(self) -> None:
@@ -513,7 +518,22 @@ class FoldResult:
 
 @dataclass(frozen=True, slots=True)
 class WalkForwardResult:
-    """Aggregated OOS results across all walk-forward folds."""
+    """Aggregated OOS results across all walk-forward folds.
+
+    Fold boundary semantics:
+    - Each fold runs on an isolated :class:`PortfolioLedger` (open positions do
+      not carry across fold boundaries; end-of-fold open positions stay marked
+      to close without forced liquidation).
+    - Capital chains across folds with ``initial_cash_micros =
+      prior_fold.summary.equity_micros``, so the combined OOS equity curve
+      compounds continuously without jumps.
+    - ``combined_summary.unrealized_pnl_micros`` (and
+      ``gross_unrealized_pnl_micros``) is the sum of per-fold end-of-run
+      unrealized PnLs across all folds so that exact zero-tolerance net and
+      gross conservation telescope across the chained fold boundaries, while
+      ``cash_micros``, ``positions_value_micros``, ``equity_micros``,
+      ``open_positions``, and ``last_mark_micros`` reflect the final fold.
+    """
 
     strategy_id: str
     role: EvaluationRole
@@ -746,7 +766,16 @@ def run_walk_forward(
     universe: Sequence[UniverseMember] | None = None,
     role: EvaluationRole = "baseline",
 ) -> WalkForwardResult:
-    """Run strict PIT walk-forward evaluation with train-only ``fit()`` (R4)."""
+    """Run strict PIT walk-forward evaluation with train-only ``fit()`` (R4).
+
+    Each OOS fold starts a fresh :class:`PortfolioLedger` seeded with
+    ``initial_cash_micros = prior_fold.summary.equity_micros`` (starting from
+    ``initial_cash_micros`` on fold 0). End-of-fold open positions remain
+    marked to close without forced liquidation, and ``combined_summary`` sums
+    per-fold ``realized_pnl_micros`` and ``unrealized_pnl_micros`` (as well as
+    gross equivalents, dividends, fees, slippage, and LLM costs) so exact
+    zero-tolerance T6 conservation holds across all chained folds.
+    """
     if not isinstance(config, WalkForwardConfig):
         raise TypeError("config must be a WalkForwardConfig")
     _require_choice(role, name="role", allowed=_VALID_ROLES)

@@ -292,10 +292,15 @@ class BuyAndHoldBaseline:
 
 @dataclass(frozen=True, slots=True)
 class SimpleMomentumConfig:
-    """Immutable pre-registered configuration for Simple Momentum baseline."""
+    """Immutable pre-registered configuration for 12-1 Simple Momentum baseline.
 
-    lookback_bars: int = 20
-    rebalance_every_bars: int = 5
+    Defaults follow ``METRICS.md`` v1: 252-bar lookback skipping the most
+    recent 21 bars (12-1 momentum), rebalanced every 21 bars.
+    """
+
+    lookback_bars: int = 252
+    skip_bars: int = 21
+    rebalance_every_bars: int = 21
     top_k: int = 3
     horizon_bars: int | None = 20
     stop_loss_ppm: int | None = 50_000
@@ -305,7 +310,13 @@ class SimpleMomentumConfig:
     qty_step_units: int = 1
 
     def __post_init__(self) -> None:
-        _require_int(self.lookback_bars, name="lookback_bars", minimum=1)
+        lookback = _require_int(self.lookback_bars, name="lookback_bars", minimum=1)
+        _require_int(
+            self.skip_bars,
+            name="skip_bars",
+            minimum=0,
+            maximum=lookback - 1,
+        )
         _require_int(self.rebalance_every_bars, name="rebalance_every_bars", minimum=1)
         _require_int(self.top_k, name="top_k", minimum=1)
         if self.horizon_bars is not None:
@@ -341,6 +352,7 @@ class SimpleMomentumConfig:
             "price_buffer_ppm": self.price_buffer_ppm,
             "qty_step_units": self.qty_step_units,
             "rebalance_every_bars": self.rebalance_every_bars,
+            "skip_bars": self.skip_bars,
             "stop_loss_ppm": self.stop_loss_ppm,
             "top_k": self.top_k,
         }
@@ -383,18 +395,21 @@ class SimpleMomentumBaseline:
             return ()
 
         needed = self._config.lookback_bars + 1
+        end_offset = -(self._config.skip_bars + 1)
+        start_offset = -(self._config.lookback_bars + 1)
         scored: list[tuple[int, str, MarketBar]] = []
         for sym in snapshot.universe:
             bars = snapshot.get_bars(sym, lookback=needed)
             if len(bars) < needed:
                 continue
-            start_px = bars[0].close_micros
-            end_px = bars[-1].close_micros
+            start_px = bars[start_offset].close_micros
+            end_px = bars[end_offset].close_micros
             delta = end_px - start_px
             ret_ppm = (delta * MICRO) // start_px
             if ret_ppm < self._config.min_return_ppm:
                 continue
             rank_score = (delta * MICRO * MICRO) // start_px
+            # bars[-1] is strictly for sizing and stops, never ranking.
             scored.append((rank_score, sym, bars[-1]))
 
         scored.sort(key=lambda item: (-item[0], item[1]))

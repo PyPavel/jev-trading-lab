@@ -84,13 +84,13 @@ def _assert_no_floats(value: object, path: str = "$") -> None:
 class TestWalkForwardConfigAndFolds:
     """Validation, embargo enforcement, and rolling vs anchored boundaries."""
 
-    def test_default_config_matches_preregistered_q3_defaults(self) -> None:
+    def test_default_config_matches_metrics_v1_defaults(self) -> None:
         cfg = WalkForwardConfig()
         assert cfg.mode == "rolling"
-        assert cfg.train_bars == 252
+        assert cfg.train_bars == 504
         assert cfg.test_bars == 63
         assert cfg.step_bars == 63
-        assert cfg.embargo_bars == 5
+        assert cfg.embargo_bars == 6
         assert cfg.max_horizon_bars == 5
         _assert_no_floats(cfg.to_canonical())
 
@@ -334,6 +334,7 @@ class TestWalkForwardExecutionAndConservation:
             lambda: SimpleMomentumBaseline(
                 SimpleMomentumConfig(
                     lookback_bars=5,
+                    skip_bars=0,
                     rebalance_every_bars=3,
                     top_k=2,
                     horizon_bars=5,
@@ -350,6 +351,7 @@ class TestWalkForwardExecutionAndConservation:
             lambda: SimpleMomentumBaseline(
                 SimpleMomentumConfig(
                     lookback_bars=5,
+                    skip_bars=0,
                     rebalance_every_bars=3,
                     top_k=2,
                     horizon_bars=5,

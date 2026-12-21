@@ -200,6 +200,7 @@ class TestLookAheadCanaryT1:
             SimpleMomentumBaseline(
                 SimpleMomentumConfig(
                     lookback_bars=2,
+                    skip_bars=0,
                     rebalance_every_bars=1,
                     top_k=1,
                     horizon_bars=None,
@@ -498,3 +499,63 @@ class TestPITAvailabilityTimestampsAndUniverse:
         assert not snap_day4.is_in_universe("DEAD")
         assert snap_day4.is_in_universe("LATE")
         assert snap_day4.is_in_universe("SPY")
+
+    def test_capped_at_physically_isolates_future_universe_and_delistings(
+        self,
+    ) -> None:
+        spy_bars = _make_series("SPY", [100, 101, 102, 103, 104, 105])
+        early_dead_bars = _make_series("EARLY_DEAD", [40, 35, 30])
+        future_dead_bars = _make_series("FUT_DEAD", [60, 58, 55, 50, 40])
+        future_listed_bars: list[MarketBar] = []
+        for idx, close_usd in enumerate([200, 205], start=4):
+            open_dt, close_dt = _day_open_close(idx)
+            px = close_usd * MICRO
+            future_listed_bars.append(
+                make_raw_bar(
+                    instrument_id="FUT_IPO",
+                    bar_ts_open=open_dt,
+                    bar_ts_close=close_dt,
+                    open_micros=px,
+                    high_micros=px + MICRO,
+                    low_micros=px - MICRO,
+                    close_micros=px,
+                    volume_units=5_000 * MICRO,
+                )
+            )
+
+        cap_ts = spy_bars[2].available_ts
+        universe = (
+            UniverseMember("SPY", listed_ts=spy_bars[0].available_ts),
+            UniverseMember(
+                "EARLY_DEAD",
+                listed_ts=early_dead_bars[0].available_ts,
+                delisted_ts=early_dead_bars[1].available_ts,
+            ),
+            UniverseMember(
+                "FUT_DEAD",
+                listed_ts=future_dead_bars[0].available_ts,
+                delisted_ts=future_dead_bars[4].available_ts,
+            ),
+            UniverseMember(
+                "FUT_IPO",
+                listed_ts=future_listed_bars[0].available_ts,
+            ),
+        )
+        gw = PITGateway(
+            [*spy_bars, *early_dead_bars, *future_dead_bars, *future_listed_bars],
+            clock=fixed_clock(spy_bars[-1].available_ts),
+            universe=universe,
+        )
+
+        capped = gw.capped_at(cap_ts)
+        # Future-listed member is physically absent from capped gateway metadata.
+        assert "FUT_IPO" not in capped._universe_members
+        assert set(capped._universe_members) == {"EARLY_DEAD", "FUT_DEAD", "SPY"}
+        # Future delisting timestamp (> cap_ts) is physically masked to None.
+        assert capped._universe_members["FUT_DEAD"].delisted_ts is None
+        # Historical delisting timestamp (<= cap_ts) is preserved accurately.
+        assert (
+            capped._universe_members["EARLY_DEAD"].delisted_ts
+            == early_dead_bars[1].available_ts
+        )
+        assert capped.get_universe() == ("FUT_DEAD", "SPY")

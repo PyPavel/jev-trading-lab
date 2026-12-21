@@ -258,6 +258,121 @@ class TestBuyAndHoldBaseline:
 class TestSimpleMomentumBaseline:
     """Simple Momentum ranks strictly on <= asof_ts raw bars and wires stop/horizon."""
 
+    def test_momentum_default_config_and_skip_bars_validation(self) -> None:
+        cfg = SimpleMomentumConfig()
+        assert cfg.lookback_bars == 252
+        assert cfg.skip_bars == 21
+        assert cfg.rebalance_every_bars == 21
+        canonical = cfg.to_canonical()
+        assert canonical["skip_bars"] == 21
+
+        # Changing skip_bars changes canonical hash.
+        cfg_no_skip = SimpleMomentumConfig(skip_bars=0)
+        assert cfg_no_skip.canonical_hash() != cfg.canonical_hash()
+
+        # Boundary valid values: skip_bars=0 and skip_bars=lookback_bars-1.
+        assert SimpleMomentumConfig(lookback_bars=5, skip_bars=0).skip_bars == 0
+        assert SimpleMomentumConfig(lookback_bars=5, skip_bars=4).skip_bars == 4
+
+        # Invalid skip_bars (< 0 or >= lookback_bars) rejected fail-closed.
+        with pytest.raises(ValueError, match="skip_bars"):
+            SimpleMomentumConfig(lookback_bars=10, skip_bars=-1)
+        with pytest.raises(ValueError, match="skip_bars"):
+            SimpleMomentumConfig(lookback_bars=10, skip_bars=10)
+        with pytest.raises(ValueError, match="skip_bars"):
+            SimpleMomentumConfig(lookback_bars=10, skip_bars=15)
+
+    def test_momentum_skip_bars_excludes_most_recent_bars_from_ranking(self) -> None:
+        # 16 bars total (indices 0..15). Evaluate on bar 14 (rebalance_every_bars=14
+        # so first rebalance is bar 0 (insufficient history), second is bar 14).
+        # With lookback_bars=12, skip_bars=4:
+        #   bars[-13] = bar 2, bars[-5] = bar 10, skipped bars = bars 11, 12, 13, 14.
+        # STEADY rises strongly from bar 2 ($100) to bar 10 ($140, +40%), then
+        # dips slightly during the skipped window (bars 11..14) to $130.
+        # SPIKE is flat from bar 2 ($100) to bar 10 ($102, +2%), then rockets
+        # during the skipped window (bars 11..14) to $300 (+200%).
+        steady_closes = [
+            100,
+            100,
+            100,  # bar 2 (start_px)
+            105,
+            110,
+            115,
+            120,
+            125,
+            130,
+            135,
+            140,  # bar 10 (end_px when skip_bars=4)
+            138,  # bar 11 (skipped)
+            136,  # bar 12 (skipped)
+            133,  # bar 13 (skipped)
+            130,  # bar 14 (latest bar -> sizing/stop uses $130, NOT $140)
+            130,  # bar 15 (fill bar)
+        ]
+        spike_closes = [
+            100,
+            100,
+            100,  # bar 2 (start_px)
+            100,
+            100,
+            101,
+            101,
+            101,
+            101,
+            102,
+            102,  # bar 10 (end_px when skip_bars=4)
+            150,  # bar 11 (skipped)
+            200,  # bar 12 (skipped)
+            250,  # bar 13 (skipped)
+            300,  # bar 14 (skipped)
+            300,  # bar 15 (fill bar)
+        ]
+        bars = [
+            *_make_bars_from_closes("STEADY", [p * MICRO for p in steady_closes]),
+            *_make_bars_from_closes("SPIKE", [p * MICRO for p in spike_closes]),
+        ]
+
+        # With skip_bars=4, the spike in bars 11..14 is excluded -> STEADY wins.
+        res_skip = run_backtest(
+            bars,
+            SimpleMomentumBaseline(
+                SimpleMomentumConfig(
+                    lookback_bars=12,
+                    skip_bars=4,
+                    rebalance_every_bars=14,
+                    top_k=1,
+                    horizon_bars=None,
+                    stop_loss_ppm=100_000,  # 10% stop
+                    price_buffer_ppm=0,
+                )
+            ),
+            initial_cash_micros=50_000 * MICRO,
+        )
+        assert len(res_skip.fills) == 1
+        assert res_skip.fills[0].instrument_id == "STEADY"
+        # Stop was computed from latest bar ($130 * 0.9 = $117), not end_px ($140).
+        assert len(res_skip.summary.open_positions) == 1
+        assert res_skip.summary.open_positions[0].stop_micros == 117 * MICRO
+
+        # Sanity control: with skip_bars=0, the recent spike IS included -> SPIKE wins.
+        res_no_skip = run_backtest(
+            bars,
+            SimpleMomentumBaseline(
+                SimpleMomentumConfig(
+                    lookback_bars=12,
+                    skip_bars=0,
+                    rebalance_every_bars=14,
+                    top_k=1,
+                    horizon_bars=None,
+                    stop_loss_ppm=100_000,
+                    price_buffer_ppm=0,
+                )
+            ),
+            initial_cash_micros=50_000 * MICRO,
+        )
+        assert len(res_no_skip.fills) == 1
+        assert res_no_skip.fills[0].instrument_id == "SPIKE"
+
     def test_momentum_selects_uptrending_symbol_and_is_causal(self) -> None:
         up_closes = [(100 + i * 2) * MICRO for i in range(35)]
         down_closes = [(100 - i) * MICRO for i in range(35)]
@@ -270,6 +385,7 @@ class TestSimpleMomentumBaseline:
         ]
         cfg = SimpleMomentumConfig(
             lookback_bars=5,
+            skip_bars=0,
             rebalance_every_bars=3,
             top_k=1,
             horizon_bars=10,
@@ -332,6 +448,7 @@ class TestSimpleMomentumBaseline:
             SimpleMomentumBaseline(
                 SimpleMomentumConfig(
                     lookback_bars=3,
+                    skip_bars=0,
                     rebalance_every_bars=5,
                     top_k=1,
                     horizon_bars=10,
