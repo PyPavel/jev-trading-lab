@@ -1,9 +1,10 @@
-"""Unit and property tests for PortfolioLedger core (P2-2a: T2, T5, T6)."""
+"""Unit and property tests for PortfolioLedger (P2-2a + P2-2b: T2, T5, T6, G3)."""
 
 from __future__ import annotations
 
 import random
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -13,12 +14,17 @@ from hypothesis import strategies as st
 from jev_trading_lab.ledger import (
     MICRO,
     Bar,
+    ClosedTrade,
     ConservationError,
     CostModel,
+    EndOfRunSummary,
+    ExecutionConfig,
     Fill,
+    ForcedLiquidationSensitivity,
     LedgerEvent,
     MarketBar,
     Order,
+    OrderCancel,
     OrderReject,
     PortfolioLedger,
     Position,
@@ -1263,3 +1269,1639 @@ def test_t6_hypothesis_conservation_and_basis_invariants(
                 )
             )
     assert isinstance(OrderReject("o", "s", "A", "BUY", 1, BASE_TS, "r"), OrderReject)
+
+
+# ---------------------------------------------------------------------------
+# P2-2b: Signal exits
+# ---------------------------------------------------------------------------
+
+
+def test_signal_exit_golden_next_open_exact_accounting() -> None:
+    cost_model = CostModel(
+        cost_model_version="sig-exit",
+        commission_per_order_micros=1 * MICRO,
+        half_spread_bps_ppm=200,  # 2 bps
+        slippage_bps_ppm=100,  # 1 bps -> total 3 bps = 300 ppm
+        reg_fee_bps_ppm=50,  # 0.5 bps = 50 ppm on sells
+    )
+    ledger = PortfolioLedger(initial_cash_micros=50_000 * MICRO, cost_model=cost_model)
+    bar0 = _make_bar("AAPL", day=0, open_px=100 * MICRO, close_px=100 * MICRO)
+    bar1 = _make_bar("AAPL", day=1, open_px=100 * MICRO, close_px=108 * MICRO)
+    bar2 = _make_bar("AAPL", day=2, open_px=110 * MICRO, close_px=112 * MICRO)
+
+    ledger.on_bar(bar0)
+    # No-op flat signal exit before any position exists
+    assert (
+        ledger.submit_signal_exit(
+            "AAPL",
+            asof_ts=bar0.bar_ts_close,
+            client_order_id="flat-noop",
+            signal_id="sig-flat",
+        )
+        is None
+    )
+
+    ledger.submit_order(
+        _make_order(
+            "entry-1", "AAPL", "BUY", 10 * MICRO, created_asof_ts=bar0.bar_ts_close
+        )
+    )
+    res1 = ledger.on_bar(bar1)
+    assert len(res1.fills) == 1
+    entry_fill = res1.fills[0]
+    assert entry_fill.exit_reason is None
+    # ref=100, adverse=ceil(100e6 * 300 / 1e6)=30_000 -> px=100.03
+    assert entry_fill.px_micros == 100_030_000
+    assert entry_fill.notional_micros == 1_000_300_000
+    assert entry_fill.commission_micros == 1_000_000
+    assert ledger.closed_trade_count == 0
+
+    # Submit signal exit on bar 1 close -> MUST fill on bar 2 open, never bar 1
+    ev = ledger.submit_signal_exit(
+        "AAPL",
+        asof_ts=bar1.bar_ts_close,
+        client_order_id="sig-exit-1",
+        signal_id="sig-sell",
+    )
+    assert ev is not None
+    assert ev.event_type == "ORDER_ACCEPTED"
+    assert ev.payload["exit_reason"] == "signal"
+    assert ledger.get_position("AAPL").qty_units == 10 * MICRO
+
+    res2 = ledger.on_bar(bar2)
+    assert len(res2.fills) == 1
+    exit_fill = res2.fills[0]
+    assert exit_fill.bar_ts == bar2.bar_ts_open
+    assert exit_fill.exit_reason == "signal"
+    # ref=110, adverse=ceil(110e6 * 300 / 1e6)=33_000 -> px=109.967
+    assert exit_fill.px_micros == 109_967_000
+    assert exit_fill.notional_micros == 1_099_670_000
+    # reg_fee = ceil(50 * 1_099_670_000 / 1_000_000) = ceil(54983.5) = 54_984
+    assert exit_fill.reg_fee_micros == 54_984
+    assert exit_fill.commission_micros == 1_000_000
+    assert "AAPL" not in ledger.positions
+    assert ledger.get_position("AAPL") == Position("AAPL", 0, 0, 0)
+
+    expected_realized = (
+        1_099_670_000 - (1_000_300_000 + 1_000_000) - (1_000_000 + 54_984)
+    )
+    assert ledger.realized_pnl_micros == expected_realized
+    assert ledger.gross_realized_pnl_micros == 1_099_670_000 - 1_000_300_000
+    assert ledger.cash_micros == 50_000 * MICRO + expected_realized
+    assert ledger.closed_trade_count == 1
+    trade = ledger.closed_trades[0]
+    assert isinstance(trade, ClosedTrade)
+    assert trade.exit_reason == "signal"
+    assert trade.bars_held == 1
+    assert trade.realized_pnl_micros == expected_realized
+    _assert_exact_conservation(ledger)
+
+
+# ---------------------------------------------------------------------------
+# P2-2b: Stop exits (normal intraday, gap-down at open, timing, same-bar order)
+# ---------------------------------------------------------------------------
+
+
+def test_stop_exit_normal_intraday_golden() -> None:
+    cost_model = CostModel(
+        cost_model_version="stop-v1",
+        commission_per_order_micros=500_000,
+        half_spread_bps_ppm=200,  # 2 bps
+        slippage_bps_ppm=300,  # 3 bps -> 500 ppm
+        reg_fee_bps_ppm=20,
+    )
+    ledger = PortfolioLedger(initial_cash_micros=20_000 * MICRO, cost_model=cost_model)
+    bar0 = _make_bar("AAPL", day=0, open_px=100 * MICRO, close_px=100 * MICRO)
+    # Day 1: entry @ $100, low stays above $95 stop -> no trigger
+    bar1 = _make_bar(
+        "AAPL",
+        day=1,
+        open_px=100 * MICRO,
+        high_px=103 * MICRO,
+        low_px=96 * MICRO,
+        close_px=101 * MICRO,
+    )
+    # Day 2: open $99 > stop $95 >= low $92 -> normal intraday stop at ref_px=$95
+    bar2 = _make_bar(
+        "AAPL",
+        day=2,
+        open_px=99 * MICRO,
+        high_px=100 * MICRO,
+        low_px=92 * MICRO,
+        close_px=94 * MICRO,
+    )
+
+    ledger.on_bar(bar0)
+    ledger.submit_order(
+        Order(
+            client_order_id="entry-stop",
+            signal_id="sig-e",
+            instrument_id="AAPL",
+            side="BUY",
+            qty_units=10 * MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=bar0.bar_ts_close,
+            earliest_fill_bar_ts=bar1.bar_ts_open,
+            stop_micros=95 * MICRO,
+        )
+    )
+    res1 = ledger.on_bar(bar1)
+    assert len(res1.fills) == 1
+    assert res1.fills[0].side == "BUY"
+    assert ledger.get_position("AAPL").stop_micros == 95 * MICRO
+
+    res2 = ledger.on_bar(bar2)
+    assert len(res2.fills) == 1
+    stop_fill = res2.fills[0]
+    assert stop_fill.side == "SELL"
+    assert stop_fill.exit_reason == "stop"
+    assert stop_fill.ref_px_micros == 95 * MICRO
+    # adverse = ceil(95_000_000 * 500 / 1_000_000) = 47_500 -> px = 94_952_500
+    assert stop_fill.px_micros == 94_952_500
+    assert stop_fill.notional_micros == 949_525_000
+    assert stop_fill.commission_micros == 500_000
+    # reg_fee = ceil(20 * 949_525_000 / 1_000_000) = ceil(18990.5) = 18_991
+    assert stop_fill.reg_fee_micros == 18_991
+    assert "AAPL" not in ledger.positions
+    assert ledger.closed_trade_count == 1
+    assert ledger.closed_trades[0].exit_reason == "stop"
+    assert ledger.closed_trades[0].bars_held == 1
+    _assert_exact_conservation(ledger)
+
+
+def test_stop_exit_gap_down_at_open_fills_at_open_not_stop() -> None:
+    cost_model = CostModel(
+        cost_model_version="gap-down",
+        commission_per_order_micros=1 * MICRO,
+        half_spread_bps_ppm=500,  # 5 bps
+        slippage_bps_ppm=500,  # 5 bps -> 10 bps = 1_000 ppm
+        reg_fee_bps_ppm=0,
+    )
+    ledger = PortfolioLedger(initial_cash_micros=20_000 * MICRO, cost_model=cost_model)
+    bar0 = _make_bar("GAP", day=0, open_px=100 * MICRO, close_px=100 * MICRO)
+    bar1 = _make_bar(
+        "GAP",
+        day=1,
+        open_px=100 * MICRO,
+        high_px=102 * MICRO,
+        low_px=98 * MICRO,
+        close_px=101 * MICRO,
+    )
+    # Day 2 gaps down below $95 stop: open=$85, low=$82
+    bar2 = _make_bar(
+        "GAP",
+        day=2,
+        open_px=85 * MICRO,
+        high_px=96 * MICRO,
+        low_px=82 * MICRO,
+        close_px=90 * MICRO,
+    )
+
+    ledger.on_bar(bar0)
+    ledger.submit_order(
+        Order(
+            client_order_id="gap-buy",
+            signal_id="sig-gap",
+            instrument_id="GAP",
+            side="BUY",
+            qty_units=10 * MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=bar0.bar_ts_close,
+            earliest_fill_bar_ts=bar1.bar_ts_open,
+            stop_micros=95 * MICRO,
+        )
+    )
+    ledger.on_bar(bar1)
+
+    res2 = ledger.on_bar(bar2)
+    assert len(res2.fills) == 1
+    stop_fill = res2.fills[0]
+    assert stop_fill.exit_reason == "stop"
+    # MUST fill at ref_px = min(open=85, stop=95) = $85, NEVER optimistically at $95!
+    assert stop_fill.ref_px_micros == 85 * MICRO
+    # adverse = ceil(85e6 * 1000 / 1e6) = 85_000 -> px = 84_915_000
+    assert stop_fill.px_micros == 84_915_000
+    assert stop_fill.notional_micros == 849_150_000
+    assert stop_fill.commission_micros == 1 * MICRO
+    assert "GAP" not in ledger.positions
+    assert ledger.closed_trade_count == 1
+    assert ledger.closed_trades[0].exit_reason == "stop"
+    _assert_exact_conservation(ledger)
+
+
+def test_stop_set_on_bar_t_never_triggers_on_bar_t_first_live_on_t_plus_1() -> None:
+    ledger = PortfolioLedger(initial_cash_micros=20_000 * MICRO)
+    bar0 = _make_bar("AAPL", day=0, open_px=100 * MICRO, close_px=100 * MICRO)
+    # Day 1 dips to $90 and recovers to $100
+    bar1 = _make_bar(
+        "AAPL",
+        day=1,
+        open_px=100 * MICRO,
+        high_px=101 * MICRO,
+        low_px=90 * MICRO,
+        close_px=100 * MICRO,
+    )
+    # Day 2 dips to $94 (below $95 stop)
+    bar2 = _make_bar(
+        "AAPL",
+        day=2,
+        open_px=100 * MICRO,
+        high_px=100 * MICRO,
+        low_px=94 * MICRO,
+        close_px=96 * MICRO,
+    )
+
+    ledger.on_bar(bar0)
+    # Enter without a stop on day 1 open
+    ledger.submit_order(
+        _make_order("b1", "AAPL", "BUY", 10 * MICRO, created_asof_ts=bar0.bar_ts_close)
+    )
+    ledger.on_bar(bar1)
+    assert ledger.get_position("AAPL").qty_units == 10 * MICRO
+
+    # Set stop at $95 on bar 1 close (even though bar 1 low was $90, must NOT trigger)
+    ev = ledger.set_stop("AAPL", 95 * MICRO, asof_ts=bar1.bar_ts_close)
+    assert ev.event_type == "STOP_UPDATED"
+    assert ev.payload["stop_micros"] == 95 * MICRO
+    assert ledger.get_position("AAPL").qty_units == 10 * MICRO
+    assert ledger.closed_trade_count == 0
+
+    # Also verify a stop set at bar2.bar_ts_open BEFORE on_bar(bar2) does NOT
+    # trigger on bar2 (strictly first live on bar t+1)
+    ledger_same_open = PortfolioLedger(initial_cash_micros=20_000 * MICRO)
+    ledger_same_open.on_bar(bar0)
+    ledger_same_open.submit_order(
+        _make_order("b1", "AAPL", "BUY", 10 * MICRO, created_asof_ts=bar0.bar_ts_close)
+    )
+    ledger_same_open.on_bar(bar1)
+    ledger_same_open.set_stop("AAPL", 95 * MICRO, asof_ts=bar2.bar_ts_open)
+    res2_not_yet = ledger_same_open.on_bar(bar2)
+    assert res2_not_yet.fills == ()
+    assert ledger_same_open.get_position("AAPL").qty_units == 10 * MICRO
+    bar3 = _make_bar(
+        "AAPL",
+        day=3,
+        open_px=98 * MICRO,
+        high_px=99 * MICRO,
+        low_px=94 * MICRO,
+        close_px=95 * MICRO,
+    )
+    res3_live = ledger_same_open.on_bar(bar3)
+    assert len(res3_live.fills) == 1
+    assert res3_live.fills[0].exit_reason == "stop"
+    _assert_exact_conservation(ledger_same_open)
+
+    # Back to primary ledger: stop set on bar 1 close IS first live on bar 2
+    res2 = ledger.on_bar(bar2)
+    assert len(res2.fills) == 1
+    assert res2.fills[0].exit_reason == "stop"
+    assert res2.fills[0].ref_px_micros == 95 * MICRO
+    assert "AAPL" not in ledger.positions
+    _assert_exact_conservation(ledger)
+
+
+def test_same_bar_open_exit_runs_before_stop_no_double_sell() -> None:
+    ledger = PortfolioLedger(initial_cash_micros=20_000 * MICRO)
+    bar0 = _make_bar("AAPL", day=0, open_px=100 * MICRO, close_px=100 * MICRO)
+    bar1 = _make_bar(
+        "AAPL",
+        day=1,
+        open_px=100 * MICRO,
+        high_px=102 * MICRO,
+        low_px=98 * MICRO,
+        close_px=101 * MICRO,
+    )
+    # Day 2 opens at $101 AND later crashes to $80 (well below $95 stop)
+    bar2 = _make_bar(
+        "AAPL",
+        day=2,
+        open_px=101 * MICRO,
+        high_px=101 * MICRO,
+        low_px=80 * MICRO,
+        close_px=85 * MICRO,
+    )
+
+    ledger.on_bar(bar0)
+    ledger.submit_order(
+        Order(
+            client_order_id="entry-1",
+            signal_id="sig-e",
+            instrument_id="AAPL",
+            side="BUY",
+            qty_units=10 * MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=bar0.bar_ts_close,
+            earliest_fill_bar_ts=bar1.bar_ts_open,
+            stop_micros=95 * MICRO,
+        )
+    )
+    ledger.on_bar(bar1)
+
+    # Signal exit submitted on bar 1 close -> fills at bar 2 open ($101), closing
+    # the position BEFORE the intraday stop check runs on bar 2!
+    ledger.submit_signal_exit(
+        "AAPL",
+        asof_ts=bar1.bar_ts_close,
+        client_order_id="exit-open",
+        signal_id="sig-x",
+    )
+    res2 = ledger.on_bar(bar2)
+    assert len(res2.fills) == 1
+    assert res2.rejects == ()
+    assert res2.fills[0].exit_reason == "signal"
+    assert res2.fills[0].ref_px_micros == 101 * MICRO
+    assert "AAPL" not in ledger.positions
+    assert ledger.closed_trade_count == 1
+    assert ledger.cash_micros == 20_010 * MICRO  # +$10 gain from $100 -> $101
+    _assert_exact_conservation(ledger)
+
+
+def test_same_bar_open_entry_runs_before_intraday_stop() -> None:
+    ledger = PortfolioLedger(initial_cash_micros=20_000 * MICRO)
+    bar0 = _make_bar("AAPL", day=0, open_px=100 * MICRO, close_px=100 * MICRO)
+    # Day 1 opens at $100 (entry fills at open) and then crashes to $90 <= $95 stop
+    bar1 = _make_bar(
+        "AAPL",
+        day=1,
+        open_px=100 * MICRO,
+        high_px=100 * MICRO,
+        low_px=90 * MICRO,
+        close_px=92 * MICRO,
+    )
+
+    ledger.on_bar(bar0)
+    ledger.submit_order(
+        Order(
+            client_order_id="entry-and-stop",
+            signal_id="sig-1",
+            instrument_id="AAPL",
+            side="BUY",
+            qty_units=10 * MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=bar0.bar_ts_close,
+            earliest_fill_bar_ts=bar1.bar_ts_open,
+            stop_micros=95 * MICRO,
+        )
+    )
+    res1 = ledger.on_bar(bar1)
+    assert len(res1.fills) == 2
+    assert res1.fills[0].side == "BUY"
+    assert res1.fills[0].px_micros == 100 * MICRO
+    assert res1.fills[1].side == "SELL"
+    assert res1.fills[1].exit_reason == "stop"
+    assert res1.fills[1].px_micros == 95 * MICRO
+    assert "AAPL" not in ledger.positions
+    assert ledger.realized_pnl_micros == -50 * MICRO
+    assert ledger.closed_trade_count == 1
+    _assert_exact_conservation(ledger)
+
+
+# ---------------------------------------------------------------------------
+# P2-2b: Horizon exits & signal/horizon deduplication
+# ---------------------------------------------------------------------------
+
+
+def test_horizon_exit_golden_age_counting_and_next_open_fill() -> None:
+    ledger = PortfolioLedger(initial_cash_micros=50_000 * MICRO)
+    bars = [
+        _make_bar("AAPL", day=0, open_px=100 * MICRO, close_px=100 * MICRO),
+        _make_bar("AAPL", day=1, open_px=100 * MICRO, close_px=102 * MICRO),
+        _make_bar("AAPL", day=2, open_px=103 * MICRO, close_px=105 * MICRO),
+        _make_bar("AAPL", day=3, open_px=106 * MICRO, close_px=108 * MICRO),
+        _make_bar("AAPL", day=4, open_px=112 * MICRO, close_px=115 * MICRO),
+    ]
+    ledger.on_bar(bars[0])
+    ledger.submit_order(
+        Order(
+            client_order_id="h-entry",
+            signal_id="sig-h",
+            instrument_id="AAPL",
+            side="BUY",
+            qty_units=10 * MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=bars[0].bar_ts_close,
+            earliest_fill_bar_ts=bars[1].bar_ts_open,
+            horizon_bars=3,
+        )
+    )
+
+    # Day 1: entry fills @ $100, age after close = 1 (< 3)
+    res1 = ledger.on_bar(bars[1])
+    assert len(res1.fills) == 1
+    assert ledger.position_bars_held("AAPL") == 1
+    assert ledger.open_orders == ()
+
+    # Day 2: age after close = 2 (< 3)
+    res2 = ledger.on_bar(bars[2])
+    assert res2.fills == ()
+    assert ledger.position_bars_held("AAPL") == 2
+    assert ledger.open_orders == ()
+
+    # Day 3: age after close = 3 (== horizon_bars) -> horizon exit queued for Day 4 open
+    res3 = ledger.on_bar(bars[3])
+    assert res3.fills == ()
+    assert ledger.position_bars_held("AAPL") == 3
+    assert len(ledger.open_orders) == 1
+    assert ledger.open_orders[0].side == "SELL"
+    assert ledger.open_orders[0].exit_reason == "horizon"
+    assert ledger.open_orders[0].qty_units == 10 * MICRO
+
+    # Day 4: horizon exit fills at Day 4 open ($112)
+    res4 = ledger.on_bar(bars[4])
+    assert len(res4.fills) == 1
+    fill = res4.fills[0]
+    assert fill.bar_ts == bars[4].bar_ts_open
+    assert fill.exit_reason == "horizon"
+    assert fill.px_micros == 112 * MICRO
+    assert "AAPL" not in ledger.positions
+    assert ledger.realized_pnl_micros == 120 * MICRO
+    assert ledger.closed_trade_count == 1
+    assert ledger.closed_trades[0].exit_reason == "horizon"
+    assert ledger.closed_trades[0].bars_held == 3
+    _assert_exact_conservation(ledger)
+
+
+def test_horizon_and_signal_exit_deduplication_first_event_seq_wins() -> None:
+    # Direction A: horizon fires at Day 2 close (earlier event_seq), then caller
+    # also submits a signal exit at Day 2 close (later event_seq) -> horizon wins!
+    ledger_a = PortfolioLedger(initial_cash_micros=50_000 * MICRO)
+    bars = [
+        _make_bar("AAPL", day=0, open_px=100 * MICRO, close_px=100 * MICRO),
+        _make_bar("AAPL", day=1, open_px=100 * MICRO, close_px=102 * MICRO),
+        _make_bar("AAPL", day=2, open_px=104 * MICRO, close_px=106 * MICRO),
+        _make_bar("AAPL", day=3, open_px=110 * MICRO, close_px=111 * MICRO),
+    ]
+    ledger_a.on_bar(bars[0])
+    ledger_a.submit_order(
+        Order(
+            client_order_id="entry-a",
+            signal_id="sig-a",
+            instrument_id="AAPL",
+            side="BUY",
+            qty_units=10 * MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=bars[0].bar_ts_close,
+            earliest_fill_bar_ts=bars[1].bar_ts_open,
+            horizon_bars=2,
+        )
+    )
+    ledger_a.on_bar(bars[1])
+    ledger_a.on_bar(bars[2])  # queues horizon exit at earlier event_seq
+    assert len(ledger_a.open_orders) == 1
+    assert ledger_a.open_orders[0].exit_reason == "horizon"
+
+    # Strategy also emits signal exit at Day 2 close (later event_seq)
+    ledger_a.submit_signal_exit(
+        "AAPL",
+        asof_ts=bars[2].bar_ts_close,
+        client_order_id="sig-exit-late",
+        signal_id="sig-late",
+    )
+    res3_a = ledger_a.on_bar(bars[3])
+    assert len(res3_a.fills) == 1
+    assert res3_a.fills[0].exit_reason == "horizon"
+    assert res3_a.rejects == ()
+    assert len(res3_a.cancels) == 1
+    assert res3_a.cancels[0].client_order_id == "sig-exit-late"
+    assert res3_a.cancels[0].reason == "duplicate_exit"
+    assert res3_a.cancels[0].exit_reason == "signal"
+    assert "AAPL" not in ledger_a.positions
+    assert ledger_a.closed_trade_count == 1
+    assert ledger_a.closed_trades[0].exit_reason == "horizon"
+    _assert_exact_conservation(ledger_a)
+
+    # Direction B: signal exit accepted FIRST (earlier event_seq) for Day 3 open,
+    # then horizon reaches horizon_bars=2 at Day 2 close -> signal wins!
+    ledger_b = PortfolioLedger(initial_cash_micros=50_000 * MICRO)
+    ledger_b.on_bar(bars[0])
+    ledger_b.submit_order(
+        Order(
+            client_order_id="entry-b",
+            signal_id="sig-b",
+            instrument_id="AAPL",
+            side="BUY",
+            qty_units=10 * MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=bars[0].bar_ts_close,
+            earliest_fill_bar_ts=bars[1].bar_ts_open,
+            horizon_bars=2,
+        )
+    )
+    ledger_b.on_bar(bars[1])
+    # Signal exit scheduled at Day 1 close for Day 3 open (earlier event_seq)
+    ledger_b.submit_signal_exit(
+        "AAPL",
+        asof_ts=bars[1].bar_ts_close,
+        client_order_id="sig-exit-first",
+        signal_id="sig-first",
+        earliest_fill_bar_ts=bars[3].bar_ts_open,
+    )
+    res2_b = ledger_b.on_bar(bars[2])  # horizon fires -> suppressed in favor of signal
+    assert len(res2_b.cancels) == 1
+    assert res2_b.cancels[0].reason == "duplicate_exit"
+    assert res2_b.cancels[0].exit_reason == "horizon"
+
+    res3_b = ledger_b.on_bar(bars[3])
+    assert len(res3_b.fills) == 1
+    assert res3_b.fills[0].exit_reason == "signal"
+    assert res3_b.fills[0].client_order_id == "sig-exit-first"
+    assert res3_b.rejects == ()
+    assert "AAPL" not in ledger_b.positions
+    assert ledger_b.closed_trade_count == 1
+    assert ledger_b.closed_trades[0].exit_reason == "signal"
+    _assert_exact_conservation(ledger_b)
+
+
+# ---------------------------------------------------------------------------
+# P2-2b: Partial fills + participation cap (DAY cancel, carry_bars, no_volume)
+# ---------------------------------------------------------------------------
+
+
+def test_participation_cap_partial_fill_day_cancels_remainder_and_floor_exact() -> None:
+    cost_model = CostModel(
+        cost_model_version="cap-day",
+        commission_per_order_micros=500_000,
+        commission_bps_ppm=100,
+        reg_fee_bps_ppm=20,
+    )
+    # 10% participation cap (100_000 ppm)
+    ledger = PortfolioLedger(
+        initial_cash_micros=100_000 * MICRO,
+        cost_model=cost_model,
+        participation_cap_ppm=100_000,
+    )
+    bar0 = _make_bar(
+        "AAPL",
+        day=0,
+        open_px=100 * MICRO,
+        close_px=100 * MICRO,
+        volume_units=100 * MICRO,
+    )
+    # volume = 100_000_009 micro-units -> floor(100_000 * 100_000_009 / 1_000_000)
+    # = 10_000_000 micro-units (strict integer floor, NOT rounded up to 10_000_001!)
+    bar1 = _make_bar(
+        "AAPL",
+        day=1,
+        open_px=100 * MICRO,
+        close_px=105 * MICRO,
+        volume_units=100_000_009,
+    )
+    bar2 = _make_bar(
+        "AAPL",
+        day=2,
+        open_px=105 * MICRO,
+        close_px=106 * MICRO,
+        volume_units=500 * MICRO,
+    )
+
+    ledger.on_bar(bar0)
+    ledger.submit_order(
+        _make_order(
+            "buy-25", "AAPL", "BUY", 25 * MICRO, created_asof_ts=bar0.bar_ts_close
+        )
+    )
+    res1 = ledger.on_bar(bar1)
+    assert len(res1.fills) == 1
+    fill1 = res1.fills[0]
+    assert fill1.qty_units == 10 * MICRO  # strict floor
+    assert fill1.partial is True
+    assert len(res1.cancels) == 1
+    cancel1 = res1.cancels[0]
+    assert isinstance(cancel1, OrderCancel)
+    assert cancel1.client_order_id == "buy-25"
+    assert cancel1.filled_qty_units == 10 * MICRO
+    assert cancel1.cancelled_qty_units == 15 * MICRO
+    assert cancel1.reason == "participation_cap_remainder"
+    assert ledger.open_orders == ()
+    assert any(
+        e.event_type == "ORDER_CANCELLED"
+        and e.payload["cancelled_qty_units"] == 15 * MICRO
+        for e in ledger.events
+    )
+
+    # Bar 2 should NOT fill any remainder because DAY cancelled it on bar 1
+    res2 = ledger.on_bar(bar2)
+    assert res2.fills == ()
+    assert ledger.get_position("AAPL").qty_units == 10 * MICRO
+    _assert_exact_conservation(ledger)
+
+
+def test_participation_cap_carry_bars_fills_across_bars_and_expires() -> None:
+    cost_model = CostModel(
+        cost_model_version="cap-carry",
+        commission_per_order_micros=100_000,  # $0.10 per partial fill
+        reg_fee_bps_ppm=10,
+    )
+    # 10% participation cap
+    ledger = PortfolioLedger(
+        initial_cash_micros=100_000 * MICRO,
+        cost_model=cost_model,
+        participation_cap_ppm=100_000,
+    )
+    bar0 = _make_bar("AAPL", day=0, open_px=100 * MICRO, close_px=100 * MICRO)
+    # Volume 400 -> max 40 shares/bar
+    bar1 = _make_bar(
+        "AAPL",
+        day=1,
+        open_px=100 * MICRO,
+        close_px=102 * MICRO,
+        volume_units=400 * MICRO,
+    )
+    bar2 = _make_bar(
+        "AAPL",
+        day=2,
+        open_px=104 * MICRO,
+        close_px=105 * MICRO,
+        volume_units=400 * MICRO,
+    )
+    bar3 = _make_bar(
+        "AAPL",
+        day=3,
+        open_px=106 * MICRO,
+        close_px=108 * MICRO,
+        volume_units=400 * MICRO,
+    )
+    # For exit test: volume 300 -> max 30 shares/bar, with carry_bars=1 (2 bars max)
+    bar4 = _make_bar(
+        "AAPL",
+        day=4,
+        open_px=110 * MICRO,
+        close_px=111 * MICRO,
+        volume_units=300 * MICRO,
+    )
+    bar5 = _make_bar(
+        "AAPL",
+        day=5,
+        open_px=112 * MICRO,
+        close_px=113 * MICRO,
+        volume_units=300 * MICRO,
+    )
+    bar6 = _make_bar(
+        "AAPL",
+        day=6,
+        open_px=115 * MICRO,
+        close_px=115 * MICRO,
+        volume_units=500 * MICRO,
+    )
+
+    ledger.on_bar(bar0)
+    # Buy 100 shares with carry_bars=2 -> fills 40 (day 1), 40 (day 2), 20 (day 3)
+    ledger.submit_order(
+        Order(
+            client_order_id="carry-buy",
+            signal_id="sig-cb",
+            instrument_id="AAPL",
+            side="BUY",
+            qty_units=100 * MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=bar0.bar_ts_close,
+            earliest_fill_bar_ts=bar1.bar_ts_open,
+            tif="CARRY",
+            carry_bars=2,
+        )
+    )
+    res1 = ledger.on_bar(bar1)
+    assert len(res1.fills) == 1
+    assert res1.fills[0].qty_units == 40 * MICRO
+    assert res1.fills[0].partial is True
+    assert res1.cancels == ()
+    assert len(ledger.open_orders) == 1
+    assert ledger.open_orders[0].qty_units == 60 * MICRO
+    assert ledger.open_orders[0].carry_bars == 1
+    _assert_exact_conservation(ledger)
+
+    res2 = ledger.on_bar(bar2)
+    assert len(res2.fills) == 1
+    assert res2.fills[0].qty_units == 40 * MICRO
+    assert res2.fills[0].partial is True
+    assert len(ledger.open_orders) == 1
+    assert ledger.open_orders[0].qty_units == 20 * MICRO
+    assert ledger.open_orders[0].carry_bars == 0
+    _assert_exact_conservation(ledger)
+
+    res3 = ledger.on_bar(bar3)
+    assert len(res3.fills) == 1
+    assert res3.fills[0].qty_units == 20 * MICRO
+    assert res3.fills[0].partial is False
+    assert ledger.open_orders == ()
+    assert ledger.get_position("AAPL").qty_units == 100 * MICRO
+    # Fee charged per partial fill: 3 * $0.10 = $0.30
+    assert ledger.fees_total_micros == 300_000
+    _assert_exact_conservation(ledger)
+
+    # Now sell 100 shares with carry_bars=1: day 4 fills 30, day 5 fills 30 and
+    # expires/cancels the remaining 40 shares!
+    ledger.submit_signal_exit(
+        "AAPL",
+        asof_ts=bar3.bar_ts_close,
+        client_order_id="carry-sell",
+        signal_id="sig-cs",
+        carry_bars=1,
+    )
+    res4 = ledger.on_bar(bar4)
+    assert len(res4.fills) == 1
+    assert res4.fills[0].qty_units == 30 * MICRO
+    assert res4.fills[0].partial is True
+    assert res4.cancels == ()
+    assert ledger.closed_trade_count == 0
+    _assert_exact_conservation(ledger)
+
+    res5 = ledger.on_bar(bar5)
+    assert len(res5.fills) == 1
+    assert res5.fills[0].qty_units == 30 * MICRO
+    assert res5.fills[0].partial is True
+    assert len(res5.cancels) == 1
+    assert res5.cancels[0].cancelled_qty_units == 40 * MICRO
+    assert ledger.open_orders == ()
+    assert ledger.get_position("AAPL").qty_units == 40 * MICRO
+    assert ledger.closed_trade_count == 0
+    _assert_exact_conservation(ledger)
+
+    # Final close of remaining 40 shares removes exact remaining basis (0 residual)
+    ledger.submit_signal_exit(
+        "AAPL",
+        asof_ts=bar5.bar_ts_close,
+        client_order_id="final-sell",
+        signal_id="sig-fs",
+    )
+    res6 = ledger.on_bar(bar6)
+    assert len(res6.fills) == 1
+    assert res6.fills[0].qty_units == 40 * MICRO
+    assert res6.fills[0].partial is False
+    assert "AAPL" not in ledger.positions
+    assert ledger.get_position("AAPL") == Position("AAPL", 0, 0, 0)
+    assert ledger.closed_trade_count == 1
+    _assert_exact_conservation(ledger)
+
+
+def test_participation_cap_missing_volume_rejects_no_volume_fail_closed() -> None:
+    ledger = PortfolioLedger(
+        initial_cash_micros=50_000 * MICRO,
+        participation_cap_ppm=100_000,
+    )
+    bar0 = _make_bar(
+        "AAPL",
+        day=0,
+        open_px=100 * MICRO,
+        close_px=100 * MICRO,
+        volume_units=1000 * MICRO,
+    )
+    bar1_no_vol = _make_bar(
+        "AAPL", day=1, open_px=100 * MICRO, close_px=102 * MICRO, volume_units=None
+    )
+    bar2_zero_vol = _make_bar(
+        "AAPL", day=2, open_px=102 * MICRO, close_px=103 * MICRO, volume_units=0
+    )
+
+    ledger.on_bar(bar0)
+    ledger.submit_order(
+        _make_order(
+            "o-novol", "AAPL", "BUY", 10 * MICRO, created_asof_ts=bar0.bar_ts_close
+        )
+    )
+    res1 = ledger.on_bar(bar1_no_vol)
+    assert res1.fills == ()
+    assert len(res1.rejects) == 1
+    assert res1.rejects[0].reason == "no_volume"
+    assert ledger.positions == {}
+    assert ledger.cash_micros == 50_000 * MICRO
+    assert ledger.open_orders == ()
+
+    # Zero volume with carry_bars=0 produces 0 fills and cancels at end of bar
+    ledger.submit_order(
+        _make_order(
+            "o-zerovol",
+            "AAPL",
+            "BUY",
+            10 * MICRO,
+            created_asof_ts=bar1_no_vol.bar_ts_close,
+        )
+    )
+    res2 = ledger.on_bar(bar2_zero_vol)
+    assert res2.fills == ()
+    assert res2.rejects == ()
+    assert len(res2.cancels) == 1
+    assert res2.cancels[0].reason == "participation_cap_zero_fill"
+    assert res2.cancels[0].cancelled_qty_units == 10 * MICRO
+    _assert_exact_conservation(ledger)
+
+
+def test_participation_cap_shared_across_orders_and_oversell_fails_closed() -> None:
+    # 10% cap on volume 100 -> max 10 shares total across the bar
+    ledger = PortfolioLedger(
+        initial_cash_micros=50_000 * MICRO,
+        participation_cap_ppm=100_000,
+    )
+    bar0 = _make_bar(
+        "AAPL",
+        day=0,
+        open_px=100 * MICRO,
+        close_px=100 * MICRO,
+        volume_units=100 * MICRO,
+    )
+    bar1 = _make_bar(
+        "AAPL",
+        day=1,
+        open_px=100 * MICRO,
+        close_px=101 * MICRO,
+        volume_units=100 * MICRO,
+    )
+    bar2 = _make_bar(
+        "AAPL",
+        day=2,
+        open_px=102 * MICRO,
+        close_px=103 * MICRO,
+        volume_units=50 * MICRO,
+    )
+
+    ledger.on_bar(bar0)
+    # Two BUY orders of 8 shares each on same bar -> first gets 8, second capped at 2
+    ledger.submit_order(
+        _make_order(
+            "split-1", "AAPL", "BUY", 8 * MICRO, created_asof_ts=bar0.bar_ts_close
+        )
+    )
+    ledger.submit_order(
+        _make_order(
+            "split-2", "AAPL", "BUY", 8 * MICRO, created_asof_ts=bar0.bar_ts_close
+        )
+    )
+    res1 = ledger.on_bar(bar1)
+    assert len(res1.fills) == 2
+    assert res1.fills[0].qty_units == 8 * MICRO
+    assert res1.fills[0].partial is False
+    assert res1.fills[1].qty_units == 2 * MICRO
+    assert res1.fills[1].partial is True
+    assert ledger.get_position("AAPL").qty_units == 10 * MICRO
+
+    # Attempt oversell of 12 shares when holding 10 and bar cap is 5:
+    # MUST reject fail-closed as insufficient_position, NEVER partially fill 5!
+    ledger.submit_order(
+        _make_order(
+            "oversell-cap",
+            "AAPL",
+            "SELL",
+            12 * MICRO,
+            created_asof_ts=bar1.bar_ts_close,
+        )
+    )
+    res2 = ledger.on_bar(bar2)
+    assert res2.fills == ()
+    assert len(res2.rejects) == 1
+    assert res2.rejects[0].reason == "insufficient_position"
+    assert ledger.get_position("AAPL").qty_units == 10 * MICRO
+    _assert_exact_conservation(ledger)
+
+
+def test_horizon_exit_at_open_runs_before_intraday_stop_no_double_sell() -> None:
+    ledger = PortfolioLedger(initial_cash_micros=20_000 * MICRO)
+    bar0 = _make_bar("AAPL", day=0, open_px=100 * MICRO, close_px=100 * MICRO)
+    bar1 = _make_bar(
+        "AAPL",
+        day=1,
+        open_px=100 * MICRO,
+        high_px=102 * MICRO,
+        low_px=98 * MICRO,
+        close_px=101 * MICRO,
+    )
+    # Day 2 opens at $101 and crashes intraday to $80 (below $95 stop)
+    bar2 = _make_bar(
+        "AAPL",
+        day=2,
+        open_px=101 * MICRO,
+        high_px=101 * MICRO,
+        low_px=80 * MICRO,
+        close_px=82 * MICRO,
+    )
+    ledger.on_bar(bar0)
+    ledger.submit_order(
+        Order(
+            client_order_id="entry-hz-stop",
+            signal_id="sig-hs",
+            instrument_id="AAPL",
+            side="BUY",
+            qty_units=10 * MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=bar0.bar_ts_close,
+            earliest_fill_bar_ts=bar1.bar_ts_open,
+            stop_micros=95 * MICRO,
+            horizon_bars=1,
+        )
+    )
+    ledger.on_bar(
+        bar1
+    )  # fills entry; age reaches 1 == horizon_bars -> queues horizon exit
+    assert len(ledger.open_orders) == 1
+    assert ledger.open_orders[0].exit_reason == "horizon"
+
+    res2 = ledger.on_bar(bar2)
+    assert len(res2.fills) == 1
+    assert res2.rejects == ()
+    assert res2.fills[0].exit_reason == "horizon"
+    assert res2.fills[0].ref_px_micros == 101 * MICRO
+    assert "AAPL" not in ledger.positions
+    assert ledger.closed_trade_count == 1
+    assert ledger.closed_trades[0].exit_reason == "horizon"
+    _assert_exact_conservation(ledger)
+
+
+# ---------------------------------------------------------------------------
+# P2-2b: End-of-run marking & non-mutating forced liquidation sensitivity
+# ---------------------------------------------------------------------------
+
+
+def test_end_of_run_marking_and_forced_liquidation_sensitivity() -> None:
+    cost_model = CostModel(
+        cost_model_version="eor-v1",
+        commission_per_order_micros=1 * MICRO,
+        half_spread_bps_ppm=300,  # 3 bps
+        slippage_bps_ppm=200,  # 2 bps -> 500 ppm
+        reg_fee_bps_ppm=50,
+    )
+    ledger = PortfolioLedger(initial_cash_micros=100_000 * MICRO, cost_model=cost_model)
+    b0 = [
+        _make_bar("AAPL", day=0, open_px=100 * MICRO, close_px=100 * MICRO),
+        _make_bar("MSFT", day=0, open_px=200 * MICRO, close_px=200 * MICRO),
+    ]
+    b1 = [
+        _make_bar("AAPL", day=1, open_px=100 * MICRO, close_px=105 * MICRO),
+        _make_bar("MSFT", day=1, open_px=200 * MICRO, close_px=210 * MICRO),
+    ]
+    b2 = [
+        _make_bar("AAPL", day=2, open_px=106 * MICRO, close_px=108 * MICRO),
+        _make_bar("MSFT", day=2, open_px=212 * MICRO, close_px=220 * MICRO),
+    ]
+
+    ledger.process_bars(b0, asof_ts=b0[0].bar_ts_close)
+    ledger.submit_order(
+        _make_order(
+            "buy-aapl", "AAPL", "BUY", 10 * MICRO, created_asof_ts=b0[0].bar_ts_close
+        )
+    )
+    ledger.submit_order(
+        _make_order(
+            "buy-msft", "MSFT", "BUY", 10 * MICRO, created_asof_ts=b0[0].bar_ts_close
+        )
+    )
+    ledger.process_bars(b1, asof_ts=b1[0].bar_ts_close)
+
+    # Close AAPL completely (1 closed round-trip); leave MSFT open at end of run
+    ledger.submit_signal_exit(
+        "AAPL",
+        asof_ts=b1[0].bar_ts_close,
+        client_order_id="sell-aapl",
+        signal_id="sig-aapl-x",
+    )
+    ledger.process_bars(b2, asof_ts=b2[0].bar_ts_close)
+
+    summary = ledger.finalize_run()
+    assert isinstance(summary, EndOfRunSummary)
+    assert summary.closed_trades == 1
+    assert summary.trades == 1  # G3 counts closed round-trips ONLY (MSFT not counted)
+    assert len(summary.open_positions) == 1
+    assert summary.open_positions[0].instrument_id == "MSFT"
+    assert summary.last_mark_micros["MSFT"] == 220 * MICRO
+    assert summary.positions_value_micros == 2_200 * MICRO
+    assert summary.unrealized_pnl_micros > 0
+    assert summary.state_hash == ledger.state_hash()
+
+    # Forced liquidation sensitivity MUST NOT mutate ledger state
+    hash_before = ledger.state_hash()
+    events_hash_before = ledger.events_hash()
+    cash_before = ledger.cash_micros
+    positions_before = dict(ledger.positions)
+    closed_before = ledger.closed_trades
+
+    sens = ledger.forced_liquidation_sensitivity()
+    assert isinstance(sens, ForcedLiquidationSensitivity)
+    assert sens.unliquidatable_instruments == ()
+    assert len(sens.liquidated_positions) == 1
+    est = sens.liquidated_positions[0]
+    assert est.instrument_id == "MSFT"
+    assert est.mark_px_micros == 220 * MICRO
+    # adverse = ceil(220e6 * 500 / 1e6) = 110_000 -> est_fill_px = 219_890_000
+    assert est.est_fill_px_micros == 219_890_000
+    assert est.est_notional_micros == 2_198_900_000
+    assert est.est_slippage_micros == 1_100_000
+    assert est.est_commission_micros == 1_000_000
+    # reg_fee = ceil(50 * 2_198_900_000 / 1_000_000) = 109_945
+    assert est.est_reg_fee_micros == 109_945
+    assert sens.extra_fees_micros == 1_109_945
+    assert sens.extra_slippage_micros == 1_100_000
+    assert (
+        sens.liquidation_cost_micros
+        == sens.extra_fees_micros + sens.extra_slippage_micros
+    )
+    assert (
+        sens.liquidated_equity_micros
+        == summary.equity_micros - sens.liquidation_cost_micros
+    )
+    assert sens.est_closed_trades == 2
+
+    # Ledger state completely untouched
+    assert ledger.state_hash() == hash_before
+    assert ledger.events_hash() == events_hash_before
+    assert ledger.cash_micros == cash_before
+    assert dict(ledger.positions) == positions_before
+    assert ledger.closed_trades == closed_before
+    _assert_exact_conservation(ledger)
+
+
+# ---------------------------------------------------------------------------
+# CR + QA Follow-ups from P2-2a
+# ---------------------------------------------------------------------------
+
+
+def test_impact_coeff_ppm_adverse_integer_impact_and_no_volume_reject() -> None:
+    # 1% (10_000 ppm) linear impact at 100% bar participation
+    cost_model = CostModel(
+        cost_model_version="impact-v1",
+        impact_coeff_ppm=10_000,
+    )
+    ledger = PortfolioLedger(initial_cash_micros=100_000 * MICRO, cost_model=cost_model)
+    bar0 = _make_bar(
+        "AAPL",
+        day=0,
+        open_px=100 * MICRO,
+        close_px=100 * MICRO,
+        volume_units=1000 * MICRO,
+    )
+    # 10% participation (100 / 1000) -> 10 bps = 1_000 ppm impact = $0.10 per share
+    bar1 = _make_bar(
+        "AAPL",
+        day=1,
+        open_px=100 * MICRO,
+        close_px=100 * MICRO,
+        volume_units=1000 * MICRO,
+    )
+    # Missing volume -> MUST fail-closed with "no_volume" when impact_coeff_ppm > 0
+    bar2_novol = _make_bar(
+        "AAPL", day=2, open_px=100 * MICRO, close_px=100 * MICRO, volume_units=None
+    )
+    # Zero volume -> MUST fail-closed with "no_volume" when impact_coeff_ppm > 0
+    bar3_zerovol = _make_bar(
+        "AAPL", day=3, open_px=100 * MICRO, close_px=100 * MICRO, volume_units=0
+    )
+    # 20% participation sell (100 / 500) -> 20 bps = 2_000 ppm = $0.20 per share adverse
+    bar4 = _make_bar(
+        "AAPL",
+        day=4,
+        open_px=100 * MICRO,
+        close_px=100 * MICRO,
+        volume_units=500 * MICRO,
+    )
+
+    ledger.on_bar(bar0)
+    ledger.submit_order(
+        _make_order(
+            "imp-buy", "AAPL", "BUY", 100 * MICRO, created_asof_ts=bar0.bar_ts_close
+        )
+    )
+    res1 = ledger.on_bar(bar1)
+    assert len(res1.fills) == 1
+    assert res1.fills[0].px_micros == 100_100_000  # $100.10
+    assert res1.fills[0].slippage_micros == 10 * MICRO  # 100 * $0.10
+
+    # Sell on bar2 (volume=None) -> rejected no_volume
+    ledger.submit_order(
+        _make_order(
+            "imp-sell-novol",
+            "AAPL",
+            "SELL",
+            100 * MICRO,
+            created_asof_ts=bar1.bar_ts_close,
+        )
+    )
+    res2 = ledger.on_bar(bar2_novol)
+    assert res2.fills == ()
+    assert len(res2.rejects) == 1
+    assert res2.rejects[0].reason == "no_volume"
+
+    # Forced liquidation sensitivity reports AAPL unliquidatable if last bar had
+    # volume_units=None while impact_coeff_ppm > 0.
+    sens_novol = ledger.forced_liquidation_sensitivity()
+    assert sens_novol.unliquidatable_instruments == ("AAPL",)
+
+    # Sell on bar3 (volume=0) -> rejected no_volume
+    ledger.submit_order(
+        _make_order(
+            "imp-sell-zero",
+            "AAPL",
+            "SELL",
+            100 * MICRO,
+            created_asof_ts=bar2_novol.bar_ts_close,
+        )
+    )
+    res3 = ledger.on_bar(bar3_zerovol)
+    assert res3.fills == ()
+    assert len(res3.rejects) == 1
+    assert res3.rejects[0].reason == "no_volume"
+
+    # Sell on bar4 (volume=500) -> 20% participation -> $99.80
+    ledger.submit_order(
+        _make_order(
+            "imp-sell-ok",
+            "AAPL",
+            "SELL",
+            100 * MICRO,
+            created_asof_ts=bar3_zerovol.bar_ts_close,
+        )
+    )
+    res4 = ledger.on_bar(bar4)
+    assert len(res4.fills) == 1
+    assert res4.fills[0].px_micros == 99_800_000  # $99.80
+    assert res4.fills[0].slippage_micros == 20 * MICRO  # 100 * $0.20
+    assert ledger.slippage_total_micros == 30 * MICRO
+    assert ledger.realized_pnl_micros == -30 * MICRO
+    _assert_exact_conservation(ledger)
+
+
+def test_two_phase_process_bars_cross_symbol_rebalance_ticker_order_independent() -> (
+    None
+):
+    cost_model = CostModel(
+        cost_model_version="rebal",
+        commission_per_order_micros=1 * MICRO,
+        half_spread_bps_ppm=100,
+    )
+
+    def run_rebalance(sell_sym: str, buy_sym: str) -> PortfolioLedger:
+        # Exact cash to buy 100 shares of sell_sym @ $100.01 + $1 fee = $10,002
+        # Leaving $0 spare cash before rebalancing into buy_sym!
+        initial_cash = 10_002 * MICRO
+        ledger = PortfolioLedger(
+            initial_cash_micros=initial_cash, cost_model=cost_model
+        )
+        day0 = [
+            _make_bar(sell_sym, day=0, open_px=100 * MICRO, close_px=100 * MICRO),
+            _make_bar(buy_sym, day=0, open_px=100 * MICRO, close_px=100 * MICRO),
+        ]
+        # Day 1: enter sell_sym @ $100 -> cash becomes $0
+        day1 = [
+            _make_bar(sell_sym, day=1, open_px=100 * MICRO, close_px=110 * MICRO),
+            _make_bar(buy_sym, day=1, open_px=100 * MICRO, close_px=100 * MICRO),
+        ]
+        # Day 2: rebalance! Sell 100 sell_sym @ $110 -> releases ~$10,998 cash ->
+        # buy 100 buy_sym @ $100 (~$10,002) MUST succeed regardless of ticker order!
+        day2 = [
+            _make_bar(sell_sym, day=2, open_px=110 * MICRO, close_px=110 * MICRO),
+            _make_bar(buy_sym, day=2, open_px=100 * MICRO, close_px=105 * MICRO),
+        ]
+
+        ledger.process_bars(day0, asof_ts=day0[0].bar_ts_close)
+        ledger.submit_order(
+            _make_order(
+                "init-buy",
+                sell_sym,
+                "BUY",
+                100 * MICRO,
+                created_asof_ts=day0[0].bar_ts_close,
+            )
+        )
+        ledger.process_bars(day1, asof_ts=day1[0].bar_ts_close)
+        assert ledger.cash_micros == 0
+
+        ledger.submit_order(
+            _make_order(
+                "rebal-sell",
+                sell_sym,
+                "SELL",
+                100 * MICRO,
+                created_asof_ts=day1[0].bar_ts_close,
+            )
+        )
+        ledger.submit_order(
+            _make_order(
+                "rebal-buy",
+                buy_sym,
+                "BUY",
+                100 * MICRO,
+                created_asof_ts=day1[0].bar_ts_close,
+            )
+        )
+        ledger.process_bars(day2, asof_ts=day2[0].bar_ts_close)
+        _assert_exact_conservation(ledger)
+        return ledger
+
+    # Case 1: sell ZZZ, buy AAA (alphabetically BUY ticker precedes SELL ticker!)
+    rebal_zzz_to_aaa = run_rebalance("ZZZ", "AAA")
+    # Case 2: sell AAA, buy ZZZ (alphabetically SELL ticker precedes BUY ticker!)
+    rebal_aaa_to_zzz = run_rebalance("AAA", "ZZZ")
+
+    assert len(rebal_zzz_to_aaa.fills) == 3
+    assert len(rebal_aaa_to_zzz.fills) == 3
+    assert rebal_zzz_to_aaa.rejects == ()
+    assert rebal_aaa_to_zzz.rejects == ()
+    assert rebal_zzz_to_aaa.cash_micros == rebal_aaa_to_zzz.cash_micros
+    assert rebal_zzz_to_aaa.realized_pnl_micros == rebal_aaa_to_zzz.realized_pnl_micros
+    assert (
+        rebal_zzz_to_aaa.unrealized_pnl_micros == rebal_aaa_to_zzz.unrealized_pnl_micros
+    )
+    assert rebal_zzz_to_aaa.equity_micros == rebal_aaa_to_zzz.equity_micros
+    assert (
+        rebal_zzz_to_aaa.positions_value_micros
+        == rebal_aaa_to_zzz.positions_value_micros
+    )
+    assert rebal_zzz_to_aaa.get_position("AAA").qty_units == 100 * MICRO
+    assert rebal_aaa_to_zzz.get_position("ZZZ").qty_units == 100 * MICRO
+    assert "ZZZ" not in rebal_zzz_to_aaa.positions
+    assert "AAA" not in rebal_aaa_to_zzz.positions
+
+
+def test_ledger_event_payload_deep_immutability() -> None:
+    nested_list: list[Any] = [1, {"inner": [10, 20]}]
+    nested_dict: dict[str, Any] = {"deep": nested_list}
+    nested_set: set[Any] = {3, 1, 2}
+    caller_payload: dict[str, Any] = {
+        "dict": nested_dict,
+        "list": nested_list,
+        "set": nested_set,
+    }
+
+    event = LedgerEvent(
+        event_seq=1,
+        event_type="LLM_COST",
+        asof_ts=BASE_TS,
+        instrument_id=None,
+        payload=caller_payload,
+    )
+    hash_before = event.canonical_hash()
+
+    # Mutate all caller-held containers after event construction
+    caller_payload["injected"] = 999
+    nested_dict["deep"] = "tampered"
+    nested_list.append(42)
+    nested_list[1]["inner"].append(30)
+    nested_set.add(99)
+
+    # Emitted LedgerEvent must be completely unaffected and deeply frozen
+    assert "injected" not in event.payload
+    assert isinstance(event.payload, MappingProxyType)
+    assert isinstance(event.payload["dict"], MappingProxyType)
+    assert isinstance(event.payload["list"], tuple)
+    assert isinstance(event.payload["set"], tuple)
+    assert event.payload["set"] == (1, 2, 3)
+
+    inner_dict = event.payload["dict"]["deep"][1]  # type: ignore[index]
+    assert isinstance(inner_dict, MappingProxyType)
+    assert inner_dict["inner"] == (10, 20)
+    assert event.canonical_hash() == hash_before
+
+    # Direct mutation attempts on nested structures fail
+    with pytest.raises(TypeError):
+        event.payload["dict"]["deep"] = 0  # type: ignore[index]
+    with pytest.raises(TypeError):
+        inner_dict["inner"] = ()  # type: ignore[index]
+    with pytest.raises(AttributeError):
+        event.payload["list"].append(1)  # type: ignore[union-attr]
+
+    # Floats hidden inside deeply nested containers are still rejected fail-closed
+    with pytest.raises(TypeError):
+        LedgerEvent(
+            event_seq=2,
+            event_type="LLM_COST",
+            asof_ts=BASE_TS,
+            instrument_id=None,
+            payload={"outer": [{"bad": 0.5}]},  # type: ignore[dict-item]
+        )
+
+
+# ---------------------------------------------------------------------------
+# Strict int-only & domain validation for new P2-2b fields
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    (1.0, 0.5, Decimal("1"), True, False, _IntSubclass(1), "1"),
+)
+def test_p2_2b_strict_int_rejects_non_builtin_int(bad_value: Any) -> None:
+    with pytest.raises(TypeError):
+        ExecutionConfig(participation_cap_ppm=bad_value)
+    with pytest.raises(TypeError):
+        ExecutionConfig(default_carry_bars=bad_value)
+    with pytest.raises(TypeError):
+        Order(
+            client_order_id="o1",
+            signal_id="s1",
+            instrument_id="AAPL",
+            side="BUY",
+            qty_units=MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=BASE_TS,
+            earliest_fill_bar_ts=BASE_TS + 1,
+            stop_micros=bad_value,
+        )
+    with pytest.raises(TypeError):
+        Order(
+            client_order_id="o2",
+            signal_id="s1",
+            instrument_id="AAPL",
+            side="BUY",
+            qty_units=MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=BASE_TS,
+            earliest_fill_bar_ts=BASE_TS + 1,
+            horizon_bars=bad_value,
+        )
+    with pytest.raises(TypeError):
+        Order(
+            client_order_id="o3",
+            signal_id="s1",
+            instrument_id="AAPL",
+            side="BUY",
+            qty_units=MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=BASE_TS,
+            earliest_fill_bar_ts=BASE_TS + 1,
+            carry_bars=bad_value,
+        )
+    with pytest.raises(TypeError):
+        Position("AAPL", MICRO, MICRO, MICRO, stop_micros=bad_value)
+    with pytest.raises(TypeError):
+        Position("AAPL", MICRO, MICRO, MICRO, horizon_bars=bad_value)
+
+
+def test_p2_2b_domain_invariants_rejected() -> None:
+    with pytest.raises(ValueError):
+        ExecutionConfig(participation_cap_ppm=0)
+    with pytest.raises(ValueError):
+        ExecutionConfig(participation_cap_ppm=MICRO + 1)
+    with pytest.raises(ValueError):
+        ExecutionConfig(default_carry_bars=-1)
+    with pytest.raises(ValueError):
+        PortfolioLedger(
+            initial_cash_micros=1000,
+            participation_cap_ppm=100_000,
+            execution_config=ExecutionConfig(participation_cap_ppm=100_000),
+        )
+    # BUY cannot have exit_reason; SELL cannot have stop_micros or horizon_bars
+    with pytest.raises(ValueError):
+        Order(
+            client_order_id="o1",
+            signal_id="s1",
+            instrument_id="AAPL",
+            side="BUY",
+            qty_units=MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=BASE_TS,
+            earliest_fill_bar_ts=BASE_TS + 1,
+            exit_reason="signal",
+        )
+    with pytest.raises(ValueError):
+        Order(
+            client_order_id="o2",
+            signal_id="s1",
+            instrument_id="AAPL",
+            side="SELL",
+            qty_units=MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=BASE_TS,
+            earliest_fill_bar_ts=BASE_TS + 1,
+            stop_micros=100,
+        )
+    with pytest.raises(ValueError):
+        Order(
+            client_order_id="o3",
+            signal_id="s1",
+            instrument_id="AAPL",
+            side="SELL",
+            qty_units=MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=BASE_TS,
+            earliest_fill_bar_ts=BASE_TS + 1,
+            horizon_bars=2,
+        )
+    with pytest.raises(ValueError):
+        Order(
+            client_order_id="o4",
+            signal_id="s1",
+            instrument_id="AAPL",
+            side="BUY",
+            qty_units=MICRO,
+            order_type="MKT_NEXT_OPEN",
+            created_asof_ts=BASE_TS,
+            earliest_fill_bar_ts=BASE_TS + 1,
+            tif="CARRY",
+            carry_bars=0,
+        )
+    # set_stop without an open position fails closed
+    ledger = PortfolioLedger(initial_cash_micros=10_000 * MICRO)
+    with pytest.raises(ValueError, match="open position"):
+        ledger.set_stop("AAPL", 95 * MICRO, asof_ts=BASE_TS)
+
+
+# ---------------------------------------------------------------------------
+# P2-2b T6 Conservation & Determinism Property Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("seed", (11, 42, 99, 2026))
+def test_p2_2b_seeded_exits_partial_fills_conservation_and_determinism(
+    seed: int,
+) -> None:
+    def run_scenario(*, reverse_batch: bool) -> PortfolioLedger:
+        rng = random.Random(seed)
+        instruments = ("AAA", "MMM", "ZZZ")
+        cost_model = CostModel(
+            cost_model_version=f"p2-2b-{seed}",
+            commission_per_order_micros=rng.choice((0, 250_000, 1 * MICRO)),
+            commission_per_unit_micros=rng.choice((0, 1_000)),
+            commission_bps_ppm=rng.choice((0, 100)),
+            half_spread_bps_ppm=rng.choice((0, 200)),
+            slippage_bps_ppm=rng.choice((0, 150)),
+            impact_coeff_ppm=rng.choice((0, 5_000)),
+            reg_fee_bps_ppm=rng.choice((0, 28)),
+        )
+        cap_ppm = rng.choice((None, 100_000, 250_000))
+        ledger = PortfolioLedger(
+            initial_cash_micros=150_000 * MICRO,
+            cost_model=cost_model,
+            participation_cap_ppm=cap_ppm,
+            default_carry_bars=rng.choice((0, 1, 2)),
+        )
+        prices = {sym: rng.randint(50, 200) * MICRO for sym in instruments}
+        order_counter = 0
+
+        for day in range(30):
+            batch: list[MarketBar] = []
+            for sym in instruments:
+                # Include occasional large gaps down to exercise gap-down stops
+                gap = rng.randint(-20, 10) * MICRO
+                op = max(5 * MICRO, prices[sym] + gap)
+                cl = max(5 * MICRO, op + rng.randint(-12, 12) * MICRO)
+                hi = max(op, cl) + rng.randint(0, 5 * MICRO)
+                lo = max(
+                    1 * MICRO,
+                    min(op, cl)
+                    - rng.randint(0, min(10 * MICRO, min(op, cl) - 1 * MICRO)),
+                )
+                prices[sym] = cl
+                vol = None if rng.random() < 0.08 else rng.randint(50, 600) * MICRO
+                batch.append(
+                    _make_bar(
+                        sym,
+                        day=day,
+                        open_px=op,
+                        high_px=hi,
+                        low_px=lo,
+                        close_px=cl,
+                        volume_units=vol,
+                    )
+                )
+            if reverse_batch:
+                batch.reverse()
+            asof = batch[0].bar_ts_close
+            ledger.process_bars(batch, asof_ts=asof)
+            _assert_exact_conservation(ledger)
+
+            for sym in instruments:
+                held = ledger.get_position(sym).qty_units
+                roll = rng.random()
+                if held == 0 and roll < 0.45:
+                    order_counter += 1
+                    stop_px = (
+                        max(1 * MICRO, prices[sym] - rng.randint(3, 12) * MICRO)
+                        if rng.random() < 0.7
+                        else None
+                    )
+                    horizon = rng.choice((None, 1, 2, 4))
+                    carry = rng.choice((None, 0, 1, 2))
+                    ledger.submit_order(
+                        Order(
+                            client_order_id=f"p2b-b-{seed}-{order_counter}",
+                            signal_id=f"sig-{order_counter}",
+                            instrument_id=sym,
+                            side="BUY",
+                            qty_units=rng.randint(5, 80) * MICRO,
+                            order_type="MKT_NEXT_OPEN",
+                            created_asof_ts=asof,
+                            earliest_fill_bar_ts=asof + 1,
+                            stop_micros=stop_px,
+                            horizon_bars=horizon,
+                            carry_bars=carry,
+                        )
+                    )
+                elif held > 0 and roll < 0.35:
+                    order_counter += 1
+                    ledger.submit_signal_exit(
+                        sym,
+                        asof_ts=asof,
+                        client_order_id=f"p2b-s-{seed}-{order_counter}",
+                        signal_id=f"sig-{order_counter}",
+                        qty_units=held if rng.random() < 0.7 else max(1, held // 2),
+                        carry_bars=rng.choice((None, 0, 1)),
+                    )
+                elif held > 0 and roll < 0.5:
+                    ledger.set_stop(
+                        sym,
+                        max(1 * MICRO, prices[sym] - rng.randint(2, 10) * MICRO),
+                        asof_ts=asof,
+                    )
+
+        summary = ledger.finalize_run()
+        assert summary.trades == len(ledger.closed_trades)
+        hash_before = ledger.state_hash()
+        sens = ledger.forced_liquidation_sensitivity()
+        assert sens.liquidation_cost_micros == (
+            sens.extra_fees_micros + sens.extra_slippage_micros
+        )
+        assert ledger.state_hash() == hash_before
+        _assert_exact_conservation(ledger)
+        return ledger
+
+    run_fwd = run_scenario(reverse_batch=False)
+    run_rev = run_scenario(reverse_batch=True)
+    assert run_fwd.events_hash() == run_rev.events_hash()
+    assert run_fwd.state_hash() == run_rev.state_hash()
+    assert run_fwd.closed_trades == run_rev.closed_trades
+
+
+@settings(max_examples=30, deadline=None)
+@given(
+    initial_cash=st.integers(min_value=10_000 * MICRO, max_value=200_000 * MICRO),
+    cap_ppm=st.one_of(st.none(), st.integers(min_value=50_000, max_value=500_000)),
+    default_carry=st.integers(min_value=0, max_value=2),
+    impact_ppm=st.sampled_from((0, 2_000, 10_000)),
+    steps=st.lists(
+        st.tuples(
+            st.sampled_from(("A", "B")),
+            st.integers(min_value=20 * MICRO, max_value=200 * MICRO),
+            st.integers(min_value=20 * MICRO, max_value=200 * MICRO),
+            st.integers(min_value=0, max_value=15 * MICRO),
+            st.one_of(st.none(), st.integers(min_value=0, max_value=500 * MICRO)),
+            st.sampled_from(("BUY", "SELL", "NONE")),
+            st.integers(min_value=1 * MICRO, max_value=60 * MICRO),
+            st.one_of(st.none(), st.integers(min_value=1, max_value=3)),
+        ),
+        min_size=2,
+        max_size=12,
+    ),
+)
+def test_p2_2b_hypothesis_exits_and_partial_fills_conservation(
+    initial_cash: int,
+    cap_ppm: int | None,
+    default_carry: int,
+    impact_ppm: int,
+    steps: list[tuple[str, int, int, int, int | None, str, int, int | None]],
+) -> None:
+    cost_model = CostModel(
+        cost_model_version="hyp-p2-2b",
+        commission_per_order_micros=250_000,
+        half_spread_bps_ppm=150,
+        slippage_bps_ppm=100,
+        impact_coeff_ppm=impact_ppm,
+        reg_fee_bps_ppm=20,
+    )
+    ledger = PortfolioLedger(
+        initial_cash_micros=initial_cash,
+        cost_model=cost_model,
+        participation_cap_ppm=cap_ppm,
+        default_carry_bars=default_carry,
+    )
+    for idx, (sym, op, cl, drop, vol, action, qty, horizon) in enumerate(steps):
+        lo = max(1 * MICRO, min(op, cl) - drop)
+        hi = max(op, cl)
+        bar = _make_bar(
+            sym,
+            day=idx,
+            open_px=op,
+            high_px=hi,
+            low_px=lo,
+            close_px=cl,
+            volume_units=vol,
+        )
+        ledger.on_bar(bar, asof_ts=bar.bar_ts_close)
+        _assert_exact_conservation(ledger)
+        if action == "BUY":
+            stop_px = max(1 * MICRO, cl - 5 * MICRO) if idx % 2 == 0 else None
+            ledger.submit_order(
+                Order(
+                    client_order_id=f"hb-{idx}",
+                    signal_id=f"hs-{idx}",
+                    instrument_id=sym,
+                    side="BUY",
+                    qty_units=qty,
+                    order_type="MKT_NEXT_OPEN",
+                    created_asof_ts=bar.bar_ts_close,
+                    earliest_fill_bar_ts=bar.bar_ts_close + 1,
+                    stop_micros=stop_px,
+                    horizon_bars=horizon,
+                )
+            )
+        elif action == "SELL":
+            ledger.submit_signal_exit(
+                sym,
+                asof_ts=bar.bar_ts_close,
+                client_order_id=f"hsell-{idx}",
+                signal_id=f"hs-{idx}",
+            )
+    summary = ledger.finalize_run()
+    assert summary.trades == ledger.closed_trade_count
+    hash_before = ledger.state_hash()
+    sens = ledger.forced_liquidation_sensitivity()
+    assert sens.liquidation_cost_micros == (
+        sens.extra_fees_micros + sens.extra_slippage_micros
+    )
+    assert ledger.state_hash() == hash_before
+    _assert_exact_conservation(ledger)
