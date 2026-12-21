@@ -1,6 +1,6 @@
 # Docker Compose stack (P1 skeleton)
 
-Local stack for the trading lab: **postgres 16**, **mlflow**, **prometheus**, **grafana** and the **trader** metrics process. Everything is defined in `compose.yaml`; configuration is **environment only** (no defaults for any secret).
+Local stack for the trading lab: **postgres 16**, **mlflow**, **prometheus**, **grafana** and the **trader** metrics process. Everything is defined in `compose.yaml`. Non-secret configuration comes from `.env`. Passwords come from local Compose secret files, never from environment variables and never from git.
 
 | Service | Purpose | Host port (127.0.0.1 only) |
 |---|---|---|
@@ -8,7 +8,7 @@ Local stack for the trading lab: **postgres 16**, **mlflow**, **prometheus**, **
 | `mlflow` | Tracking server; Postgres backend store, artifacts in the `mlflow-artifacts` volume | 5000 (`MLFLOW_HOST_PORT`) |
 | `prometheus` | Scrapes `trader:9108/metrics` | 9090 (`PROMETHEUS_HOST_PORT`) |
 | `grafana` | Provisioned Prometheus datasource (uid `prometheus`), empty "Jev Trading Lab" dashboard folder | 3000 (`GRAFANA_HOST_PORT`) |
-| `trader` | Built from `Dockerfile`. Runs `python -m jev_trading_lab.exporter` and serves `/metrics` on 9108. `TRADER_APP_PASSWORD` is passed in the environment, the same way as `TRADER_OWNER_PASSWORD`. | none |
+| `trader` | Built from `Dockerfile` and tagged `jev-trading-lab/trader:${TRADER_IMAGE_TAG}`. Runs `python -m jev_trading_lab.exporter` and serves `/metrics` on 9108. The `trader_app` password is read from `/run/secrets/trader_app_password` at startup. | none |
 
 ## Prerequisites
 
@@ -19,16 +19,43 @@ The host needs Docker Engine with the compose plugin (`docker compose`), and `gi
 ```bash
 cp .env.example .env        # .env is gitignored; never commit it
 chmod 600 .env
-# fill in every empty value; generate each secret separately, e.g.: openssl rand -hex 24
-# (use hex/alphanumeric: the passwords are embedded in connection URLs)
-docker compose config -q    # fails closed if any required variable is missing/empty
+export TRADER_IMAGE_TAG=$(git rev-parse --short HEAD)
+# write the same value into .env, or keep it exported for compose
+
+mkdir -p secrets
+chmod 700 secrets
+umask 077
+openssl rand -hex 24 > secrets/postgres_password
+openssl rand -hex 24 > secrets/trader_owner_password
+openssl rand -hex 24 > secrets/trader_app_password
+openssl rand -hex 24 > secrets/mlflow_db_password
+openssl rand -hex 24 > secrets/grafana_admin_password
+chmod 600 secrets/*
+
+docker compose config -q    # fails closed if TRADER_IMAGE_TAG or a secret file is missing
 docker compose up -d --build --wait
 deploy/verify.sh    # applies the migrations (deploy/migrate.sh), then checks them
 ```
 
+`TRADER_IMAGE_TAG` is required. Compose refuses to fall back to `:dev` or `:latest`. The image is tagged `jev-trading-lab/trader:<git-sha>`.
+
+Secret files live under `${SECRETS_DIR:-./secrets}` and are mounted at `/run/secrets/<name>`. Create each file with mode `0600`. Never commit the `secrets/` directory or any password file.
+
 Target: under 15 minutes on a clean machine (first start pulls images and builds two small ones).
 
-> The Postgres init script (`deploy/postgres/init/10-roles-and-databases.sh`) runs **only on an empty data volume**. Changing a password in `.env` later does not change the role's password; rotate it with `ALTER ROLE` (as `postgres`) or recreate the volume (destroys data).
+> The Postgres init script (`deploy/postgres/init/10-roles-and-databases.sh`) runs **only on an empty data volume**. Changing a password file later does not change the role's password; rotate it with `ALTER ROLE` (as `postgres`) or recreate the volume (destroys data).
+
+## Postgres authentication
+
+Postgres is initialized with `scram-sha-256` for both local (Unix socket) and host (TCP) connections:
+
+- `POSTGRES_HOST_AUTH_METHOD: scram-sha-256`
+- `POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=scram-sha-256`
+- mounted read-only `deploy/postgres/pg_hba.conf` at `/etc/postgresql/pg_hba.conf`, selected with `hba_file=/etc/postgresql/pg_hba.conf`
+
+`POSTGRES_HOST_AUTH_METHOD` applies only on a fresh `initdb`. The mounted `hba_file` is what the running server uses, including after an upgrade of an existing volume, so leftover `trust` rules in `$PGDATA/pg_hba.conf` are not active. The active file contains no `trust` lines. `psql -U postgres` without a password is rejected on the socket and on `127.0.0.1`. Healthchecks stay credential-free: `pg_isready` never sends a password. Role passwords created by the init script use `password_encryption = scram-sha-256`. Empty secret files fail closed at container start.
+
+The official Postgres image reads the superuser password from `POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password`. Init scripts read the role passwords from files (via `\getenv` after loading those files) with statement logging disabled.
 
 ## Migrations
 
@@ -41,46 +68,59 @@ deploy/migrate.sh
 - Each file runs in **one transaction** together with the `INSERT` that records it (`psql -1`, `ON_ERROR_STOP=1`): a failing file leaves nothing applied and nothing recorded.
 - Applied files are tracked in `schema_migrations(filename, sha256, applied_at)`, a table owned by `trader_owner` with no grant to `trader_app` or `PUBLIC`. Re-running skips applied files, so the script is safe to repeat even though the SQL itself (`CREATE TABLE`) is not idempotent. If an applied file's content changed, the script **fails** instead of silently skipping it: add a new numbered migration instead of editing an old one.
 - File names must match `NNN_name.sql` (three digits, lowercase).
-- The owner password is read **inside the container** from its own environment (`TRADER_OWNER_PASSWORD`, set by `compose.yaml`). It is never an argument of `docker`/`psql` and is never printed; the script does not read `.env`.
+- The owner password is read **inside the container** from `/run/pg-secrets/trader_owner_password` (copied from the Compose secret at startup). It is never an argument of `docker`/`psql` and is never printed; the script does not read `.env`.
 - There is no automatic down-migration. To roll back, restore from a backup or recreate the volume (`docker compose down -v`, destroys data).
 
 ## Password rotation
 
-The init script runs **only on an empty data volume**, so editing `.env` later does not change any role's password. Rotate with `ALTER ROLE`, without putting the new password on a command line or in logs:
+The init script runs **only on an empty data volume**, so editing a secret file later does not change any role's password. Rotate with `ALTER ROLE`, without putting the new password on a command line or in logs:
 
-1. Generate a new secret (`openssl rand -hex 24`; hex/alphanumeric, because passwords are embedded in connection URLs) and put it in the matching variable of `.env`.
+1. Generate a new secret (`openssl rand -hex 24`) and write it to the matching file under `secrets/`, mode `0600`.
 2. Change the role password as the superuser. The new value is copied into the container as a private temporary file and read by psql from that file (`\set new_pw` followed by a backtick-quoted `cat`); statement logging is disabled for the session so a failed statement cannot be logged with the password:
 
    ```bash
-   # example for trader_app; do the same for trader_owner / mlflow (MLFLOW_DB_PASSWORD)
+   # example for trader_app; do the same for trader_owner / mlflow
    umask 077
-   sed -n 's/^TRADER_APP_PASSWORD=//p' .env > .rotate-pw
-   docker compose cp .rotate-pw postgres:/tmp/rotate-pw
-   rm -f .rotate-pw
+   docker compose cp secrets/trader_app_password postgres:/tmp/rotate-pw
    docker compose exec -T postgres sh -c 'chmod 600 /tmp/rotate-pw'
    docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres <<'SQL'
    SET log_statement = 'none';
    SET log_min_error_statement = 'panic';
-   \set new_pw `cat /tmp/rotate-pw`
+   \set new_pw `tr -d '\n' < /tmp/rotate-pw`
    ALTER ROLE trader_app PASSWORD :'new_pw';
    SQL
    docker compose exec -T postgres rm -f /tmp/rotate-pw
    ```
 
-   The password is never an argument of `psql` or `docker`, and is not echoed. `.rotate-pw` is a temporary file in the repo directory: delete it (the commands above do) and never commit it.
-3. Recreate the services that read the password from the environment so they use the new value: `docker compose up -d --force-recreate mlflow trader` (after rotating `MLFLOW_DB_PASSWORD` or `TRADER_APP_PASSWORD`), and `docker compose up -d --force-recreate grafana` after rotating `GRAFANA_ADMIN_PASSWORD`.
-4. Grafana stores the admin password in its own database, so changing `GF_SECURITY_ADMIN_PASSWORD` alone does not change it for an existing volume. Also reset it with `grafana cli admin reset-admin-password`, feeding the new value through stdin/environment rather than a visible argument, or accept that the old password stays valid.
+   The password is never an argument of `psql` or `docker`, and is not echoed. The superuser session itself needs a password: run the `ALTER ROLE` from a shell that has already loaded `PGPASSWORD` from `/run/pg-secrets` or from `POSTGRES_PASSWORD_FILE`, or use `docker compose exec` after the entrypoint has started the server (the official image does not leave `POSTGRES_PASSWORD` in the container config).
+3. Recreate the services that read the password from the secret files so they use the new value: `docker compose up -d --force-recreate mlflow trader` (after rotating `mlflow_db_password` or `trader_app_password`), and `docker compose up -d --force-recreate grafana` after rotating `grafana_admin_password`. Recreate `postgres` as well so `/run/pg-secrets` is refreshed.
+4. Grafana stores the admin password in its own database, so changing the secret file alone does not change it for an existing volume. Also reset it with `grafana cli admin reset-admin-password`, feeding the new value through stdin rather than a visible argument, or accept that the old password stays valid.
 5. Verify with `deploy/verify.sh` and check `docker compose logs` for authentication failures.
 
-Rotating `POSTGRES_SUPERUSER_PASSWORD` works the same way (`ALTER ROLE postgres PASSWORD ...`). Do not use `docker compose down -v` to "rotate": it destroys all data.
+Rotating the Postgres superuser password works the same way (`ALTER ROLE postgres PASSWORD ...`) after updating `secrets/postgres_password`. Do not use `docker compose down -v` to "rotate": it destroys all data.
+
+The rotation `psql` invocation above still needs an authenticated superuser session. With `scram-sha-256`, load the current superuser password inside the container first:
+
+```bash
+docker compose exec -T postgres sh -c '
+  PGPASSWORD="$(cat /run/secrets/postgres_password)"
+  export PGPASSWORD
+  exec psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d postgres
+' <<'SQL'
+SET log_statement = 'none';
+SET log_min_error_statement = 'panic';
+\set new_pw `tr -d '\n' < /tmp/rotate-pw`
+ALTER ROLE trader_app PASSWORD :'new_pw';
+SQL
+```
 
 ## Roles and privileges
 
 The init script only **creates** roles and databases. It runs no `GRANT`/`REVOKE`/`ALTER DEFAULT PRIVILEGES` on trader objects: **all trader grants come from the migrations (PR #5)**, the single source of truth for permissions. Do not add grants here.
 
 - `trader_owner` — owns the `trader` database and creates the trader objects. **For migrations only.** Not passed to the `trader` service.
-- `trader_app` — what the application uses. The exporter reads `TRADER_APP_PASSWORD` from the environment, the same way `deploy/migrate.sh` reads `TRADER_OWNER_PASSWORD`, and opens the database from `TRADER_PG_HOST`, `TRADER_PG_PORT`, and `TRADER_PG_DATABASE`. The password is not written into compose, CI, or this document. `trader_app` has no privileges on trader objects until the migrations grant them. After `001_trial_registry.sql` it has `SELECT` on `trial_registry` and `trial_registry_event` and `EXECUTE` on `trial_registry_append` / `trial_registry_event_append` (owner-owned `SECURITY DEFINER` functions); nothing else.
-- `mlflow` — owns the separate `mlflow` database (not trader permissions).
+- `trader_app` — what the application uses. The exporter reads the password from the process environment after the trader entrypoint loads `/run/secrets/trader_app_password`, and opens the database from `TRADER_PG_HOST`, `TRADER_PG_PORT`, and `TRADER_PG_DATABASE`. The password is not written into compose, CI, or this document. `trader_app` has no privileges on trader objects until the migrations grant them. After `001_trial_registry.sql` it has `SELECT` on `trial_registry` and `trial_registry_event` and `EXECUTE` on `trial_registry_append` / `trial_registry_event_append` (owner-owned `SECURITY DEFINER` functions); nothing else.
+- `mlflow` — owns the separate `mlflow` database (not trader permissions). The tracking server builds `MLFLOW_BACKEND_STORE_URI` at startup from `/run/secrets/mlflow_db_password`.
 
 **Triggers and append-only guards do not protect against the owner role.** The owner can disable triggers, drop or rewrite tables. Keep `trader_owner` for migrations only, never hand its password to the running application, and treat any use of it as an audited operation.
 
@@ -102,20 +142,26 @@ The init script only **creates** roles and databases. It runs no `GRANT`/`REVOKE
 4. the MLflow API responds (and reads its Postgres backend);
 5. the Prometheus target `trader` is up;
 6. Grafana's provisioned datasource reports health `OK` (no dashboard panels are provisioned yet);
-7. no password value appears in `docker compose logs`.
+7. no password value appears in `docker compose logs`;
+8. `SHOW hba_file` is `/etc/postgresql/pg_hba.conf`, that file contains no `trust` lines, and unauthenticated `psql -U postgres` is rejected on the local socket and on `127.0.0.1`;
+9. no password value appears in `docker compose config` or in container environment from `docker inspect`;
+10. the running trader image tag equals `${TRADER_IMAGE_TAG}`.
 
 The registry is append-only by design, so every run of `verify.sh` **adds 2 trials and 2 events** that it cannot remove. Use a throwaway stack (`docker compose down -v` afterwards), not a registry with real data. Denied statements and the owner checks run inside `BEGIN ... ROLLBACK`, so a missing guard cannot alter existing rows.
 
 Host requirements for check 3: `uv` (preferred) or Python >= 3.12, and GNU `stdbuf` (coreutils; used by the repo's `PsqlSession`). Without `uv`, `deploy/verify.sh` uses system `python3`, which must be >= 3.12 (fails on Debian 12's 3.11). No Postgres client is needed on the host: `psql` runs inside the container. Use a unique `COMPOSE_PROJECT_NAME` and free `MLFLOW_HOST_PORT` / `PROMETHEUS_HOST_PORT` / `GRAFANA_HOST_PORT` in `.env` if another stack runs on the same machine.
 
-Manual checks: Grafana at `http://127.0.0.1:3000` (admin user `GRAFANA_ADMIN_USER`, password from `.env`), MLflow at `http://127.0.0.1:5000`.
+Manual checks: Grafana at `http://127.0.0.1:3000` (admin user `GRAFANA_ADMIN_USER`, password from `secrets/grafana_admin_password`), MLflow at `http://127.0.0.1:5000`.
 
 ## Secrets handling
 
-- Only `.env.example` (empty placeholders) is committed; `.env` is in `.gitignore` and `.dockerignore`.
-- No secret is baked into any image; the trader and MLflow images run as non-root. Healthchecks use no credentials (`pg_isready`, unauthenticated HTTP endpoints).
-- Passwords are visible to the container they configure (`docker inspect` shows container env to anyone with Docker access on the host). Docker secrets files are the next hardening step.
-- Images are pinned by tag and digest.
+- Only `.env.example` (empty placeholders, no passwords) is committed. `.env` and `secrets/` are in `.gitignore` and `.dockerignore`.
+- Passwords live in local files with mode `0600`. Compose mounts those files at `/run/secrets/<name>`.
+- Native `*_FILE` settings are used where the image supports them: `POSTGRES_PASSWORD_FILE` and Grafana `GF_SECURITY_ADMIN_PASSWORD__FILE` (Grafana's suffix is `__FILE`, verified against the 11.6 image). Grafana's official process runs as uid 472, so a small entrypoint copies the 0600 file to a grafana-owned path and then drops privileges before `run.sh` reads it.
+- Services without native file support (`mlflow`, `trader`, Postgres init) read `/run/secrets/...` at startup, strip a trailing newline, URL-encode passwords that are embedded in URIs, and never print secret values.
+- No secret is baked into any image; the trader and MLflow processes run as non-root after startup. Healthchecks use no credentials (`pg_isready`, unauthenticated HTTP endpoints).
+- `docker compose config` and `docker inspect` show secret file paths, not password values.
+- Images are pinned by tag and digest. The trader image tag is the git SHA in `TRADER_IMAGE_TAG`.
 
 ## Alerts (trial_registry)
 
