@@ -134,6 +134,7 @@ def test_mlflow_and_prometheus_share_the_usd_boundary(tmp_path: Path) -> None:
         model_version="1",
         prompt_hash="prompt",
         cost_model_version="cost-1",
+        thresholds_version="v1",
         window_start=date(2026, 1, 1),
         window_end=date(2026, 6, 1),
         seed=7,
