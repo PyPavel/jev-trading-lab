@@ -166,6 +166,93 @@ def stocks_replay_swing(
     typer.echo(json.dumps(summary, sort_keys=True, separators=(",", ":")))
 
 
+@stocks.command("eval")
+def stocks_eval(
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "--output-dir",
+            help="Directory for append-only decision journal and eval artifacts.",
+        ),
+    ],
+    fixture: Annotated[
+        Path | None,
+        typer.Option(
+            "--fixture",
+            help="Optional offline JSON bars fixture (uses built-in XNYS bars).",
+        ),
+    ] = None,
+    strategy_id: Annotated[
+        str,
+        typer.Option("--strategy-id", help="Candidate strategy identifier."),
+    ] = "llm-swing-offline",
+    model_name: Annotated[
+        str,
+        typer.Option("--model-name", help="Offline mock LLM model identifier."),
+    ] = "offline-mock-llm",
+    model_cutoff_date: Annotated[
+        str,
+        typer.Option(
+            "--model-cutoff-date",
+            help="Model knowledge cutoff date (ISO-8601 UTC).",
+        ),
+    ] = "2024-06-01",
+    seed: Annotated[
+        int,
+        typer.Option("--seed", help="Deterministic evaluation seed."),
+    ] = 7,
+    train_bars: Annotated[
+        int,
+        typer.Option("--train-bars", min=1, help="Walk-forward train window in bars."),
+    ] = 30,
+    test_bars: Annotated[
+        int,
+        typer.Option("--test-bars", min=1, help="Walk-forward OOS test bars."),
+    ] = 15,
+    step_bars: Annotated[
+        int,
+        typer.Option("--step-bars", min=1, help="Walk-forward step size in bars."),
+    ] = 15,
+    embargo_bars: Annotated[
+        int,
+        typer.Option("--embargo-bars", min=1, help="Embargo gap in bars."),
+    ] = 5,
+    initial_cash_usd: Annotated[
+        int,
+        typer.Option("--initial-cash-usd", min=1, help="Initial paper cash in USD."),
+    ] = 100_000,
+    run_stability: Annotated[
+        bool,
+        typer.Option(
+            "--run-stability/--no-stability",
+            help="Run G6 uncached stability check (research budget).",
+        ),
+    ] = False,
+) -> None:
+    """Run deterministic offline walk-forward stock evaluation and journal replay."""
+    from jev_trading_lab.eval.runner import run_offline_cli_eval
+
+    try:
+        summary = run_offline_cli_eval(
+            output_dir=output_dir,
+            fixture=fixture,
+            strategy_id=strategy_id,
+            model_name=model_name,
+            model_cutoff_date=model_cutoff_date,
+            seed=seed,
+            train_bars=train_bars,
+            test_bars=test_bars,
+            step_bars=step_bars,
+            embargo_bars=embargo_bars,
+            initial_cash_usd=initial_cash_usd,
+            run_stability=run_stability,
+        )
+    except Exception:
+        typer.echo("stocks eval failed: invalid input or artifact state", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(json.dumps(summary, sort_keys=True, separators=(",", ":")))
+
+
 def main() -> None:
     """Run the paper research command-line application."""
     app()

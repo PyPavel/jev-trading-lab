@@ -52,7 +52,7 @@ EXPECTED_SOURCE_HASHES = {
         "583ff05fc923ac30ef5cd0e9c44271e53746a65e312f53f112ec1b49e827647b"
     ),
     "src/jev_trading_lab/cli.py": (
-        "d9eb6fa1e48e8b67bd1f279da3aac102c24e97e9c14c79f8baeb53f085649d4a"
+        "d588408113895c91941e5771a8c5b185f328aa3f244f8982de82ab2021259079"
     ),
     "src/jev_trading_lab/core/ids.py": (
         "0e73742a406e112f269e7b8d5fd205c448eb4fbf49541cab3c669bf7b4dc0dd4"
@@ -73,7 +73,7 @@ EXPECTED_SOURCE_HASHES = {
         "806e4d4681da763cd78efa8b636ad51be74f61b425c9ad833b44781d43b10087"
     ),
     "src/jev_trading_lab/eval/__init__.py": (
-        "d67a800b27cfa32b5a054143e02f62f66f57adc88cd14dd45cc11472c470d02c"
+        "8fd4815a59361bcbad5ba316882905959d1fa14d19ea602ac5f813e17a76e4ae"
     ),
     "src/jev_trading_lab/eval/baselines.py": (
         "619ebf73032e91a4edb0f27fd5e17b4d2e7608d0c72423277a05f26f21f0d522"
@@ -86,6 +86,9 @@ EXPECTED_SOURCE_HASHES = {
     ),
     "src/jev_trading_lab/eval/pit_gateway.py": (
         "d20e068a34f2ec942547c545c285edfee84e16426e2abad3e4e65c9ae95c0868"
+    ),
+    "src/jev_trading_lab/eval/runner.py": (
+        "a1e2129d5612f5eca92946bd6d40a9ef7cef86021ae6f2ad12a6bfde454dd671"
     ),
     "src/jev_trading_lab/eval/stability.py": (
         "825b90c72a387180ccaaabab4381f168d4664702b8b7cb4d58b9117333460c03"
