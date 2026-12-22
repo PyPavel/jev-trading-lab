@@ -255,6 +255,7 @@ class EvalMlflowLogger(Protocol):
         metrics: Mapping[str, float],
         trial_id: int | None,
         is_llm: bool,
+        run_id: str | None = None,
     ) -> str:
         """Log validated whitelisted params and metrics and return the run id."""
         ...
@@ -386,6 +387,21 @@ def _ensure_safe_parent(path: Path) -> None:
             )
     else:
         parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+
+
+def _validate_clean_output_file(path: Path, *, label: str) -> None:
+    """Fail closed before any writes if an output artifact exists or is unsafe."""
+    _ensure_safe_parent(path)
+    if path.exists() or path.is_symlink():
+        try:
+            meta = os.lstat(path)
+        except OSError as error:
+            raise JournalSecurityError(
+                f"{label} path cannot be inspected: {path}"
+            ) from error
+        if stat.S_ISLNK(meta.st_mode) or not stat.S_ISREG(meta.st_mode):
+            raise JournalSecurityError(f"{label} must be a regular file: {path}")
+        raise FileExistsError(f"{label} already exists: {path}")
 
 
 def _open_journal_readonly(path: Path) -> int:
@@ -1449,9 +1465,11 @@ class InMemoryTrialRegistry:
         *,
         clock: Callable[[], int] | None = None,
         output_path: str | os.PathLike[str] | None = None,
+        must_be_empty: bool = False,
     ) -> None:
         if clock is not None and not callable(clock):
             raise TypeError("clock must be callable or None")
+        _require_bool(must_be_empty, name="must_be_empty")
         self._clock = clock
         self._counter_us = _DEFAULT_TRIAL_CLOCK_START_US
         self._lock = threading.RLock()
@@ -1462,8 +1480,15 @@ class InMemoryTrialRegistry:
             if not isinstance(output_path, (str, os.PathLike)):
                 raise TypeError("output_path must be path-like or None")
             resolved = Path(output_path)
-            _ensure_safe_parent(resolved)
+            if must_be_empty:
+                _validate_clean_output_file(resolved, label="trial registry")
+            else:
+                _ensure_safe_parent(resolved)
             self._output_path = resolved
+
+    @property
+    def output_path(self) -> Path | None:
+        return self._output_path
 
     @property
     def trials(self) -> tuple[dict[str, object], ...]:
@@ -2045,17 +2070,62 @@ def _build_portfolio_risk_state(
     *,
     peak_equity_micros: int,
     day_start_equity_micros: int,
+    market_snap: MarketSnapshot | None = None,
 ) -> PortfolioRiskState:
-    positions_notional: dict[str, int] = {}
+    filled_notional: dict[str, int] = {}
     for pos in portfolio.positions:
-        if pos.qty_units <= 0:
+        if pos.qty_units == 0:
             continue
         mark_px = portfolio.last_mark_micros.get(pos.instrument_id, 0)
+        if mark_px <= 0 and market_snap is not None:
+            bar = market_snap.get_latest_bar(pos.instrument_id)
+            if bar is not None and bar.close_micros > 0:
+                mark_px = bar.close_micros
         if mark_px > 0:
-            positions_notional[pos.instrument_id] = round_half_to_even(
+            filled_notional[pos.instrument_id] = round_half_to_even(
                 pos.qty_units * mark_px,
                 MICRO,
             )
+
+    pending_buy_notional: dict[str, int] = {}
+    pending_sell_notional: dict[str, int] = {}
+    for open_order in portfolio.open_orders:
+        mark_px = portfolio.last_mark_micros.get(open_order.instrument_id, 0)
+        if mark_px <= 0 and market_snap is not None:
+            bar = market_snap.get_latest_bar(open_order.instrument_id)
+            if bar is not None and bar.close_micros > 0:
+                mark_px = bar.close_micros
+        if mark_px <= 0:
+            continue
+        order_notional = round_half_to_even(open_order.qty_units * mark_px, MICRO)
+        if order_notional <= 0:
+            continue
+        if open_order.side == "BUY":
+            pending_buy_notional[open_order.instrument_id] = (
+                pending_buy_notional.get(open_order.instrument_id, 0) + order_notional
+            )
+        else:
+            pending_sell_notional[open_order.instrument_id] = (
+                pending_sell_notional.get(open_order.instrument_id, 0) + order_notional
+            )
+
+    positions_notional: dict[str, int] = {}
+    all_symbols = (
+        set(filled_notional) | set(pending_buy_notional) | set(pending_sell_notional)
+    )
+    for sym in sorted(all_symbols):
+        base = filled_notional.get(sym, 0)
+        buy_add = pending_buy_notional.get(sym, 0)
+        sell_sub = pending_sell_notional.get(sym, 0)
+        # Conservative worst-case exposure across unfilled open orders:
+        # unfilled BUYs always add exposure immediately; unfilled SELLs never
+        # reduce existing long exposure prior to fill.
+        long_case = base + buy_add
+        short_case = base - sell_sub
+        effective = short_case if abs(short_case) > abs(long_case) else long_case
+        if effective != 0:
+            positions_notional[sym] = effective
+
     return PortfolioRiskState(
         equity_micros=portfolio.equity_micros,
         peak_equity_micros=peak_equity_micros,
@@ -2356,15 +2426,22 @@ def run_evaluation(
             "walk_forward_hash": config.walk_forward_config.canonical_hash(),
         },
     )
+    if not isinstance(journal_path, (str, os.PathLike)):
+        raise TypeError("journal_path must be a path-like object")
+    resolved_journal_target = Path(journal_path)
+    _validate_clean_output_file(resolved_journal_target, label="decision journal")
+    if (
+        isinstance(registry, InMemoryTrialRegistry)
+        and registry.output_path is not None
+        and len(registry.trials) == 0
+        and len(registry.events) == 0
+    ):
+        _validate_clean_output_file(registry.output_path, label="trial registry")
+
     candidate_trial_key = (
         config.trial_key
         if config.trial_key is not None
         else f"cand-{config.strategy_id}-{candidate_params_hash[:16]}"
-    )
-    candidate_run_id = (
-        config.mlflow_run_id
-        if config.mlflow_run_id is not None
-        else f"offline-{candidate_params_hash[:32]}"
     )
     candidate_kind: Literal["backtest", "llm_eval"] = (
         "llm_eval" if config.is_llm else "backtest"
@@ -2390,6 +2467,26 @@ def run_evaluation(
         params_hash=candidate_params_hash,
     )
 
+    # Obtain/fix mlflow_run_id BEFORE the decision loop starts so every journal
+    # record, trial event, MLflow log call, and CandidateEvalResult agree 100%.
+    start_run_fn = (
+        getattr(mlflow_logger, "start_run", None) if mlflow_logger is not None else None
+    )
+    if callable(start_run_fn):
+        candidate_run_id = start_run_fn(
+            experiment_id=config.experiment_id,
+            trial_id=candidate_trial_ids[0] if candidate_trial_ids else None,
+            is_llm=config.is_llm,
+            run_id=config.mlflow_run_id,
+        )
+        _require_nonempty_str(candidate_run_id, name="mlflow_run_id")
+    else:
+        candidate_run_id = (
+            config.mlflow_run_id
+            if config.mlflow_run_id is not None
+            else f"offline-{candidate_params_hash[:32]}"
+        )
+
     # 2. Candidate walk-forward execution + append-only decision journal.
     fold_results: list[FoldResult] = []
     collected_requests: list[LLMRequest] = []
@@ -2399,8 +2496,17 @@ def run_evaluation(
     research_llm_cost_micros = 0
     decision_count = 0
 
+    # Single risk layer and continuous peak equity across all folds so a -10%
+    # latching HALT triggered in fold N stays latched in fold N+1.
+    risk_layer = DeterministicRiskLayer(config=config.risk_config)
+    peak_equity_micros = config.initial_cash_micros
+    day_start_equity_micros = config.initial_cash_micros
+    current_day: date | None = None
+
     try:
-        with DecisionJournalWriter(journal_path, must_be_empty=True) as journal:
+        with DecisionJournalWriter(
+            resolved_journal_target, must_be_empty=True
+        ) as journal:
             for fold in folds:
                 if chained_cash < 1:
                     raise ValueError(
@@ -2439,13 +2545,10 @@ def run_evaluation(
                     execution_config=config.execution_config,
                     corporate_actions=window_actions,
                 )
-                risk_layer = DeterministicRiskLayer(config=config.risk_config)
 
                 equity_curve: list[int] = [chained_cash]
                 bar_returns: list[Decimal] = []
-                peak_equity_micros = chained_cash
-                day_start_equity_micros = chained_cash
-                current_day: date | None = None
+                peak_equity_micros = max(peak_equity_micros, chained_cash)
 
                 for bar_index, asof_ts in enumerate(ordered_ts):
                     sim_clock.advance(asof_ts)
@@ -2573,49 +2676,57 @@ def run_evaluation(
                             else:
                                 research_llm_cost_micros += call_result.cost_micros
 
+                        journal_llm_outcome: JournalOutcome = call_result.outcome
                         verdict_canonical: Mapping[str, CanonicalValue] | None = None
                         order_canonical: Mapping[str, CanonicalValue] | None = None
                         signal_canonical: Mapping[str, CanonicalValue] | None = None
 
                         if call_result.ok and call_result.signal is not None:
                             signal = call_result.signal
-                            signal_canonical = signal.to_canonical()
-                            updated_snap = ledger.snapshot()
-                            peak_equity_micros = max(
-                                peak_equity_micros, updated_snap.equity_micros
-                            )
-                            risk_state = _build_portfolio_risk_state(
-                                updated_snap,
-                                peak_equity_micros=peak_equity_micros,
-                                day_start_equity_micros=day_start_equity_micros,
-                            )
-                            sig_bar = market_snap.get_latest_bar(signal.symbol)
-                            quote = (
-                                None
-                                if sig_bar is None
-                                else QuoteSnapshot(
-                                    symbol=sig_bar.instrument_id,
-                                    price_micros=sig_bar.close_micros,
-                                    quote_ts_us=sig_bar.available_ts,
-                                    source="pit_bar",
+                            if signal.symbol != sym:
+                                # Fail closed when LLM targets a symbol other than
+                                # the requested symbol so cross-symbol responses
+                                # cannot bypass position/gross exposure caps.
+                                journal_llm_outcome = "out_of_mandate"
+                            else:
+                                signal_canonical = signal.to_canonical()
+                                updated_snap = ledger.snapshot()
+                                peak_equity_micros = max(
+                                    peak_equity_micros, updated_snap.equity_micros
                                 )
-                            )
-                            verdict = risk_layer.evaluate(
-                                signal,
-                                risk_state,
-                                quote,
-                                now_ts_us=asof_ts,
-                            )
-                            verdict_canonical = verdict.to_canonical()
-                            order = _order_from_approved_verdict(
-                                signal,
-                                verdict,
-                                quote,
-                                asof_ts=asof_ts,
-                            )
-                            if order is not None:
-                                ledger.submit_order(order)
-                                order_canonical = order.to_canonical()
+                                risk_state = _build_portfolio_risk_state(
+                                    updated_snap,
+                                    peak_equity_micros=peak_equity_micros,
+                                    day_start_equity_micros=day_start_equity_micros,
+                                    market_snap=market_snap,
+                                )
+                                sig_bar = market_snap.get_latest_bar(signal.symbol)
+                                quote = (
+                                    None
+                                    if sig_bar is None
+                                    else QuoteSnapshot(
+                                        symbol=sig_bar.instrument_id,
+                                        price_micros=sig_bar.close_micros,
+                                        quote_ts_us=sig_bar.available_ts,
+                                        source="pit_bar",
+                                    )
+                                )
+                                verdict = risk_layer.evaluate(
+                                    signal,
+                                    risk_state,
+                                    quote,
+                                    now_ts_us=asof_ts,
+                                )
+                                verdict_canonical = verdict.to_canonical()
+                                order = _order_from_approved_verdict(
+                                    signal,
+                                    verdict,
+                                    quote,
+                                    asof_ts=asof_ts,
+                                )
+                                if order is not None:
+                                    ledger.submit_order(order)
+                                    order_canonical = order.to_canonical()
 
                         journal.append(
                             fold_id=fold.fold_index,
@@ -2629,7 +2740,7 @@ def run_evaluation(
                             cache_key=llm_request.cache_key,
                             cache_hit=call_result.cache_hit,
                             budget=llm_request.budget,
-                            llm_outcome=call_result.outcome,
+                            llm_outcome=journal_llm_outcome,
                             llm_cost_micros=call_result.cost_micros,
                             llm_cost_detail=cost_detail,
                             raw_output=call_result.raw_output,
@@ -2821,8 +2932,14 @@ def run_evaluation(
             metrics=cand_mlflow_metrics,
             trial_id=candidate_trial_ids[0] if candidate_trial_ids else None,
             is_llm=config.is_llm,
+            run_id=candidate_run_id,
         )
         _require_nonempty_str(logged_cand_run_id, name="mlflow_run_id")
+        if logged_cand_run_id != candidate_run_id:
+            raise ValueError(
+                "mlflow_logger returned a different run_id than recorded in "
+                f"decision journal: {logged_cand_run_id!r} != {candidate_run_id!r}"
+            )
 
     _emit_trial_events(
         registry,
@@ -2978,6 +3095,7 @@ def _run_single_baseline(
             metrics=mlflow_metrics,
             trial_id=trial_ids[0] if trial_ids else None,
             is_llm=False,
+            run_id=run_id,
         )
         _require_nonempty_str(run_id, name="mlflow_run_id")
     _emit_trial_events(registry, trial_ids, event="mlflow_linked", mlflow_run_id=run_id)
@@ -3114,6 +3232,7 @@ def _run_random_suite_baseline(
             metrics=mlflow_metrics,
             trial_id=all_trial_ids[0] if all_trial_ids else None,
             is_llm=False,
+            run_id=run_id,
         )
         _require_nonempty_str(run_id, name="mlflow_run_id")
     _emit_trial_events(
@@ -3297,7 +3416,9 @@ def run_offline_cli_eval(
 
     journal_path = out_root / "decision_journal.jsonl"
     registry_path = out_root / "trial_registry.jsonl"
-    registry = InMemoryTrialRegistry(output_path=registry_path)
+    _validate_clean_output_file(journal_path, label="decision journal")
+    _validate_clean_output_file(registry_path, label="trial registry")
+    registry = InMemoryTrialRegistry(output_path=registry_path, must_be_empty=True)
 
     result = run_evaluation(
         bars,

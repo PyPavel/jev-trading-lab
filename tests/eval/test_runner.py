@@ -119,8 +119,24 @@ def _make_mock_transport(
 class _RecordingMlflowLogger:
     """In-memory MLflow sink recording every validated param/metric bundle."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, server_run_prefix: str | None = None) -> None:
         self.runs: list[tuple[str, dict[str, object], dict[str, float], bool]] = []
+        self._server_run_prefix = server_run_prefix
+        self._started_count = 0
+
+    def start_run(
+        self,
+        *,
+        experiment_id: str,
+        trial_id: int | None = None,
+        is_llm: bool = False,
+        run_id: str | None = None,
+    ) -> str:
+        if run_id is not None:
+            return run_id
+        self._started_count += 1
+        prefix = self._server_run_prefix or f"started-{experiment_id}"
+        return f"{prefix}-{self._started_count}"
 
     def __call__(
         self,
@@ -130,10 +146,15 @@ class _RecordingMlflowLogger:
         metrics: Mapping[str, float],
         trial_id: int | None = None,
         is_llm: bool = False,
+        run_id: str | None = None,
     ) -> str:
-        run_id = f"recorded-{experiment_id}-{len(self.runs)}"
-        self.runs.append((run_id, dict(params), dict(metrics), is_llm))
-        return run_id
+        resolved_id = (
+            run_id
+            if run_id is not None
+            else f"recorded-{experiment_id}-{len(self.runs)}"
+        )
+        self.runs.append((resolved_id, dict(params), dict(metrics), is_llm))
+        return resolved_id
 
 
 def _make_config(
@@ -352,6 +373,10 @@ def test_e2e_runner_pipeline_baselines_registry_mlflow_and_determinism(
     assert cand_a.mlflow_run_id in logged_ids
     is_llm_flags = [flag for _, _, _, flag in mlflow_a.runs]
     assert sorted(is_llm_flags) == [False, False, False, True]
+    # Every journal entry shares the exact same mlflow_run_id as the result & logger
+    journal_records_a = read_decision_journal(result_a.journal_path)
+    assert len(journal_records_a) == result_a.journal_entries > 0
+    assert {rec.mlflow_run_id for rec in journal_records_a} == {cand_a.mlflow_run_id}
 
     # Trial Registry Q2 checks
     assert len(registry_a.trials) > 0
@@ -1129,3 +1154,462 @@ def test_adr2_llm_package_never_imports_ledger_or_network_clients() -> None:
                 f"ADR-2 violation in {py_file.relative_to(_REPO_ROOT)}: "
                 f"llm module imports forbidden module {mod!r}"
             )
+
+
+# ---------------------------------------------------------------------------
+# 7. Code Review Regression Tests (Findings 1-4)
+# ---------------------------------------------------------------------------
+
+
+def test_same_bar_12_symbols_10pct_buy_cannot_exceed_100pct_gross_exposure(
+    tmp_path: Path,
+) -> None:
+    """Finding 1a: open_orders notional is included in risk state on same bar."""
+    symbols = (
+        "SPY",
+        "S01",
+        "S02",
+        "S03",
+        "S04",
+        "S05",
+        "S06",
+        "S07",
+        "S08",
+        "S09",
+        "S10",
+        "S11",
+    )
+    bars = generate_offline_eval_bars(
+        symbols=symbols,
+        session_count=30,
+        start_after_date=date(2024, 6, 3),
+    )
+
+    def _always_buy_10pct(request: LLMRequest) -> TransportResponse:
+        sym = str(request.input_payload["symbol"])
+        strategy_id = str(request.input_payload["strategy_id"])
+        payload: dict[str, object] = {
+            "asof_ts_us": request.asof_ts_us,
+            "confidence_bps": 9000,
+            "rationale": f"buy 10% {sym}",
+            "side": "BUY",
+            "signal_id": f"buy10-{request.cache_key[:16]}",
+            "strategy_id": strategy_id,
+            "symbol": sym,
+            "target_weight_bps": 1000,
+        }
+        return TransportResponse(
+            raw_output=json.dumps(payload, sort_keys=True, separators=(",", ":")),
+            cost_micros=0,
+            latency_seconds=0.0,
+        )
+
+    client = LLMSignalClient(
+        transport=OfflineMockTransport(responder=_always_buy_10pct, is_free=True),
+        billing_clock=lambda: bars[-1].available_ts,
+    )
+    config = EvalRunnerConfig(
+        strategy_id="gross-cap-regression",
+        model_cutoff_date="2024-06-01",
+        seed=5,
+        initial_cash_micros=100_000 * MICRO,
+        walk_forward_config=WalkForwardConfig(
+            mode="rolling",
+            train_bars=15,
+            test_bars=6,
+            step_bars=6,
+            embargo_bars=2,
+            max_horizon_bars=2,
+        ),
+        cost_model=CostModel(
+            cost_model_version="v1",
+            half_spread_bps_ppm=0,
+            slippage_bps_ppm=0,
+        ),
+        risk_config=RiskConfig(
+            max_position_bps=1_000,
+            max_gross_exposure_bps=10_000,
+        ),
+        momentum_config=SimpleMomentumConfig(
+            lookback_bars=10,
+            skip_bars=1,
+            rebalance_every_bars=3,
+        ),
+        symbols=symbols,
+    )
+
+    result = run_evaluation(
+        bars,
+        config=config,
+        journal_path=tmp_path / "gross_cap_journal.jsonl",
+        llm_client=client,
+    )
+
+    records = read_decision_journal(result.journal_path)
+    first_fold_ts = min(rec.asof_ts_us for rec in records if rec.fold_id == 0)
+    first_bar_records = [
+        rec for rec in records if rec.fold_id == 0 and rec.asof_ts_us == first_fold_ts
+    ]
+    assert len(first_bar_records) == 12
+
+    approved = [rec for rec in first_bar_records if rec.order is not None]
+    rejected = [rec for rec in first_bar_records if rec.order is None]
+    assert len(approved) == 10
+    assert len(rejected) == 2
+    for rec in rejected:
+        assert rec.risk_verdict is not None
+        assert rec.risk_verdict["status"] == "REJECTED"
+        reasons = rec.risk_verdict["reasons"]
+        assert isinstance(reasons, (list, tuple))
+        assert "MAX_GROSS_EXPOSURE" in reasons
+
+    # Verify total approved notional on bar 0 <= 100% of initial equity
+    total_approved_notional = sum(
+        int(rec.risk_verdict["approved_notional_micros"])  # type: ignore[index,arg-type]
+        for rec in approved
+        if rec.risk_verdict is not None
+    )
+    assert total_approved_notional <= config.initial_cash_micros
+
+    # Replay must still verify 100% byte-identical hashes
+    replay = replay_decision_journal(
+        result.journal_path,
+        bars,
+        initial_cash_micros=config.initial_cash_micros,
+        cost_model=config.cost_model,
+        execution_config=config.execution_config,
+        walk_forward_config=config.walk_forward_config,
+        strategy_id=config.strategy_id,
+        expected_events_hash=result.events_hash,
+        expected_state_hash=result.state_hash,
+    )
+    assert replay.verified is True
+
+
+def test_cross_symbol_llm_response_rejected_out_of_mandate_and_respects_10pct_cap(
+    tmp_path: Path,
+) -> None:
+    """Finding 1b: AAPL/MSFT requests returning BUY 10% SPY are out_of_mandate."""
+    symbols = ("AAPL", "MSFT", "SPY")
+    bars = generate_offline_eval_bars(
+        symbols=symbols,
+        session_count=30,
+        start_after_date=date(2024, 6, 3),
+    )
+
+    def _always_target_spy(request: LLMRequest) -> TransportResponse:
+        strategy_id = str(request.input_payload["strategy_id"])
+        # Maliciously/erroneously always emit BUY 10% SPY regardless of requested sym.
+        payload: dict[str, object] = {
+            "asof_ts_us": request.asof_ts_us,
+            "confidence_bps": 9000,
+            "rationale": "always target SPY",
+            "side": "BUY",
+            "signal_id": f"spy-hijack-{request.cache_key[:16]}",
+            "strategy_id": strategy_id,
+            "symbol": "SPY",
+            "target_weight_bps": 1000,
+        }
+        return TransportResponse(
+            raw_output=json.dumps(payload, sort_keys=True, separators=(",", ":")),
+            cost_micros=0,
+            latency_seconds=0.0,
+        )
+
+    client = LLMSignalClient(
+        transport=OfflineMockTransport(responder=_always_target_spy, is_free=True),
+        billing_clock=lambda: bars[-1].available_ts,
+    )
+    config = EvalRunnerConfig(
+        strategy_id="symbol-mandate-regression",
+        model_cutoff_date="2024-06-01",
+        seed=5,
+        initial_cash_micros=100_000 * MICRO,
+        walk_forward_config=WalkForwardConfig(
+            mode="rolling",
+            train_bars=15,
+            test_bars=6,
+            step_bars=6,
+            embargo_bars=2,
+            max_horizon_bars=2,
+        ),
+        cost_model=CostModel(
+            cost_model_version="v1",
+            half_spread_bps_ppm=0,
+            slippage_bps_ppm=0,
+        ),
+        risk_config=RiskConfig(
+            max_position_bps=1_000,
+            max_gross_exposure_bps=10_000,
+        ),
+        momentum_config=SimpleMomentumConfig(
+            lookback_bars=10,
+            skip_bars=1,
+            rebalance_every_bars=3,
+        ),
+        symbols=symbols,
+    )
+
+    result = run_evaluation(
+        bars,
+        config=config,
+        journal_path=tmp_path / "symbol_mandate_journal.jsonl",
+        llm_client=client,
+    )
+
+    records = read_decision_journal(result.journal_path)
+    mismatched_records = [rec for rec in records if rec.symbol in ("AAPL", "MSFT")]
+    spy_records = [rec for rec in records if rec.symbol == "SPY"]
+    assert len(mismatched_records) > 0
+    assert len(spy_records) > 0
+
+    for rec in mismatched_records:
+        assert rec.llm_outcome == "out_of_mandate"
+        assert rec.signal is None
+        assert rec.risk_verdict is None
+        assert rec.order is None
+
+    # SPY itself can be entered once up to <= 10% and never pushed above 10%
+    first_fold_ts = min(rec.asof_ts_us for rec in spy_records if rec.fold_id == 0)
+    first_spy = [
+        rec
+        for rec in spy_records
+        if rec.fold_id == 0 and rec.asof_ts_us == first_fold_ts
+    ]
+    assert len(first_spy) == 1
+    assert first_spy[0].order is not None
+    assert first_spy[0].order["instrument_id"] == "SPY"
+
+    # Across every fold, SPY never exceeds 10% of equity (subsequent 10% BUYs rejected)
+    fold0_spy_orders = [
+        rec for rec in spy_records if rec.fold_id == 0 and rec.order is not None
+    ]
+    assert len(fold0_spy_orders) == 1
+
+
+def test_cross_fold_latching_halt_and_peak_equity_preserved(tmp_path: Path) -> None:
+    """Finding 2: -10% drawdown HALT latched in fold 0 blocks entries in fold 1."""
+    bars = generate_offline_eval_bars(
+        symbols=("AAPL", "SPY"),
+        session_count=55,
+        start_after_date=date(2024, 6, 3),
+    )
+
+    # Fold 0 first call incurs an 11% live LLM cost (11,000 USD on 100,000 USD equity),
+    # driving equity down -11% below peak_equity and triggering latching HALT in fold 0.
+    # Subsequent calls in fold 0 and fold 1 cost 0 and emit BUY 10% signals.
+    def _drawdown_then_buy(request: LLMRequest) -> TransportResponse:
+        sym = str(request.input_payload["symbol"])
+        strategy_id = str(request.input_payload["strategy_id"])
+        fold_id = int(request.input_payload["fold_id"])  # type: ignore[arg-type]
+        cash = int(request.input_payload["cash_micros"])  # type: ignore[arg-type]
+        # Charge $11,000 live LLM cost once on the first decision of fold 0
+        # so drawdown breaches -10% immediately in fold 0.
+        cost = 11_000 * MICRO if (fold_id == 0 and cash == 100_000 * MICRO) else 0
+        payload: dict[str, object] = {
+            "asof_ts_us": request.asof_ts_us,
+            "confidence_bps": 9000,
+            "rationale": f"buy attempt fold {fold_id}",
+            "side": "BUY",
+            "signal_id": f"halt-test-{request.cache_key[:16]}",
+            "strategy_id": strategy_id,
+            "symbol": sym,
+            "target_weight_bps": 1000,
+        }
+        return TransportResponse(
+            raw_output=json.dumps(payload, sort_keys=True, separators=(",", ":")),
+            cost_micros=cost,
+            latency_seconds=0.0,
+        )
+
+    client = LLMSignalClient(
+        transport=OfflineMockTransport(responder=_drawdown_then_buy, is_free=False),
+        budget_enforcer=LLMBudgetEnforcer(
+            BudgetConfig(monthly_cap_micros=50_000 * MICRO)
+        ),
+        billing_clock=lambda: bars[-1].available_ts,
+    )
+    config = EvalRunnerConfig(
+        strategy_id="cross-fold-halt-regression",
+        model_cutoff_date="2024-06-01",
+        estimated_cost_micros=1,
+        seed=5,
+        initial_cash_micros=100_000 * MICRO,
+        walk_forward_config=WalkForwardConfig(
+            mode="rolling",
+            train_bars=20,
+            test_bars=10,
+            step_bars=10,
+            embargo_bars=3,
+            max_horizon_bars=3,
+        ),
+        cost_model=CostModel(
+            cost_model_version="v1",
+            half_spread_bps_ppm=0,
+            slippage_bps_ppm=0,
+        ),
+        risk_config=RiskConfig(
+            halt_drawdown_bps=1_000,
+        ),
+        momentum_config=SimpleMomentumConfig(
+            lookback_bars=10,
+            skip_bars=1,
+            rebalance_every_bars=5,
+        ),
+        symbols=("AAPL", "SPY"),
+    )
+
+    result = run_evaluation(
+        bars,
+        config=config,
+        journal_path=tmp_path / "cross_fold_halt_journal.jsonl",
+        llm_client=client,
+    )
+    assert len(result.candidate.walk_forward.folds) >= 2
+
+    records = read_decision_journal(result.journal_path)
+    fold0_records = [rec for rec in records if rec.fold_id == 0]
+    fold1_records = [rec for rec in records if rec.fold_id == 1]
+    assert len(fold0_records) > 0
+    assert len(fold1_records) > 0
+
+    # HALT latched in fold 0 and remained latched throughout fold 1 (zero entries)
+    assert any(
+        rec.risk_verdict is not None and rec.risk_verdict["status"] == "HALTED"
+        for rec in fold0_records
+    )
+    for rec in fold1_records:
+        assert rec.order is None
+        assert rec.risk_verdict is not None
+        assert rec.risk_verdict["status"] == "HALTED"
+        reasons = rec.risk_verdict["reasons"]
+        assert isinstance(reasons, (list, tuple))
+        assert "HALTED_DRAWDOWN" in reasons
+
+
+def test_cli_stocks_eval_rerun_same_output_dir_does_not_mutate_trial_registry(
+    tmp_path: Path,
+) -> None:
+    """Finding 3: re-running stocks eval into an existing dir fails cleanly."""
+    runner = CliRunner()
+    out_dir = tmp_path / "rerun_guard"
+    args = [
+        "stocks",
+        "eval",
+        "--output-dir",
+        str(out_dir),
+        "--train-bars",
+        "20",
+        "--test-bars",
+        "12",
+        "--step-bars",
+        "12",
+        "--embargo-bars",
+        "3",
+        "--seed",
+        "7",
+    ]
+
+    first = runner.invoke(app, args)
+    assert first.exit_code == 0, first.output
+    registry_path = out_dir / "trial_registry.jsonl"
+    journal_path = out_dir / "decision_journal.jsonl"
+    assert registry_path.is_file()
+    assert journal_path.is_file()
+    original_registry_bytes = registry_path.read_bytes()
+    original_journal_bytes = journal_path.read_bytes()
+
+    # Re-run into the exact same directory: must fail cleanly with zero mutations.
+    second = runner.invoke(app, args)
+    assert second.exit_code == 1
+    assert registry_path.read_bytes() == original_registry_bytes
+    assert journal_path.read_bytes() == original_journal_bytes
+
+    # Even if journal is removed while trial_registry remains, re-run must fail
+    # before writing to trial_registry or creating a new journal.
+    journal_path.unlink()
+    third = runner.invoke(app, args)
+    assert third.exit_code == 1
+    assert registry_path.read_bytes() == original_registry_bytes
+    assert not journal_path.exists()
+
+    # Conversely, if trial_registry is removed while journal remains, re-run must
+    # fail before creating a partial trial_registry.
+    journal_path.write_bytes(original_journal_bytes)
+    registry_path.unlink()
+    fourth = runner.invoke(app, args)
+    assert fourth.exit_code == 1
+    assert not registry_path.exists()
+    assert journal_path.read_bytes() == original_journal_bytes
+
+
+def test_mlflow_run_id_consistent_between_journal_logger_and_result(
+    tmp_path: Path,
+) -> None:
+    """Finding 4: mlflow_run_id is identical across journal, logger, events, result."""
+    bars = generate_offline_eval_bars(
+        symbols=("AAPL", "SPY"),
+        session_count=55,
+        start_after_date=date(2024, 6, 3),
+    )
+
+    # Case A: logger provides server-assigned run_id via start_run() before loop.
+    logger_a = _RecordingMlflowLogger(server_run_prefix="mlflow-srv-run")
+    registry_a = InMemoryTrialRegistry()
+    config_a = _make_config(
+        stability_config=None,
+        estimated_cost_micros=0,
+        trial_key="trial-runid-consistent",
+    )
+    res_a = run_evaluation(
+        bars,
+        config=config_a,
+        journal_path=tmp_path / "run_a_journal.jsonl",
+        llm_client=_make_llm_client(
+            tmp_path / "run_a", cost_micros=0, billing_ts_us=bars[-1].available_ts
+        ),
+        registry=registry_a,
+        mlflow_logger=logger_a,
+    )
+
+    expected_run_id = "mlflow-srv-run-1"
+    assert res_a.candidate.mlflow_run_id == expected_run_id
+    journal_a = read_decision_journal(res_a.journal_path)
+    assert len(journal_a) > 0
+    assert {rec.mlflow_run_id for rec in journal_a} == {expected_run_id}
+    cand_logged = [run_id for run_id, _, _, is_llm in logger_a.runs if is_llm]
+    assert cand_logged == [expected_run_id]
+    cand_trial_ids = set(res_a.candidate.trial_ids)
+    cand_linked_events = [
+        ev
+        for ev in registry_a.events
+        if ev["trial_id"] in cand_trial_ids
+        and ev["event"] in ("mlflow_linked", "finished")
+    ]
+    assert len(cand_linked_events) > 0
+    assert {ev["mlflow_run_id"] for ev in cand_linked_events} == {expected_run_id}
+
+    # Case B: logger returning a different run_id than journaled must fail closed.
+    def _mismatched_logger(
+        *,
+        experiment_id: str,
+        params: Mapping[str, str],
+        metrics: Mapping[str, float],
+        trial_id: int | None,
+        is_llm: bool,
+        run_id: str | None = None,
+    ) -> str:
+        if is_llm:
+            return "drifted-different-run-id"
+        return run_id or "baseline-run"
+
+    with pytest.raises(ValueError, match="different run_id"):
+        run_evaluation(
+            bars,
+            config=config_a,
+            journal_path=tmp_path / "run_b_journal.jsonl",
+            llm_client=_make_llm_client(
+                tmp_path / "run_b", cost_micros=0, billing_ts_us=bars[-1].available_ts
+            ),
+            mlflow_logger=_mismatched_logger,
+        )

@@ -88,7 +88,7 @@ EXPECTED_SOURCE_HASHES = {
         "d20e068a34f2ec942547c545c285edfee84e16426e2abad3e4e65c9ae95c0868"
     ),
     "src/jev_trading_lab/eval/runner.py": (
-        "aaf9839387377a5059ab135c45fed19cfaf0a0ba5d409bb1838539327798db36"
+        "a1e2129d5612f5eca92946bd6d40a9ef7cef86021ae6f2ad12a6bfde454dd671"
     ),
     "src/jev_trading_lab/eval/stability.py": (
         "825b90c72a387180ccaaabab4381f168d4664702b8b7cb4d58b9117333460c03"
