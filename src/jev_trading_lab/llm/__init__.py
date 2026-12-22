@@ -5,8 +5,10 @@ from __future__ import annotations
 from jev_trading_lab.llm.budget import (
     DEFAULT_ALERT_THRESHOLD_PCT,
     DEFAULT_MONTHLY_CAP_MICROS,
+    VALID_ALERT_KINDS,
     VALID_BUDGETS,
     BudgetAlertEvent,
+    BudgetAlertKind,
     BudgetConfig,
     BudgetExceededError,
     BudgetKind,
@@ -44,6 +46,7 @@ from jev_trading_lab.llm.client import (
 
 __all__ = [
     "BudgetAlertEvent",
+    "BudgetAlertKind",
     "BudgetConfig",
     "BudgetExceededError",
     "BudgetKind",
@@ -71,6 +74,7 @@ __all__ = [
     "RetryPolicy",
     "SignalMandate",
     "TransportResponse",
+    "VALID_ALERT_KINDS",
     "VALID_BUDGETS",
     "build_cache_key",
     "month_key_from_utc_us",

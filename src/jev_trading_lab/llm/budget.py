@@ -9,14 +9,21 @@ accounting buckets (Q4/C6 in ``METRICS.md`` v1):
 - 80% alert is checked via exact integer cross-multiplication
   (``spent_micros * 100 >= cap_micros * alert_threshold_pct``).
 - 100% hard stop is enforced fail-closed **pre-call** before any transport
-  invocation (``spent >= cap`` or ``spent + estimated_cost_micros > cap``).
-- Month scoping uses ``YYYY-MM`` derived from injected UTC microsecond
-  timestamps; wall-clock time is never read.
+  invocation (``committed >= cap`` or ``committed + estimated_cost_micros > cap``),
+  with optional in-flight estimate reservation and settlement.
+- If actual reported spend still overshoots ``cap_micros``, a warning is logged
+  and an overshoot :class:`BudgetAlertEvent` is emitted so overshoots are never
+  silent.
+- Month scoping uses ``YYYY-MM`` derived from injected billing UTC microsecond
+  timestamps (never market ``asof_ts_us``); wall-clock time is never read inside
+  this module.
 """
 
 from __future__ import annotations
 
+import logging
 import re
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final, Literal
@@ -25,10 +32,14 @@ from jev_trading_lab.core.ids import CanonicalValue, canonical_hash
 from jev_trading_lab.core.time import utc_us_to_datetime
 from jev_trading_lab.risk.contracts import MAX_INT64, MICRO
 
+_LOGGER = logging.getLogger(__name__)
+
 DEFAULT_MONTHLY_CAP_MICROS: Final[int] = 100 * MICRO  # $100.00/mo
 DEFAULT_ALERT_THRESHOLD_PCT: Final[int] = 80
 BudgetKind = Literal["live", "research"]
+BudgetAlertKind = Literal["threshold", "overshoot"]
 VALID_BUDGETS: Final[frozenset[str]] = frozenset({"live", "research"})
+VALID_ALERT_KINDS: Final[frozenset[str]] = frozenset({"threshold", "overshoot"})
 _MONTH_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9]{4}-(?:0[1-9]|1[0-2])\Z")
 
 
@@ -132,7 +143,7 @@ class BudgetConfig:
 
 @dataclass(frozen=True, slots=True)
 class BudgetAlertEvent:
-    """Immutable audit record emitted when combined spend crosses the alert level."""
+    """Immutable audit record emitted on alert threshold or cap overshoot."""
 
     month_key: str
     spent_micros: int
@@ -140,11 +151,17 @@ class BudgetAlertEvent:
     threshold_pct: int
     budget: BudgetKind
     ts_us: int
+    kind: BudgetAlertKind = "threshold"
+
+    def __post_init__(self) -> None:
+        if type(self.kind) is not str or self.kind not in VALID_ALERT_KINDS:
+            raise ValueError("kind must be 'threshold' or 'overshoot'")
 
     def to_canonical(self) -> dict[str, CanonicalValue]:
         return {
             "budget": self.budget,
             "cap_micros": self.cap_micros,
+            "kind": self.kind,
             "month_key": self.month_key,
             "spent_micros": self.spent_micros,
             "threshold_pct": self.threshold_pct,
@@ -192,6 +209,7 @@ class LLMBudgetEnforcer:
         config: BudgetConfig | None = None,
         *,
         alert_callback: Callable[[BudgetAlertEvent], None] | None = None,
+        billing_clock: Callable[[], int] | None = None,
     ) -> None:
         if config is None:
             resolved = BudgetConfig()
@@ -201,9 +219,14 @@ class LLMBudgetEnforcer:
             raise TypeError("config must be a BudgetConfig or None")
         if alert_callback is not None and not callable(alert_callback):
             raise TypeError("alert_callback must be callable or None")
+        if billing_clock is not None and not callable(billing_clock):
+            raise TypeError("billing_clock must be callable or None")
         self._config: BudgetConfig = resolved
         self._alert_callback: Callable[[BudgetAlertEvent], None] | None = alert_callback
+        self._billing_clock: Callable[[], int] | None = billing_clock
+        self._lock = threading.RLock()
         self._spend: dict[str, dict[BudgetKind, int]] = {}
+        self._reserved: dict[str, int] = {}
         self._alerted_months: set[str] = set()
         self._alert_events: list[BudgetAlertEvent] = []
 
@@ -213,9 +236,28 @@ class LLMBudgetEnforcer:
         return self._config
 
     @property
+    def billing_clock(self) -> Callable[[], int] | None:
+        """Return the optional injected billing clock returning UTC microseconds."""
+        return self._billing_clock
+
+    @property
     def alert_events(self) -> tuple[BudgetAlertEvent, ...]:
-        """Return immutable history of emitted 80% threshold alerts."""
-        return tuple(self._alert_events)
+        """Return immutable history of emitted threshold and overshoot alerts."""
+        with self._lock:
+            return tuple(self._alert_events)
+
+    @property
+    def overshoot_events(self) -> tuple[BudgetAlertEvent, ...]:
+        """Return immutable history of emitted cap-overshoot alerts."""
+        with self._lock:
+            return tuple(e for e in self._alert_events if e.kind == "overshoot")
+
+    def _resolve_ts_us(self, ts_us: int | None) -> int:
+        if ts_us is not None:
+            return _require_positive_utc_us(ts_us, name="ts_us")
+        if self._billing_clock is None:
+            raise ValueError("ts_us is required when billing_clock is not configured")
+        return _require_positive_utc_us(self._billing_clock(), name="billing_clock()")
 
     def _resolve_month_key(
         self,
@@ -247,8 +289,10 @@ class LLMBudgetEnforcer:
         live = 0 if buckets is None else buckets["live"]
         research = 0 if buckets is None else buckets["research"]
         total = live + research
+        reserved = self._reserved.get(month_key, 0)
+        committed = total + reserved
         cap = self._config.monthly_cap_micros
-        remaining = cap - total if total < cap else 0
+        remaining = cap - committed if committed < cap else 0
         return MonthlyBudgetSnapshot(
             month_key=month_key,
             live_spent_micros=live,
@@ -262,12 +306,28 @@ class LLMBudgetEnforcer:
             cap_reached=total >= cap,
         )
 
+    def _invoke_alert_callback(self, event: BudgetAlertEvent) -> None:
+        if self._alert_callback is None:
+            return
+        try:
+            self._alert_callback(event)
+        except Exception:
+            _LOGGER.exception(
+                "LLM budget alert_callback raised an exception for %s "
+                "(kind=%s, spent_micros=%d, cap_micros=%d)",
+                event.month_key,
+                event.kind,
+                event.spent_micros,
+                event.cap_micros,
+            )
+
     def check_pre_call(
         self,
         *,
         budget: BudgetKind,
         estimated_cost_micros: int = 0,
-        ts_us: int,
+        ts_us: int | None = None,
+        require_positive_estimate: bool = False,
     ) -> MonthlyBudgetSnapshot:
         """Fail-closed pre-call check before invoking any LLM transport."""
         resolved_budget = _require_budget(budget)
@@ -277,27 +337,133 @@ class LLMBudgetEnforcer:
             minimum=0,
             maximum=MAX_INT64,
         )
-        month_key = month_key_from_utc_us(ts_us)
-        snap = self._build_snapshot(month_key)
-        cap = self._config.monthly_cap_micros
-        if snap.total_spent_micros >= cap or snap.total_spent_micros + estimated > cap:
-            raise BudgetExceededError(
-                month_key=month_key,
-                budget=resolved_budget,
-                spent_micros=snap.total_spent_micros,
-                estimated_cost_micros=estimated,
-                cap_micros=cap,
+        if type(require_positive_estimate) is not bool:
+            raise TypeError("require_positive_estimate must be a bool")
+        validated_ts = self._resolve_ts_us(ts_us)
+        month_key = month_key_from_utc_us(validated_ts)
+        with self._lock:
+            snap = self._build_snapshot(month_key)
+            reserved = self._reserved.get(month_key, 0)
+            committed = snap.total_spent_micros + reserved
+            cap = self._config.monthly_cap_micros
+            if committed >= cap:
+                raise BudgetExceededError(
+                    month_key=month_key,
+                    budget=resolved_budget,
+                    spent_micros=committed,
+                    estimated_cost_micros=estimated,
+                    cap_micros=cap,
+                )
+            if require_positive_estimate and estimated <= 0:
+                raise ValueError(
+                    "estimated_cost_micros must be > 0 for non-free LLM transports"
+                )
+            if committed + estimated > cap:
+                raise BudgetExceededError(
+                    month_key=month_key,
+                    budget=resolved_budget,
+                    spent_micros=committed,
+                    estimated_cost_micros=estimated,
+                    cap_micros=cap,
+                )
+            return snap
+
+    def reserve_pre_call(
+        self,
+        *,
+        budget: BudgetKind,
+        estimated_cost_micros: int = 0,
+        ts_us: int | None = None,
+        require_positive_estimate: bool = False,
+    ) -> int:
+        """Atomically check pre-call budget and reserve ``estimated_cost_micros``."""
+        validated_ts = self._resolve_ts_us(ts_us)
+        month_key = month_key_from_utc_us(validated_ts)
+        with self._lock:
+            self.check_pre_call(
+                budget=budget,
+                estimated_cost_micros=estimated_cost_micros,
+                ts_us=validated_ts,
+                require_positive_estimate=require_positive_estimate,
             )
-        return snap
+            if estimated_cost_micros > 0:
+                new_reserved = self._reserved.get(month_key, 0) + estimated_cost_micros
+                if new_reserved > MAX_INT64:
+                    raise ValueError(
+                        "monthly reserved spend exceeds signed 64-bit integer range"
+                    )
+                self._reserved[month_key] = new_reserved
+            return estimated_cost_micros
+
+    def release_reservation(
+        self,
+        *,
+        reserved_micros: int,
+        ts_us: int | None = None,
+    ) -> None:
+        """Release a previously reserved estimate without recording spend."""
+        reserved = _require_int(
+            reserved_micros,
+            name="reserved_micros",
+            minimum=0,
+            maximum=MAX_INT64,
+        )
+        validated_ts = self._resolve_ts_us(ts_us)
+        if reserved == 0:
+            return
+        month_key = month_key_from_utc_us(validated_ts)
+        with self._lock:
+            current = self._reserved.get(month_key, 0)
+            if reserved > current:
+                raise ValueError(
+                    f"reserved_micros ({reserved}) exceeds active reservation "
+                    f"({current}) for {month_key}"
+                )
+            updated = current - reserved
+            if updated == 0:
+                self._reserved.pop(month_key, None)
+            else:
+                self._reserved[month_key] = updated
+
+    def settle_reservation(
+        self,
+        *,
+        budget: BudgetKind,
+        reserved_micros: int,
+        actual_cost_micros: int,
+        ts_us: int | None = None,
+    ) -> MonthlyBudgetSnapshot:
+        """Atomically release a pre-call reservation and record actual spend."""
+        resolved_budget = _require_budget(budget)
+        reserved = _require_int(
+            reserved_micros,
+            name="reserved_micros",
+            minimum=0,
+            maximum=MAX_INT64,
+        )
+        actual_cost = _require_int(
+            actual_cost_micros,
+            name="actual_cost_micros",
+            minimum=0,
+            maximum=MAX_INT64,
+        )
+        validated_ts = self._resolve_ts_us(ts_us)
+        with self._lock:
+            self.release_reservation(reserved_micros=reserved, ts_us=validated_ts)
+            return self.record_spend(
+                budget=resolved_budget,
+                cost_micros=actual_cost,
+                ts_us=validated_ts,
+            )
 
     def record_spend(
         self,
         *,
         budget: BudgetKind,
         cost_micros: int,
-        ts_us: int,
+        ts_us: int | None = None,
     ) -> MonthlyBudgetSnapshot:
-        """Record actual LLM spend in integer micros and trigger 80% alert if met."""
+        """Record actual LLM spend in integer micros and trigger alerts if met."""
         resolved_budget = _require_budget(budget)
         cost = _require_int(
             cost_micros,
@@ -305,29 +471,63 @@ class LLMBudgetEnforcer:
             minimum=0,
             maximum=MAX_INT64,
         )
-        validated_ts = _require_positive_utc_us(ts_us, name="ts_us")
+        validated_ts = self._resolve_ts_us(ts_us)
         month_key = month_key_from_utc_us(validated_ts)
-        buckets = self._month_buckets(month_key)
-        new_total = buckets["live"] + buckets["research"] + cost
-        if new_total > MAX_INT64:
-            raise ValueError("monthly spend exceeds signed 64-bit integer range")
-        buckets[resolved_budget] += cost
+        events_to_emit: list[BudgetAlertEvent] = []
+        with self._lock:
+            buckets = self._month_buckets(month_key)
+            new_total = buckets["live"] + buckets["research"] + cost
+            if new_total > MAX_INT64:
+                raise ValueError("monthly spend exceeds signed 64-bit integer range")
+            buckets[resolved_budget] += cost
 
-        if self._is_alert_level(new_total) and month_key not in self._alerted_months:
-            self._alerted_months.add(month_key)
-            event = BudgetAlertEvent(
-                month_key=month_key,
-                spent_micros=new_total,
-                cap_micros=self._config.monthly_cap_micros,
-                threshold_pct=self._config.alert_threshold_pct,
-                budget=resolved_budget,
-                ts_us=validated_ts,
-            )
-            self._alert_events.append(event)
-            if self._alert_callback is not None:
-                self._alert_callback(event)
+            cap = self._config.monthly_cap_micros
+            if (
+                self._is_alert_level(new_total)
+                and month_key not in self._alerted_months
+            ):
+                self._alerted_months.add(month_key)
+                threshold_event = BudgetAlertEvent(
+                    month_key=month_key,
+                    spent_micros=new_total,
+                    cap_micros=cap,
+                    threshold_pct=self._config.alert_threshold_pct,
+                    budget=resolved_budget,
+                    ts_us=validated_ts,
+                    kind="threshold",
+                )
+                self._alert_events.append(threshold_event)
+                events_to_emit.append(threshold_event)
 
-        return self._build_snapshot(month_key)
+            if cost > 0 and new_total > cap:
+                overshoot_micros = new_total - cap
+                _LOGGER.warning(
+                    "Monthly LLM budget cap overshot for %s "
+                    "(budget=%s, spent_micros=%d, cap_micros=%d, overshoot_micros=%d)",
+                    month_key,
+                    resolved_budget,
+                    new_total,
+                    cap,
+                    overshoot_micros,
+                )
+                overshoot_event = BudgetAlertEvent(
+                    month_key=month_key,
+                    spent_micros=new_total,
+                    cap_micros=cap,
+                    threshold_pct=100,
+                    budget=resolved_budget,
+                    ts_us=validated_ts,
+                    kind="overshoot",
+                )
+                self._alert_events.append(overshoot_event)
+                events_to_emit.append(overshoot_event)
+
+            snap = self._build_snapshot(month_key)
+
+        for event in events_to_emit:
+            self._invoke_alert_callback(event)
+
+        return snap
 
     def snapshot(
         self,
@@ -337,7 +537,8 @@ class LLMBudgetEnforcer:
     ) -> MonthlyBudgetSnapshot:
         """Return an immutable spend snapshot for the specified UTC month."""
         resolved_month = self._resolve_month_key(ts_us=ts_us, month_key=month_key)
-        return self._build_snapshot(resolved_month)
+        with self._lock:
+            return self._build_snapshot(resolved_month)
 
     def spent_micros(
         self,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import logging
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
 from pathlib import Path
@@ -242,6 +243,92 @@ def test_budget_enforcer_rejects_float_bool_and_invalid_inputs() -> None:
         enforcer.snapshot(ts_us=JUNE_1_US, month_key="2026-06")
     with pytest.raises(ValueError):
         enforcer.snapshot(month_key="2026-13")
+
+
+def test_alert_callback_exception_is_logged_and_never_breaks_record_spend(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def exploding_callback(_event: BudgetAlertEvent) -> None:
+        raise RuntimeError("alert webhook offline")
+
+    enforcer = LLMBudgetEnforcer(alert_callback=exploding_callback)
+
+    with caplog.at_level(logging.ERROR, logger="jev_trading_lab.llm.budget"):
+        snap = enforcer.record_spend(
+            budget="research", cost_micros=85 * MICRO, ts_us=JUNE_1_US
+        )
+
+    assert snap.total_spent_micros == 85 * MICRO
+    assert snap.alert_triggered is True
+    assert enforcer.spent_micros(ts_us=JUNE_1_US) == 85 * MICRO
+    assert len(enforcer.alert_events) == 1
+    assert enforcer.alert_events[0].kind == "threshold"
+    assert any(
+        "alert_callback raised an exception" in r.message for r in caplog.records
+    )
+
+
+def test_overshoot_logs_warning_and_emits_overshoot_alert(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    alerts: list[BudgetAlertEvent] = []
+    enforcer = LLMBudgetEnforcer(alert_callback=alerts.append)
+
+    enforcer.record_spend(budget="research", cost_micros=90 * MICRO, ts_us=JUNE_1_US)
+    assert len(alerts) == 1
+    assert alerts[0].kind == "threshold"
+    assert enforcer.overshoot_events == ()
+
+    with caplog.at_level(logging.WARNING, logger="jev_trading_lab.llm.budget"):
+        snap = enforcer.record_spend(
+            budget="live", cost_micros=20 * MICRO, ts_us=JUNE_30_US
+        )
+
+    assert snap.total_spent_micros == 110 * MICRO
+    assert snap.cap_reached is True
+    assert snap.remaining_micros == 0
+    assert len(alerts) == 2
+    assert alerts[1].kind == "overshoot"
+    assert alerts[1].threshold_pct == 100
+    assert alerts[1].spent_micros == 110 * MICRO
+    assert alerts[1].cap_micros == 100 * MICRO
+    assert len(enforcer.overshoot_events) == 1
+    assert any("cap overshot" in r.message for r in caplog.records)
+
+
+def test_require_positive_estimate_reservation_and_billing_clock() -> None:
+    enforcer = LLMBudgetEnforcer(billing_clock=lambda: JUNE_1_US)
+
+    with pytest.raises(ValueError, match="estimated_cost_micros must be > 0"):
+        enforcer.check_pre_call(
+            budget="live",
+            estimated_cost_micros=0,
+            require_positive_estimate=True,
+        )
+
+    reserved = enforcer.reserve_pre_call(
+        budget="live",
+        estimated_cost_micros=60 * MICRO,
+        require_positive_estimate=True,
+    )
+    assert reserved == 60 * MICRO
+    assert enforcer.remaining_micros(month_key="2026-06") == 40 * MICRO
+
+    # Second concurrent $60 reservation breaches the $100 cap
+    with pytest.raises(BudgetExceededError):
+        enforcer.reserve_pre_call(
+            budget="research",
+            estimated_cost_micros=60 * MICRO,
+            require_positive_estimate=True,
+        )
+
+    snap = enforcer.settle_reservation(
+        budget="live",
+        reserved_micros=reserved,
+        actual_cost_micros=55 * MICRO,
+    )
+    assert snap.total_spent_micros == 55 * MICRO
+    assert snap.remaining_micros == 45 * MICRO
 
 
 def test_budget_module_uses_zero_floats_and_zero_wall_clock() -> None:

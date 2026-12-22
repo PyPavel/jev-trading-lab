@@ -2,17 +2,20 @@ from __future__ import annotations
 
 import ast
 import json
-from datetime import UTC, datetime
+import logging
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from jev_trading_lab.core.ids import canonical_hash
 from jev_trading_lab.core.time import datetime_to_utc_us
 from jev_trading_lab.exporter import MetricsExporter
 from jev_trading_lab.llm import (
     BudgetAlertEvent,
     BudgetConfig,
     BudgetExceededError,
+    CachedResponse,
     InvalidSignalJsonError,
     LLMBudgetEnforcer,
     LLMRateLimitError,
@@ -26,6 +29,7 @@ from jev_trading_lab.llm import (
     RetryPolicy,
     SignalMandate,
     TransportResponse,
+    month_key_from_utc_us,
     normalize_rationale,
     parse_signal_json,
 )
@@ -262,6 +266,7 @@ def test_client_fail_closed_records_invalid_json_and_out_of_mandate_metrics() ->
         budget_enforcer=budget,
         exporter=exporter,
         mandate=SignalMandate(allowed_symbols=frozenset({"AAPL"})),
+        billing_clock=lambda: JUNE_1_US,
     )
 
     res_bad = client.generate_signal(_request(budget="research"))
@@ -469,6 +474,7 @@ def test_cache_hit_skips_transport_and_cost_while_bypass_forces_fresh_call(
         cache=cache,
         budget_enforcer=budget,
         exporter=exporter,
+        billing_clock=lambda: JUNE_1_US,
     )
     req = _request(budget="research")
 
@@ -549,7 +555,11 @@ def test_client_enforces_shared_budget_alert_and_pre_call_hard_stop() -> None:
             ),
         ]
     )
-    client = LLMSignalClient(transport=transport, budget_enforcer=budget)
+    client = LLMSignalClient(
+        transport=transport,
+        budget_enforcer=budget,
+        billing_clock=lambda: JUNE_1_US,
+    )
 
     # $50 research -> below 80%
     r1 = client.generate_signal(
@@ -627,6 +637,427 @@ def test_llm_request_forbids_float_in_input_payload() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Regression tests for PR #30 review findings
+# ---------------------------------------------------------------------------
+
+
+def test_paid_transport_requires_positive_estimate_and_prevents_2x_60_overshoot() -> (
+    None
+):
+    call_count = 0
+
+    def paid_transport(req: LLMRequest) -> TransportResponse:
+        nonlocal call_count
+        call_count += 1
+        return TransportResponse(
+            raw_output=json.dumps(
+                _signal_dict(
+                    signal_id=f"sig-{call_count}",
+                    asof_ts_us=req.asof_ts_us,
+                )
+            ),
+            cost_micros=60 * MICRO,
+            latency_seconds=0.1,
+        )
+
+    budget = LLMBudgetEnforcer()
+    client = LLMSignalClient(
+        transport=paid_transport,
+        budget_enforcer=budget,
+        billing_clock=lambda: JUNE_1_US,
+    )
+
+    # Default estimated_cost_micros=0 must be rejected BEFORE calling paid transport
+    with pytest.raises(ValueError, match="estimated_cost_micros must be > 0"):
+        client.generate_signal(
+            _request(input_payload={"k": 1}, estimated_cost_micros=0)
+        )
+    assert call_count == 0
+    assert budget.spent_micros(ts_us=JUNE_1_US) == 0
+
+    # First $60 call succeeds; second $60 call is blocked pre-call (never reaches $120)
+    r1 = client.generate_signal(
+        _request(input_payload={"k": 1}, estimated_cost_micros=60 * MICRO)
+    )
+    assert r1.ok is True
+    assert call_count == 1
+    assert budget.spent_micros(ts_us=JUNE_1_US) == 60 * MICRO
+
+    with pytest.raises(BudgetExceededError):
+        client.generate_signal(
+            _request(input_payload={"k": 2}, estimated_cost_micros=60 * MICRO)
+        )
+    assert call_count == 1
+    assert budget.spent_micros(ts_us=JUNE_1_US) == 60 * MICRO
+
+    # Default free OfflineMockTransport still allows estimated_cost_micros=0
+    free_client = LLMSignalClient(billing_clock=lambda: JUNE_1_US)
+    free_res = free_client.generate_signal(_request(estimated_cost_micros=0))
+    assert free_res.ok is True
+    assert free_res.cost_micros == 0
+
+
+def test_retry_loop_rechecks_budget_before_every_attempt_and_stops_on_breach(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Scenario A: at $90 spent, $5 timeout retries stop at exact $100 after 2 attempts
+    sleeps_a: list[float] = []
+    budget_a = LLMBudgetEnforcer()
+    budget_a.record_spend(budget="research", cost_micros=90 * MICRO, ts_us=JUNE_1_US)
+    transport_a = OfflineMockTransport(
+        responses=[
+            LLMTimeoutError("to-1", cost_micros=5 * MICRO, latency_seconds=0.1),
+            LLMTimeoutError("to-2", cost_micros=5 * MICRO, latency_seconds=0.1),
+            LLMTimeoutError("to-3", cost_micros=5 * MICRO, latency_seconds=0.1),
+            LLMTimeoutError("to-4", cost_micros=5 * MICRO, latency_seconds=0.1),
+        ]
+    )
+    client_a = LLMSignalClient(
+        transport=transport_a,
+        budget_enforcer=budget_a,
+        retry_policy=RetryPolicy(max_retries=3, initial_backoff_seconds=1.0),
+        sleep_fn=sleeps_a.append,
+        billing_clock=lambda: JUNE_1_US,
+    )
+    with pytest.raises(BudgetExceededError):
+        client_a.generate_signal(
+            _request(budget="research", estimated_cost_micros=5 * MICRO)
+        )
+    assert transport_a.call_count == 2
+    assert sleeps_a == [1.0]
+    assert budget_a.spent_micros(ts_us=JUNE_1_US) == 100 * MICRO
+
+    # Scenario B: at $99 spent with underestimated $1 estimate, first $5 timeout
+    # triggers overshoot alert & immediately aborts remaining 3 retries (never $119)
+    sleeps_b: list[float] = []
+    alerts_b: list[BudgetAlertEvent] = []
+    exporter_b = MetricsExporter()
+    budget_b = LLMBudgetEnforcer(alert_callback=alerts_b.append)
+    budget_b.record_spend(budget="live", cost_micros=99 * MICRO, ts_us=JUNE_1_US)
+    transport_b = OfflineMockTransport(
+        responses=[
+            LLMTimeoutError("to-1", cost_micros=5 * MICRO, latency_seconds=0.2),
+            LLMTimeoutError("to-2", cost_micros=5 * MICRO, latency_seconds=0.2),
+            LLMTimeoutError("to-3", cost_micros=5 * MICRO, latency_seconds=0.2),
+            LLMTimeoutError("to-4", cost_micros=5 * MICRO, latency_seconds=0.2),
+        ]
+    )
+    client_b = LLMSignalClient(
+        transport=transport_b,
+        budget_enforcer=budget_b,
+        exporter=exporter_b,
+        retry_policy=RetryPolicy(max_retries=3, initial_backoff_seconds=1.0),
+        sleep_fn=sleeps_b.append,
+        billing_clock=lambda: JUNE_1_US,
+    )
+    with caplog.at_level(logging.WARNING, logger="jev_trading_lab.llm.budget"):
+        with pytest.raises(BudgetExceededError):
+            client_b.generate_signal(
+                _request(budget="live", estimated_cost_micros=1 * MICRO)
+            )
+    assert transport_b.call_count == 1
+    assert sleeps_b == []
+    assert budget_b.spent_micros(ts_us=JUNE_1_US) == 104 * MICRO
+    assert any(event.kind == "overshoot" for event in alerts_b)
+    assert any("cap overshot" in r.message for r in caplog.records)
+    assert exporter_b.registry.get_sample_value(
+        "trader_llm_cost_usd_total", {"model": "mock-llm", "budget": "live"}
+    ) == pytest.approx(5.0)
+
+    # Scenario C: 429 rate-limit retries also stop immediately on budget breach
+    sleeps_c: list[float] = []
+    budget_c = LLMBudgetEnforcer()
+    budget_c.record_spend(budget="research", cost_micros=95 * MICRO, ts_us=JUNE_1_US)
+    transport_c = OfflineMockTransport(
+        responses=[
+            LLMRateLimitError("429-1", cost_micros=5 * MICRO, latency_seconds=0.1),
+            LLMRateLimitError("429-2", cost_micros=5 * MICRO, latency_seconds=0.1),
+        ]
+    )
+    client_c = LLMSignalClient(
+        transport=transport_c,
+        budget_enforcer=budget_c,
+        retry_policy=RetryPolicy(max_retries=3, initial_backoff_seconds=1.0),
+        sleep_fn=sleeps_c.append,
+        billing_clock=lambda: JUNE_1_US,
+    )
+    with pytest.raises(BudgetExceededError):
+        client_c.generate_signal(
+            _request(budget="research", estimated_cost_micros=5 * MICRO)
+        )
+    assert transport_c.call_count == 1
+    assert sleeps_c == []
+    assert budget_c.spent_micros(ts_us=JUNE_1_US) == 100 * MICRO
+
+
+def test_completed_call_cost_overshoot_logs_warning_and_triggers_alert(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    alerts: list[BudgetAlertEvent] = []
+    budget = LLMBudgetEnforcer(alert_callback=alerts.append)
+    budget.record_spend(budget="research", cost_micros=95 * MICRO, ts_us=JUNE_1_US)
+    transport = OfflineMockTransport(
+        responses=[
+            TransportResponse(
+                raw_output=json.dumps(_signal_dict(signal_id="over-1")),
+                cost_micros=12 * MICRO,
+                latency_seconds=0.3,
+            )
+        ]
+    )
+    client = LLMSignalClient(
+        transport=transport,
+        budget_enforcer=budget,
+        billing_clock=lambda: JUNE_1_US,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="jev_trading_lab.llm.budget"):
+        result = client.generate_signal(
+            _request(budget="live", estimated_cost_micros=5 * MICRO)
+        )
+
+    assert result.ok is True
+    assert budget.spent_micros(ts_us=JUNE_1_US) == 107 * MICRO
+    assert len(budget.overshoot_events) == 1
+    assert budget.overshoot_events[0].spent_micros == 107 * MICRO
+    assert any(event.kind == "overshoot" for event in alerts)
+    assert any("cap overshot" in r.message for r in caplog.records)
+
+    with pytest.raises(BudgetExceededError):
+        client.generate_signal(
+            _request(
+                input_payload={"k": "next"},
+                budget="live",
+                estimated_cost_micros=1 * MICRO,
+            )
+        )
+
+
+def test_historical_asof_ts_bills_to_billing_clock_month_not_request_asof() -> None:
+    hist_2020 = datetime_to_utc_us(datetime(2020, 3, 15, 14, 30, 0, tzinfo=UTC))
+    hist_2021 = datetime_to_utc_us(datetime(2021, 7, 20, 14, 30, 0, tzinfo=UTC))
+    hist_2022 = datetime_to_utc_us(datetime(2022, 11, 5, 14, 30, 0, tzinfo=UTC))
+    july_2026 = datetime_to_utc_us(datetime(2026, 7, 2, 12, 0, 0, tzinfo=UTC))
+
+    budget = LLMBudgetEnforcer()
+    transport = OfflineMockTransport(
+        responses=[
+            TransportResponse(
+                raw_output=json.dumps(
+                    _signal_dict(signal_id="h1", asof_ts_us=hist_2020)
+                ),
+                cost_micros=60 * MICRO,
+            ),
+            TransportResponse(
+                raw_output=json.dumps(
+                    _signal_dict(signal_id="h2", asof_ts_us=hist_2021)
+                ),
+                cost_micros=40 * MICRO,
+            ),
+            TransportResponse(
+                raw_output=json.dumps(
+                    _signal_dict(signal_id="h3", asof_ts_us=hist_2022)
+                ),
+                cost_micros=10 * MICRO,
+            ),
+        ]
+    )
+    client = LLMSignalClient(
+        transport=transport,
+        budget_enforcer=budget,
+        billing_clock=lambda: JUNE_1_US,
+    )
+
+    r1 = client.generate_signal(
+        _request(
+            input_payload={"bar": 1},
+            asof_ts_us=hist_2020,
+            estimated_cost_micros=60 * MICRO,
+        )
+    )
+    assert r1.ok is True
+    r2 = client.generate_signal(
+        _request(
+            input_payload={"bar": 2},
+            asof_ts_us=hist_2021,
+            estimated_cost_micros=40 * MICRO,
+        )
+    )
+    assert r2.ok is True
+
+    # Spend is billed exclusively to billing_clock month (2026-06), never historical
+    assert budget.spent_micros(month_key="2026-06") == 100 * MICRO
+    assert budget.spent_micros(month_key="2020-03") == 0
+    assert budget.spent_micros(month_key="2021-07") == 0
+
+    # Third historical month still hits 2026-06 cap (cannot bypass by shifting asof!)
+    with pytest.raises(BudgetExceededError) as exc_info:
+        client.generate_signal(
+            _request(
+                input_payload={"bar": 3},
+                asof_ts_us=hist_2022,
+                estimated_cost_micros=10 * MICRO,
+            )
+        )
+    assert exc_info.value.month_key == "2026-06"
+    assert transport.call_count == 2
+
+    # Explicit per-call billing_ts_us overrides billing_clock to 2026-07
+    r3 = client.generate_signal(
+        _request(
+            input_payload={"bar": 3},
+            asof_ts_us=hist_2022,
+            estimated_cost_micros=10 * MICRO,
+        ),
+        billing_ts_us=july_2026,
+    )
+    assert r3.ok is True
+    assert budget.spent_micros(month_key="2026-07") == 10 * MICRO
+    assert budget.spent_micros(month_key="2022-11") == 0
+
+    # Default billing_clock (omitted) bills to current real UTC month, not hist_2020
+    live_budget = LLMBudgetEnforcer()
+    live_transport = OfflineMockTransport(
+        responses=[
+            TransportResponse(
+                raw_output=json.dumps(
+                    _signal_dict(signal_id="real-1", asof_ts_us=hist_2020)
+                ),
+                cost_micros=5 * MICRO,
+            )
+        ]
+    )
+    live_client = LLMSignalClient(
+        transport=live_transport,
+        budget_enforcer=live_budget,
+    )
+    current_month = month_key_from_utc_us(datetime_to_utc_us(datetime.now(UTC)))
+    res_live = live_client.generate_signal(
+        _request(asof_ts_us=hist_2020, estimated_cost_micros=5 * MICRO)
+    )
+    assert res_live.ok is True
+    assert live_budget.spent_micros(month_key="2020-03") == 0
+    assert live_budget.spent_micros(month_key=current_month) == 5 * MICRO
+
+
+def test_signal_asof_mismatch_is_rejected_as_out_of_mandate() -> None:
+    future_asof = datetime_to_utc_us(
+        datetime(2026, 6, 1, 14, 30, 0, tzinfo=UTC) + timedelta(days=30)
+    )
+    past_asof = datetime_to_utc_us(
+        datetime(2026, 6, 1, 14, 30, 0, tzinfo=UTC) - timedelta(days=1)
+    )
+
+    with pytest.raises(OutOfMandateError, match="asof_ts_us"):
+        parse_signal_json(
+            json.dumps(_signal_dict(asof_ts_us=future_asof)),
+            expected_asof_ts_us=JUNE_1_US,
+        )
+
+    exporter = MetricsExporter()
+    transport = OfflineMockTransport(
+        responses=[
+            TransportResponse(
+                raw_output=json.dumps(_signal_dict(asof_ts_us=future_asof)),
+                cost_micros=100_000,
+                latency_seconds=0.1,
+            ),
+            TransportResponse(
+                raw_output=json.dumps(_signal_dict(asof_ts_us=past_asof)),
+                cost_micros=100_000,
+                latency_seconds=0.1,
+            ),
+        ]
+    )
+    client = LLMSignalClient(
+        transport=transport,
+        exporter=exporter,
+        billing_clock=lambda: JUNE_1_US,
+    )
+
+    res_future = client.generate_signal(_request(asof_ts_us=JUNE_1_US))
+    assert res_future.ok is False
+    assert res_future.outcome == "out_of_mandate"
+    assert res_future.signal is None
+    assert client.cache.size == 0
+
+    res_past = client.generate_signal(_request(asof_ts_us=JUNE_1_US))
+    assert res_past.ok is False
+    assert res_past.outcome == "out_of_mandate"
+    assert res_past.signal is None
+    assert client.cache.size == 0
+    assert (
+        exporter.registry.get_sample_value(
+            "trader_llm_calls_total",
+            {"model": "mock-llm", "outcome": "out_of_mandate"},
+        )
+        == 2.0
+    )
+
+    # Even a pre-populated cache entry with mismatched asof_ts_us is rejected
+    req = _request(asof_ts_us=JUNE_1_US)
+    client.cache.put(
+        CachedResponse.from_raw(
+            model=req.model,
+            model_version=req.model_version,
+            prompt_hash=req.prompt_hash,
+            input_hash=req.input_hash,
+            schema_version=req.schema_version,
+            raw_output=json.dumps(_signal_dict(asof_ts_us=future_asof)),
+            recorded_ts_us=JUNE_1_US,
+            cost_micros=0,
+        )
+    )
+    res_cached = client.generate_signal(req)
+    assert res_cached.cache_hit is True
+    assert res_cached.ok is False
+    assert res_cached.outcome == "out_of_mandate"
+    assert res_cached.signal is None
+
+
+def test_llm_request_rejects_unverified_prompt_hash_and_input_hash_overrides() -> None:
+    req_a = _request(prompt="Prompt A", input_payload={"symbol": "AAPL"})
+    req_b = _request(prompt="Prompt B", input_payload={"symbol": "AAPL"})
+    assert req_a.prompt_hash != req_b.prompt_hash
+    assert req_a.cache_key != req_b.cache_key
+
+    # Exact matching canonical hashes are accepted
+    verified = _request(
+        prompt="Prompt A",
+        input_payload={"symbol": "AAPL"},
+        prompt_hash=canonical_hash("llm_prompt", "Prompt A"),
+        input_hash=canonical_hash("llm_input", {"symbol": "AAPL"}),
+    )
+    assert verified.cache_key == req_a.cache_key
+
+    # Forged prompt_hash (even valid 64-char sha256 from another prompt) is rejected
+    with pytest.raises(ValueError, match="prompt_hash"):
+        _request(
+            prompt="Prompt B",
+            input_payload={"symbol": "AAPL"},
+            prompt_hash=req_a.prompt_hash,
+        )
+
+    # Non-sha256 prompt_hash is rejected
+    for bad_hash in ("custom-override", "A" * 64, "short"):
+        with pytest.raises(ValueError, match="prompt_hash"):
+            _request(prompt="Prompt A", prompt_hash=bad_hash)
+
+    # Forged input_hash (valid 64-char sha256 from another payload) is rejected
+    req_other_input = _request(prompt="Prompt A", input_payload={"symbol": "MSFT"})
+    with pytest.raises(ValueError, match="input_hash"):
+        _request(
+            prompt="Prompt A",
+            input_payload={"symbol": "AAPL"},
+            input_hash=req_other_input.input_hash,
+        )
+
+    # Non-sha256 input_hash is rejected
+    with pytest.raises(ValueError, match="input_hash"):
+        _request(prompt="Prompt A", input_hash="not-a-sha256")
+
+
+# ---------------------------------------------------------------------------
 # Architecture boundary AST tests (ADR-2 & offline-only guarantees)
 # ---------------------------------------------------------------------------
 
@@ -662,6 +1093,17 @@ def test_llm_package_has_zero_broker_execution_network_or_wall_clock_imports() -
 
     for path in py_files:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        allowed_now_nodes: set[int] = set()
+        if path.name == "client.py":
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.FunctionDef)
+                    and node.name == "_default_billing_clock_us"
+                ):
+                    for child in ast.walk(node):
+                        if isinstance(child, ast.Attribute) and child.attr == "now":
+                            allowed_now_nodes.add(id(child))
+
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -677,6 +1119,10 @@ def test_llm_package_has_zero_broker_execution_network_or_wall_clock_imports() -
                         module == forbidden or module.startswith(f"{forbidden}.")
                     ), f"{path.name} imports from forbidden module {module!r}"
             elif isinstance(node, ast.Attribute):
-                assert node.attr not in {"now", "utcnow"}, (
-                    f"{path.name} references wall-clock attribute .{node.attr}"
-                )
+                if node.attr == "utcnow":
+                    pytest.fail(f"{path.name} references wall-clock attribute .utcnow")
+                if node.attr == "now" and id(node) not in allowed_now_nodes:
+                    pytest.fail(
+                        f"{path.name} references wall-clock attribute .now outside "
+                        "_default_billing_clock_us"
+                    )

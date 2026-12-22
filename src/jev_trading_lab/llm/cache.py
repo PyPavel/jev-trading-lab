@@ -7,6 +7,9 @@ Supports pure in-memory caching as well as optional disk-backed persistence
 with atomic temp-file replacement, fsync, strict SHA-256 integrity verification,
 and ``O_NOFOLLOW`` symlink rejection. Explicit ``bypass_cache=True`` skips
 cache reads so callers (such as G6 stability reruns) invoke transport fresh.
+
+Replay cache hits return the exact raw response without invoking transport,
+without billing budget spend, and without incrementing ``trader_llm_calls_total``.
 """
 
 from __future__ import annotations
@@ -326,7 +329,11 @@ def _ensure_safe_dir(root: Path) -> Path:
 
 
 class ReplayCache:
-    """In-memory and optional file-backed content-addressed replay cache."""
+    """In-memory and optional file-backed content-addressed replay cache.
+
+    Cache hits replay the exact stored response without invoking any transport
+    and do **not** increment ``trader_llm_calls_total``.
+    """
 
     def __init__(self, *, cache_dir: str | os.PathLike[str] | None = None) -> None:
         self._entries: dict[str, CachedResponse] = {}

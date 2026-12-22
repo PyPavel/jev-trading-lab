@@ -8,25 +8,32 @@ Implements the ADR-2 boundary:
 - Default transport is :class:`OfflineMockTransport` (zero real network calls).
 - Retries HTTP 429 (:class:`LLMRateLimitError`) and timeouts
   (:class:`LLMTimeoutError`) with deterministic exponential backoff via an
-  injectable ``sleep_fn`` (default no-op for offline/test runs).
+  injectable ``sleep_fn`` (default no-op for offline/test runs), re-checking
+  the monthly budget cap before every retry attempt.
 - Parses raw LLM output fail-closed: rejects duplicate keys, ``NaN``/``Infinity``,
   unknown/extra keys, missing required keys, and ``float``/``bool`` in integer
   micros fields (``outcome="invalid_json"``).
 - Normalizes multiline ``rationale`` values to a single whitespace-collapsed line
-  before constructing :class:`Signal`, and classifies domain/contract/mandate
-  violations fail-closed as ``outcome="out_of_mandate"``.
+  before constructing :class:`Signal`, enforces
+  ``signal.asof_ts_us == request.asof_ts_us``, and classifies domain/contract/
+  mandate violations fail-closed as ``outcome="out_of_mandate"``.
 - Integrates with :class:`~jev_trading_lab.llm.cache.ReplayCache`
-  (``bypass_cache=True`` for G6 stability reruns),
-  :class:`~jev_trading_lab.llm.budget.LLMBudgetEnforcer` (pre-call hard stop
-  before transport), and optional :class:`~jev_trading_lab.exporter.MetricsExporter`.
+  (``bypass_cache=True`` for G6 stability reruns; cache hits skip transport,
+  bill ``$0``, and do **not** increment ``trader_llm_calls_total``),
+  :class:`~jev_trading_lab.llm.budget.LLMBudgetEnforcer` (billed to an
+  injectable ``billing_clock`` / ``billing_ts_us`` — never ``request.asof_ts_us``
+  — with pre-call reservation and hard stop before transport), and optional
+  :class:`~jev_trading_lab.exporter.MetricsExporter`.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Final, Literal, Protocol
 
@@ -35,10 +42,11 @@ from jev_trading_lab.core.ids import (
     canonical_hash,
     canonical_json_bytes,
 )
-from jev_trading_lab.core.time import validate_utc_us
+from jev_trading_lab.core.time import datetime_to_utc_us, validate_utc_us
 from jev_trading_lab.exporter import LLM_OUTCOMES, MetricsExporter
 from jev_trading_lab.llm.budget import (
     VALID_BUDGETS,
+    BudgetExceededError,
     BudgetKind,
     LLMBudgetEnforcer,
 )
@@ -58,6 +66,7 @@ from jev_trading_lab.risk.contracts import (
 
 DEFAULT_SCHEMA_VERSION: Final[str] = "signal.v1"
 LLMOutcome = Literal["ok", "error", "rate_limited", "invalid_json", "out_of_mandate"]
+_SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}\Z")
 
 _REQUIRED_SIGNAL_FIELDS: Final[frozenset[str]] = frozenset(
     {"symbol", "side", "asof_ts_us", "strategy_id", "signal_id"}
@@ -166,6 +175,19 @@ def _require_identifier(value: object, *, name: str) -> str:
     if value != value.strip():
         raise ValueError(f"{name} must not have leading or trailing whitespace")
     return value
+
+
+def _require_sha256(value: object, *, name: str) -> str:
+    if type(value) is not str:
+        raise TypeError(f"{name} must be a str")
+    if _SHA256_RE.fullmatch(value) is None:
+        raise ValueError(f"{name} must be a 64-character lowercase hex SHA-256")
+    return value
+
+
+def _default_billing_clock_us() -> int:
+    """Return current real UTC timestamp in exact integer microseconds."""
+    return datetime_to_utc_us(datetime.now(UTC))
 
 
 def _require_prompt(value: object) -> str:
@@ -380,6 +402,7 @@ def parse_signal_json(
     raw: str | bytes | bytearray,
     *,
     mandate: SignalMandate | None = None,
+    expected_asof_ts_us: int | None = None,
 ) -> Signal:
     """Strictly parse raw LLM output into a validated :class:`Signal`.
 
@@ -391,8 +414,11 @@ def parse_signal_json(
         JSON types (such as ``float`` or ``bool`` in integer micros fields).
     OutOfMandateError
         When JSON is syntactically and structurally valid, but violates
-        :class:`Signal` contract/range rules or the supplied :class:`SignalMandate`.
+        :class:`Signal` contract/range rules, ``expected_asof_ts_us`` equality,
+        or the supplied :class:`SignalMandate`.
     """
+    if expected_asof_ts_us is not None:
+        _require_positive_utc_us(expected_asof_ts_us, name="expected_asof_ts_us")
     if isinstance(raw, (bytes, bytearray)):
         try:
             text = raw.decode("utf-8")
@@ -459,6 +485,12 @@ def parse_signal_json(
     except ValueError as error:
         raise OutOfMandateError(str(error)) from error
 
+    if expected_asof_ts_us is not None and signal.asof_ts_us != expected_asof_ts_us:
+        raise OutOfMandateError(
+            f"signal asof_ts_us ({signal.asof_ts_us}) does not match "
+            f"request asof_ts_us ({expected_asof_ts_us})"
+        )
+
     if mandate is not None:
         if not isinstance(mandate, SignalMandate):
             raise TypeError("mandate must be a SignalMandate or None")
@@ -505,29 +537,36 @@ class LLMRequest:
 
         computed_prompt_hash = canonical_hash("llm_prompt", self.prompt)
         computed_input_hash = canonical_hash("llm_input", frozen_copy)
-        resolved_prompt_hash = (
-            computed_prompt_hash
-            if self.prompt_hash == ""
-            else _require_identifier(self.prompt_hash, name="prompt_hash")
-        )
-        resolved_input_hash = (
-            computed_input_hash
-            if self.input_hash == ""
-            else _require_identifier(self.input_hash, name="input_hash")
-        )
+        if self.prompt_hash != "":
+            validated_prompt_hash = _require_sha256(
+                self.prompt_hash, name="prompt_hash"
+            )
+            if validated_prompt_hash != computed_prompt_hash:
+                raise ValueError(
+                    "prompt_hash must be omitted or match canonical SHA-256 of prompt"
+                )
+        if self.input_hash != "":
+            validated_input_hash = _require_sha256(self.input_hash, name="input_hash")
+            if validated_input_hash != computed_input_hash:
+                raise ValueError(
+                    "input_hash must be omitted or match canonical SHA-256 of "
+                    "input_payload"
+                )
         computed_cache_key = build_cache_key(
             model=self.model,
             model_version=self.model_version,
-            prompt_hash=resolved_prompt_hash,
-            input_hash=resolved_input_hash,
+            prompt_hash=computed_prompt_hash,
+            input_hash=computed_input_hash,
             schema_version=self.schema_version,
         )
-        if self.cache_key != "" and self.cache_key != computed_cache_key:
-            raise ValueError(
-                "cache_key must be omitted or match canonical SHA-256 of key inputs"
-            )
-        object.__setattr__(self, "prompt_hash", resolved_prompt_hash)
-        object.__setattr__(self, "input_hash", resolved_input_hash)
+        if self.cache_key != "":
+            validated_cache_key = _require_sha256(self.cache_key, name="cache_key")
+            if validated_cache_key != computed_cache_key:
+                raise ValueError(
+                    "cache_key must be omitted or match canonical SHA-256 of key inputs"
+                )
+        object.__setattr__(self, "prompt_hash", computed_prompt_hash)
+        object.__setattr__(self, "input_hash", computed_input_hash)
         object.__setattr__(self, "cache_key", computed_cache_key)
 
 
@@ -616,6 +655,7 @@ class OfflineMockTransport:
         responses: Sequence[TransportResponse | Exception] | None = None,
         responder: Callable[[LLMRequest], TransportResponse] | None = None,
         default_response: TransportResponse | None = None,
+        is_free: bool | None = None,
     ) -> None:
         if responder is not None and not callable(responder):
             raise TypeError("responder must be callable or None")
@@ -623,6 +663,8 @@ class OfflineMockTransport:
             default_response, TransportResponse
         ):
             raise TypeError("default_response must be a TransportResponse or None")
+        if is_free is not None and type(is_free) is not bool:
+            raise TypeError("is_free must be a bool or None")
         queue: list[TransportResponse | Exception] = []
         if responses is not None:
             for item in responses:
@@ -634,7 +676,20 @@ class OfflineMockTransport:
         self._queue: list[TransportResponse | Exception] = queue
         self._responder = responder
         self._default_response = default_response
+        if is_free is not None:
+            self._is_free = is_free
+        else:
+            default_is_zero = (
+                default_response is None or default_response.cost_micros == 0
+            )
+            queue_is_zero = all(getattr(item, "cost_micros", 0) == 0 for item in queue)
+            self._is_free = responder is None and default_is_zero and queue_is_zero
         self._calls: list[LLMRequest] = []
+
+    @property
+    def is_free_transport(self) -> bool:
+        """Return whether this transport is explicitly zero-cost / offline-free."""
+        return self._is_free
 
     @property
     def calls(self) -> tuple[LLMRequest, ...]:
@@ -749,6 +804,7 @@ class LLMSignalClient:
         retry_policy: RetryPolicy | None = None,
         mandate: SignalMandate | None = None,
         sleep_fn: Callable[[float], None] | None = None,
+        billing_clock: Callable[[], int] | None = None,
     ) -> None:
         if transport is None:
             resolved_transport: LLMTransport = OfflineMockTransport()
@@ -795,6 +851,15 @@ class LLMSignalClient:
         else:
             raise TypeError("sleep_fn must be callable or None")
 
+        if billing_clock is not None:
+            if not callable(billing_clock):
+                raise TypeError("billing_clock must be callable or None")
+            resolved_billing_clock: Callable[[], int] = billing_clock
+        elif resolved_budget.billing_clock is not None:
+            resolved_billing_clock = resolved_budget.billing_clock
+        else:
+            resolved_billing_clock = _default_billing_clock_us
+
         self._transport = resolved_transport
         self._cache = resolved_cache
         self._budget_enforcer = resolved_budget
@@ -802,6 +867,7 @@ class LLMSignalClient:
         self._retry_policy = resolved_retry
         self._mandate = resolved_mandate
         self._sleep_fn = resolved_sleep
+        self._billing_clock = resolved_billing_clock
 
     @property
     def transport(self) -> LLMTransport:
@@ -827,6 +893,16 @@ class LLMSignalClient:
     def mandate(self) -> SignalMandate:
         return self._mandate
 
+    @property
+    def billing_clock(self) -> Callable[[], int]:
+        """Return the clock callable used to determine budget billing month."""
+        return self._billing_clock
+
+    def _resolve_billing_ts_us(self, billing_ts_us: int | None) -> int:
+        if billing_ts_us is not None:
+            return _require_positive_utc_us(billing_ts_us, name="billing_ts_us")
+        return _require_positive_utc_us(self._billing_clock(), name="billing_clock()")
+
     def _record_transport_metrics(
         self,
         *,
@@ -848,14 +924,30 @@ class LLMSignalClient:
         *,
         bypass_cache: bool = False,
         mandate: SignalMandate | None = None,
+        billing_ts_us: int | None = None,
     ) -> LLMCallResult:
         """Execute a signal request with cache replay, budget cap, and strict parsing.
+
+        Notes
+        -----
+        - A replay cache hit skips transport, bills ``$0``, and does **not**
+          increment ``trader_llm_calls_total`` (nor observe
+          ``trader_llm_latency_seconds`` or ``trader_llm_cost_usd_total``).
+        - Budget accounting is always scoped to the billing month derived from
+          ``billing_ts_us`` (or ``self.billing_clock()``), never from
+          ``request.asof_ts_us``.
+        - For any transport not explicitly marked ``is_free_transport = True``,
+          ``request.estimated_cost_micros`` must be ``> 0`` and is reserved
+          pre-call and settled against actual cost on every attempt.
 
         Raises
         ------
         BudgetExceededError
-            Raised fail-closed **before** calling transport when monthly spend
-            has reached or would exceed the configured cap.
+            Raised fail-closed **before** calling transport (or before a retry)
+            when monthly spend has reached or would exceed the configured cap.
+        ValueError
+            Raised when a non-free transport is invoked with
+            ``estimated_cost_micros == 0`` (and the cap is not yet reached).
         """
         if not isinstance(request, LLMRequest):
             raise TypeError("request must be an LLMRequest")
@@ -863,15 +955,22 @@ class LLMSignalClient:
             raise TypeError("bypass_cache must be a bool")
         if mandate is not None and not isinstance(mandate, SignalMandate):
             raise TypeError("mandate must be a SignalMandate or None")
+        if billing_ts_us is not None:
+            _require_positive_utc_us(billing_ts_us, name="billing_ts_us")
 
         effective_mandate = self._mandate if mandate is None else mandate
         cache_key = request.cache_key
 
-        # 1. Content-addressed replay cache lookup (skips transport and billing).
+        # 1. Content-addressed replay cache lookup (skips transport, billing, and
+        #    trader_llm_calls_total metric increment).
         cached = self._cache.get(cache_key, bypass_cache=bypass_cache)
         if cached is not None:
             try:
-                signal = parse_signal_json(cached.raw_output, mandate=effective_mandate)
+                signal = parse_signal_json(
+                    cached.raw_output,
+                    mandate=effective_mandate,
+                    expected_asof_ts_us=request.asof_ts_us,
+                )
             except InvalidSignalJsonError as error:
                 return LLMCallResult(
                     outcome="invalid_json",
@@ -907,21 +1006,42 @@ class LLMSignalClient:
                 latency_seconds=0.0,
             )
 
-        # 2. Pre-call monthly budget hard stop BEFORE any transport invocation.
-        self._budget_enforcer.check_pre_call(
-            budget=request.budget,
-            estimated_cost_micros=request.estimated_cost_micros,
-            ts_us=request.asof_ts_us,
+        # 2 & 3. Pre-call budget check/reservation before EVERY attempt (using
+        #        billing_clock / billing_ts_us, never request.asof_ts_us) and
+        #        transport invocation with deterministic exponential backoff.
+        require_positive_estimate = (
+            getattr(self._transport, "is_free_transport", False) is not True
         )
-
-        # 3. Invoke transport with deterministic exponential backoff on 429 / timeout.
         total_cost = 0
         total_latency = 0.0
         attempts = 0
         response: TransportResponse | None = None
+        last_failure_outcome: LLMOutcome = "error"
+        last_billing_ts_us: int | None = None
 
         for attempt in range(self._retry_policy.max_retries + 1):
+            attempt_billing_ts_us = self._resolve_billing_ts_us(billing_ts_us)
+            try:
+                reserved = self._budget_enforcer.reserve_pre_call(
+                    budget=request.budget,
+                    estimated_cost_micros=request.estimated_cost_micros,
+                    ts_us=attempt_billing_ts_us,
+                    require_positive_estimate=require_positive_estimate,
+                )
+            except BudgetExceededError:
+                if attempts > 0:
+                    self._record_transport_metrics(
+                        model=request.model,
+                        budget=request.budget,
+                        outcome=last_failure_outcome,
+                        cost_micros=total_cost,
+                        latency_seconds=total_latency,
+                    )
+                raise
+
             attempts = attempt + 1
+            last_billing_ts_us = attempt_billing_ts_us
+            settled = False
             try:
                 candidate = self._transport(request)
                 if not isinstance(candidate, TransportResponse):
@@ -929,22 +1049,48 @@ class LLMSignalClient:
                 response = candidate
                 total_cost += response.cost_micros
                 total_latency += response.latency_seconds
+                self._budget_enforcer.settle_reservation(
+                    budget=request.budget,
+                    reserved_micros=reserved,
+                    actual_cost_micros=response.cost_micros,
+                    ts_us=attempt_billing_ts_us,
+                )
+                settled = True
                 break
             except LLMRateLimitError as error:
                 total_cost += error.cost_micros
                 total_latency += error.latency_seconds
+                self._budget_enforcer.settle_reservation(
+                    budget=request.budget,
+                    reserved_micros=reserved,
+                    actual_cost_micros=error.cost_micros,
+                    ts_us=attempt_billing_ts_us,
+                )
+                settled = True
+                last_failure_outcome = "rate_limited"
                 if attempt < self._retry_policy.max_retries:
+                    try:
+                        self._budget_enforcer.check_pre_call(
+                            budget=request.budget,
+                            estimated_cost_micros=request.estimated_cost_micros,
+                            ts_us=self._resolve_billing_ts_us(billing_ts_us),
+                            require_positive_estimate=require_positive_estimate,
+                        )
+                    except BudgetExceededError:
+                        self._record_transport_metrics(
+                            model=request.model,
+                            budget=request.budget,
+                            outcome="rate_limited",
+                            cost_micros=total_cost,
+                            latency_seconds=total_latency,
+                        )
+                        raise
                     delay = self._retry_policy.delay_for_retry(
                         attempt,
                         retry_after_seconds=error.retry_after_seconds,
                     )
                     self._sleep_fn(delay)
                     continue
-                self._budget_enforcer.record_spend(
-                    budget=request.budget,
-                    cost_micros=total_cost,
-                    ts_us=request.asof_ts_us,
-                )
                 self._record_transport_metrics(
                     model=request.model,
                     budget=request.budget,
@@ -966,15 +1112,34 @@ class LLMSignalClient:
             except LLMTimeoutError as error:
                 total_cost += error.cost_micros
                 total_latency += error.latency_seconds
+                self._budget_enforcer.settle_reservation(
+                    budget=request.budget,
+                    reserved_micros=reserved,
+                    actual_cost_micros=error.cost_micros,
+                    ts_us=attempt_billing_ts_us,
+                )
+                settled = True
+                last_failure_outcome = "error"
                 if attempt < self._retry_policy.max_retries:
+                    try:
+                        self._budget_enforcer.check_pre_call(
+                            budget=request.budget,
+                            estimated_cost_micros=request.estimated_cost_micros,
+                            ts_us=self._resolve_billing_ts_us(billing_ts_us),
+                            require_positive_estimate=require_positive_estimate,
+                        )
+                    except BudgetExceededError:
+                        self._record_transport_metrics(
+                            model=request.model,
+                            budget=request.budget,
+                            outcome="error",
+                            cost_micros=total_cost,
+                            latency_seconds=total_latency,
+                        )
+                        raise
                     delay = self._retry_policy.delay_for_retry(attempt)
                     self._sleep_fn(delay)
                     continue
-                self._budget_enforcer.record_spend(
-                    budget=request.budget,
-                    cost_micros=total_cost,
-                    ts_us=request.asof_ts_us,
-                )
                 self._record_transport_metrics(
                     model=request.model,
                     budget=request.budget,
@@ -996,11 +1161,13 @@ class LLMSignalClient:
             except LLMTransportError as error:
                 total_cost += error.cost_micros
                 total_latency += error.latency_seconds
-                self._budget_enforcer.record_spend(
+                self._budget_enforcer.settle_reservation(
                     budget=request.budget,
-                    cost_micros=total_cost,
-                    ts_us=request.asof_ts_us,
+                    reserved_micros=reserved,
+                    actual_cost_micros=error.cost_micros,
+                    ts_us=attempt_billing_ts_us,
                 )
+                settled = True
                 self._record_transport_metrics(
                     model=request.model,
                     budget=request.budget,
@@ -1020,11 +1187,13 @@ class LLMSignalClient:
                     error_message=str(error) or "transport error",
                 )
             except Exception as error:
-                self._budget_enforcer.record_spend(
+                self._budget_enforcer.settle_reservation(
                     budget=request.budget,
-                    cost_micros=total_cost,
-                    ts_us=request.asof_ts_us,
+                    reserved_micros=reserved,
+                    actual_cost_micros=0,
+                    ts_us=attempt_billing_ts_us,
                 )
+                settled = True
                 self._record_transport_metrics(
                     model=request.model,
                     budget=request.budget,
@@ -1043,19 +1212,23 @@ class LLMSignalClient:
                     latency_seconds=total_latency,
                     error_message=f"{type(error).__name__}: {error}",
                 )
+            finally:
+                if not settled:
+                    self._budget_enforcer.release_reservation(
+                        reserved_micros=reserved,
+                        ts_us=attempt_billing_ts_us,
+                    )
 
         assert response is not None
+        assert last_billing_ts_us is not None
 
-        # 4. Record spend regardless of parse outcome (provider billed the call).
-        self._budget_enforcer.record_spend(
-            budget=request.budget,
-            cost_micros=total_cost,
-            ts_us=request.asof_ts_us,
-        )
-
-        # 5. Strict JSON parse, rationale normalization, and mandate validation.
+        # 4. Strict JSON parse, rationale normalization, asof match, and mandate.
         try:
-            signal = parse_signal_json(response.raw_output, mandate=effective_mandate)
+            signal = parse_signal_json(
+                response.raw_output,
+                mandate=effective_mandate,
+                expected_asof_ts_us=request.asof_ts_us,
+            )
         except InvalidSignalJsonError as error:
             self._record_transport_metrics(
                 model=request.model,
@@ -1095,7 +1268,7 @@ class LLMSignalClient:
                 error_message=str(error),
             )
 
-        # 6. Persist validated response to replay cache (unless bypass_cache=True).
+        # 5. Persist validated response to replay cache (unless bypass_cache=True).
         if not bypass_cache:
             self._cache.put(
                 CachedResponse.from_raw(
@@ -1105,7 +1278,7 @@ class LLMSignalClient:
                     input_hash=request.input_hash,
                     schema_version=request.schema_version,
                     raw_output=response.raw_output,
-                    recorded_ts_us=request.asof_ts_us,
+                    recorded_ts_us=last_billing_ts_us,
                     cost_micros=total_cost,
                 )
             )
