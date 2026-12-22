@@ -82,7 +82,7 @@ EXPECTED_SOURCE_HASHES = {
         "5df130d2cdf27f747428ffaa8d324bcbe533a025ec0509c659eb9f83d4013f7a"
     ),
     "src/jev_trading_lab/eval/go_nogo.py": (
-        "8f2f4689af21e38c3c83f672ec8a189086e65397e520445ae915994e4afafa66"
+        "10b132486ce74b600db663946b4195bf6bab8514661dac924c07c5ac1fb03cda"
     ),
     "src/jev_trading_lab/eval/mlflow_params.py": (
         "c231c782fef5a1f652015e7f0ab89b87c99c4f3ce1458ac8f3ea9a4212769ed9"

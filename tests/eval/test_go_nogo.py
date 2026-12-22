@@ -1353,6 +1353,35 @@ def test_t14_rejects_mlflow_params_is_llm_mismatch() -> None:
     assert "is_llm_mismatch" in res_llm.provenance.reason_codes
 
 
+@pytest.mark.parametrize(
+    "llm_fields",
+    (
+        {"model_cutoff_date": "2025-01-01"},
+        {"post_cutoff_months": "12", "post_cutoff_trades": "100"},
+        {
+            "llm_signal_agreement": "0.90",
+            "stability_reruns": "5",
+            "stability_decisions": "50",
+        },
+    ),
+)
+def test_t14_rejects_mapping_llm_keys_when_is_llm_false(
+    llm_fields: dict[str, str],
+) -> None:
+    non_llm = _make_passing_non_llm_input()
+    assert isinstance(non_llm.mlflow_params, dict)
+    mapping = {**non_llm.mlflow_params, **llm_fields}
+
+    res = evaluate_go_nogo(replace(non_llm, mlflow_params=mapping))
+    assert res.verdict == "NO_GO"
+    assert res.valid is False
+    assert res.run_status == "invalid"
+    assert "T14" in res.failing_gates
+    assert "is_llm_mismatch" in res.provenance.reason_codes
+    assert res.gate_map["G5"].reason == "not_applicable_non_llm"
+    assert res.gate_map["G6"].reason == "not_applicable_non_llm"
+
+
 # ---------------------------------------------------------------------------
 # 9. Prometheus fail-closed composition, atomic output, and symlink refusal
 # ---------------------------------------------------------------------------

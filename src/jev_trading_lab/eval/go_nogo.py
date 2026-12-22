@@ -50,6 +50,7 @@ from jev_trading_lab.eval.cutoff import (
     validate_model_cutoff_date,
 )
 from jev_trading_lab.eval.mlflow_params import (
+    OPTIONAL_EVAL_PARAM_KEYS,
     PROVENANCE_KEYS,
     MlflowParams,
     validate_logged_params,
@@ -886,6 +887,21 @@ class GoNoGoResult:
         return canonical_hash("go_nogo_result", self.to_canonical())
 
 
+def _mapping_value_indicates_llm(value: object) -> bool:
+    if value is None:
+        return False
+    if type(value) is str:
+        return value.strip() != ""
+    return True
+
+
+def _mapping_indicates_llm_run(params: Mapping[str, object]) -> bool:
+    return any(
+        key in params and _mapping_value_indicates_llm(params[key])
+        for key in OPTIONAL_EVAL_PARAM_KEYS
+    )
+
+
 def _evaluate_t14(
     mlflow_params: Mapping[str, object] | MlflowParams | None,
     *,
@@ -910,6 +926,8 @@ def _evaluate_t14(
         raw_mapping = mlflow_params.to_mlflow_params()
     elif isinstance(mlflow_params, Mapping):
         raw_mapping = mlflow_params
+        if not is_llm and _mapping_indicates_llm_run(raw_mapping):
+            reason_codes.append("is_llm_mismatch")
     else:
         return ProvenanceCheckResult(
             valid=False,

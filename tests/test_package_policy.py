@@ -210,7 +210,7 @@ _APPROVED_SOURCE_HASHES = {
         "5df130d2cdf27f747428ffaa8d324bcbe533a025ec0509c659eb9f83d4013f7a"
     ),
     "src/jev_trading_lab/eval/go_nogo.py": (
-        "8f2f4689af21e38c3c83f672ec8a189086e65397e520445ae915994e4afafa66"
+        "10b132486ce74b600db663946b4195bf6bab8514661dac924c07c5ac1fb03cda"
     ),
     "src/jev_trading_lab/eval/mlflow_params.py": (
         "c231c782fef5a1f652015e7f0ab89b87c99c4f3ce1458ac8f3ea9a4212769ed9"
@@ -423,10 +423,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "d8bcb34b636972f13b30ee1bc9afeb9fb45c10c6c24b815087400227177c5f3a"
+    "e2b574ec77dd531d7eaf60fafab1b124a490ae815352b7cbb70a4d8008692009"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "6778e3fb2e056d15f154f494a9baf6a54986388c5d556a278ee3ecf7fdd1c932"
+    "5037879b13b0f4eb747c7754ebf1d20d471374489ea917c1041df40f0bddc532"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",
