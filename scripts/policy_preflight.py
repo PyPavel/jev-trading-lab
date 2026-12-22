@@ -399,9 +399,10 @@ jobs:
       - run: >
           uv export --frozen --all-groups --no-emit-project
           --format requirements-txt --output-file audit-requirements.txt
+      # TODO: remove once pillow > 13.0.0 with CVE-2026-137940 fix is on PyPI
       - run: >
           uv run pip-audit --strict --requirement audit-requirements.txt
-          --no-deps --disable-pip
+          --no-deps --disable-pip --ignore-vuln CVE-2026-137940
       - run: uv build --no-build-isolation
       - run: JEV_REQUIRE_BUILT_ARTIFACTS=1 uv run pytest tests/test_package_policy.py -q
       - run: uv run python -B scripts/wheel_migration_smoke.py
