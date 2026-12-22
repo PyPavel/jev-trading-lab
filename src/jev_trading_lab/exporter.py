@@ -29,8 +29,12 @@ from prometheus_client.core import GaugeMetricFamily
 from jev_trading_lab.metrics import money_usd
 
 QUOTE_AGE_BUCKETS = (1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0)
+LLM_LATENCY_BUCKETS = (0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0)
 VENUES = frozenset({"stocks", "kalshi"})
 BUDGETS = frozenset({"research", "live"})
+LLM_OUTCOMES = frozenset(
+    {"ok", "error", "rate_limited", "invalid_json", "out_of_mandate"}
+)
 COLLECTOR_REASONS = frozenset(
     {"timeout", "http_4xx", "http_5xx", "rate_limited", "parse"}
 )
@@ -134,6 +138,19 @@ class MetricsExporter:
             ["venue"],
             registry=self.registry,
         )
+        self.llm_calls_total = Counter(
+            "trader_llm_calls_total",
+            "LLM calls by model and outcome",
+            ["model", "outcome"],
+            registry=self.registry,
+        )
+        self.llm_latency_seconds = Histogram(
+            "trader_llm_latency_seconds",
+            "LLM call latency in seconds",
+            ["model"],
+            buckets=LLM_LATENCY_BUCKETS,
+            registry=self.registry,
+        )
         self.llm_cost_usd_total = Counter(
             "trader_llm_cost_usd_total",
             "LLM spend in USD",
@@ -188,12 +205,29 @@ class MetricsExporter:
             unix_seconds
         )
 
+    def add_llm_call(self, model: str, outcome: str) -> None:
+        _require_model(model)
+        if type(outcome) is not str or outcome not in LLM_OUTCOMES:
+            raise ValueError("llm call outcome is not in the dictionary")
+        self.llm_calls_total.labels(model=model, outcome=outcome).inc()
+
+    def observe_llm_latency(self, model: str, latency_seconds: float) -> None:
+        _require_model(model)
+        if isinstance(latency_seconds, bool) or not isinstance(
+            latency_seconds, (int, float)
+        ):
+            raise ValueError("llm latency must be a finite number of seconds")
+        if not math.isfinite(latency_seconds) or latency_seconds < 0:
+            raise ValueError("llm latency must be a finite number of seconds >= 0")
+        self.llm_latency_seconds.labels(model=model).observe(latency_seconds)
+
     def add_llm_cost_micros(self, model: str, budget: str, micros: int) -> float:
-        if type(model) is not str or model == "":
-            raise ValueError("model must be a non-empty string")
+        _require_model(model)
         if budget not in BUDGETS:
             raise ValueError("budget must be research or live")
         usd = money_usd(micros)
+        if micros < 0:
+            raise ValueError("llm cost must be non-negative integer micros")
         self.llm_cost_usd_total.labels(model=model, budget=budget).inc(usd)
         return usd
 
@@ -252,6 +286,17 @@ def _metrics_port(raw: str) -> int:
 def _venue(venue: str) -> None:
     if venue not in VENUES:
         raise ValueError("venue must be stocks or kalshi")
+
+
+def _require_model(model: str) -> None:
+    if (
+        type(model) is not str
+        or model == ""
+        or model != model.strip()
+        or "\x00" in model
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in model)
+    ):
+        raise ValueError("model must be a non-empty string")
 
 
 def refresh_seconds(raw: str) -> int:

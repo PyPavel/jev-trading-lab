@@ -16,6 +16,8 @@ import pytest
 from jev_trading_lab.exporter import (
     BUDGETS,
     COLLECTOR_REASONS,
+    LLM_LATENCY_BUCKETS,
+    LLM_OUTCOMES,
     P1_METRIC_NAMES,
     QUOTE_AGE_BUCKETS,
     QUOTE_REJECTION_REASONS,
@@ -593,3 +595,73 @@ def test_metrics_http_binds_localhost() -> None:
         body = response.read().decode()
     assert status == 200
     assert "trader_halt_state 0.0" in body
+
+
+def test_llm_calls_and_latency_metrics_accept_valid_inputs_and_reject_invalid() -> None:
+    exporter = MetricsExporter()
+    assert LLM_OUTCOMES == frozenset(
+        {"ok", "error", "rate_limited", "invalid_json", "out_of_mandate"}
+    )
+
+    for outcome in sorted(LLM_OUTCOMES):
+        exporter.add_llm_call("mock-llm", outcome)
+        assert (
+            exporter.registry.get_sample_value(
+                "trader_llm_calls_total",
+                {"model": "mock-llm", "outcome": outcome},
+            )
+            == 1.0
+        )
+
+    exporter.observe_llm_latency("mock-llm", 0.35)
+    rendered = exporter.render()
+    for bound in LLM_LATENCY_BUCKETS:
+        assert (
+            f'trader_llm_latency_seconds_bucket{{le="{bound}",model="mock-llm"}}'
+            in rendered
+        )
+    assert 'trader_llm_latency_seconds_count{model="mock-llm"} 1.0' in rendered
+
+    before_calls = _sample_lines(rendered, "trader_llm_calls_total")
+    before_latency_count = _sample_lines(rendered, "trader_llm_latency_seconds_count")
+    before_latency_sum = _sample_lines(rendered, "trader_llm_latency_seconds_sum")
+    before_cost = _sample_lines(rendered, "trader_llm_cost_usd_total")
+
+    # Invalid outcomes and models do not create or mutate series
+    for bad_outcome in ("OK", "timeout", "budget_exceeded", "", "unknown"):
+        with pytest.raises(ValueError, match="outcome"):
+            exporter.add_llm_call("mock-llm", bad_outcome)
+    for bad_model in ("", "   ", " mock", "mock\n"):
+        with pytest.raises(ValueError, match="model"):
+            exporter.add_llm_call(bad_model, "ok")
+        with pytest.raises(ValueError, match="model"):
+            exporter.observe_llm_latency(bad_model, 0.1)
+        with pytest.raises(ValueError, match="model"):
+            exporter.add_llm_cost_micros(bad_model, "live", 100)
+
+    # Invalid/negative/NaN/Inf/bool latency does not mutate histogram
+    for bad_latency in (
+        -0.01,
+        -1,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+    ):
+        with pytest.raises(ValueError, match="llm latency"):
+            exporter.observe_llm_latency("mock-llm", bad_latency)  # type: ignore[arg-type]
+
+    # Negative cost micros does not mutate cost counter
+    with pytest.raises(ValueError, match="llm cost"):
+        exporter.add_llm_cost_micros("mock-llm", "live", -1)
+
+    after = exporter.render()
+    assert _sample_lines(after, "trader_llm_calls_total") == before_calls
+    assert (
+        _sample_lines(after, "trader_llm_latency_seconds_count") == before_latency_count
+    )
+    assert _sample_lines(after, "trader_llm_latency_seconds_sum") == before_latency_sum
+    assert _sample_lines(after, "trader_llm_cost_usd_total") == before_cost
+    assert 'outcome="timeout"' not in after
+    assert 'model=""' not in after
