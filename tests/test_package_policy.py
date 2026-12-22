@@ -201,13 +201,22 @@ _APPROVED_SOURCE_HASHES = {
         "806e4d4681da763cd78efa8b636ad51be74f61b425c9ad833b44781d43b10087"
     ),
     "src/jev_trading_lab/eval/__init__.py": (
-        "4ad7e3db972fdf27b78dbdfc49cbd118760105f2e375425ca7bba2ee189fe82c"
+        "d67a800b27cfa32b5a054143e02f62f66f57adc88cd14dd45cc11472c470d02c"
     ),
     "src/jev_trading_lab/eval/baselines.py": (
         "619ebf73032e91a4edb0f27fd5e17b4d2e7608d0c72423277a05f26f21f0d522"
     ),
+    "src/jev_trading_lab/eval/cutoff.py": (
+        "5df130d2cdf27f747428ffaa8d324bcbe533a025ec0509c659eb9f83d4013f7a"
+    ),
+    "src/jev_trading_lab/eval/mlflow_params.py": (
+        "c231c782fef5a1f652015e7f0ab89b87c99c4f3ce1458ac8f3ea9a4212769ed9"
+    ),
     "src/jev_trading_lab/eval/pit_gateway.py": (
         "d20e068a34f2ec942547c545c285edfee84e16426e2abad3e4e65c9ae95c0868"
+    ),
+    "src/jev_trading_lab/eval/stability.py": (
+        "825b90c72a387180ccaaabab4381f168d4664702b8b7cb4d58b9117333460c03"
     ),
     "src/jev_trading_lab/eval/walk_forward.py": (
         "14cbd831ff32ea72711a746404b592b561bae27ab20b7b8248bfb316fdb80c7e"
@@ -336,7 +345,7 @@ _APPROVED_SOURCE_HASHES = {
         "874c655d9e81cad93a110254da82a7d204ab43b4fad014fb3c118f57adffc66f"
     ),
     "src/jev_trading_lab/mlflow_params.py": (
-        "71eaa2e315b694b5cfee4c8c49de03db6c8426c23e34e43aa89e2a3bd9954a38"
+        "702f10e8735182b8354304ab9ed2133e465436b238d00737f57ded1f02fbcc9c"
     ),
     "src/jev_trading_lab/exporter.py": (
         "cdde98b989e16bc8704d8334506f5ff1159ffa6de3475c8fb5ae80e9025f3609"
@@ -408,10 +417,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "26c3708f7ff6dabbf4699e07bdbe5784e117d8f799092b0cc7d9b3090e42d461"
+    "70a775084cf895daa48503b4406212f01f6ea8a6ca246ddb44385ac7ce8feb90"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "c091f18238b2bde30109bf1f8d633d76d7a021b4c80f7830064f39427d25cfa9"
+    "150900ac99b811cf6cf51cb23db7e5a502b7d11fe4229a83ceecb90daaef9b9a"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",
@@ -1735,7 +1744,10 @@ def test_built_artifacts_exclude_repository_and_host_junk(tmp_path: Path) -> Non
         "jev_trading_lab/core/values.py",
         "jev_trading_lab/eval/__init__.py",
         "jev_trading_lab/eval/baselines.py",
+        "jev_trading_lab/eval/cutoff.py",
+        "jev_trading_lab/eval/mlflow_params.py",
         "jev_trading_lab/eval/pit_gateway.py",
+        "jev_trading_lab/eval/stability.py",
         "jev_trading_lab/eval/walk_forward.py",
         "jev_trading_lab/llm/__init__.py",
         "jev_trading_lab/llm/budget.py",
