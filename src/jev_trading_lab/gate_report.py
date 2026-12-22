@@ -424,6 +424,8 @@ def publish_go_nogo_reports(
 
     json_name = _validate_report_filename(json_filename, label="json")
     md_name = _validate_report_filename(markdown_filename, label="markdown")
+    if json_name == md_name:
+        raise ValueError("json_filename and markdown_filename must differ")
     directory = Path(output_dir)
     if directory.is_symlink():
         raise GateReportError("report directory is a symlink")

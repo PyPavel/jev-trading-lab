@@ -47,6 +47,7 @@ from jev_trading_lab.eval.cutoff import (
     TimestampLike,
     evaluate_cutoff_guard,
     format_cutoff_date_utc,
+    validate_model_cutoff_date,
 )
 from jev_trading_lab.eval.mlflow_params import (
     PROVENANCE_KEYS,
@@ -458,7 +459,8 @@ def compute_llm_invalid_json_rate(
     """Compute ``llm_invalid_json_rate`` from ``trader_llm_calls_total`` counts.
 
     Accepts either ``{outcome: count}`` or ``{(model, outcome): count}``.
-    Returns ``(rate_or_none, invalid_json_count, total_calls, outcome_counts)``.
+    The numerator is ``invalid_json + out_of_mandate`` per frozen METRICS.md v1.
+    Returns ``(rate_or_none, numerator_count, total_calls, outcome_counts)``.
     """
     if not isinstance(call_counts, Mapping):
         raise TypeError("call_counts must be a mapping")
@@ -484,7 +486,9 @@ def compute_llm_invalid_json_rate(
         normalized[outcome] = normalized.get(outcome, 0) + count
 
     total = sum(normalized.values())
-    invalid_json = normalized.get("invalid_json", 0)
+    invalid_json = normalized.get("invalid_json", 0) + normalized.get(
+        "out_of_mandate", 0
+    )
     rate = None if total == 0 else Decimal(invalid_json) / Decimal(total)
     return rate, invalid_json, total, normalized
 
@@ -899,6 +903,8 @@ def _evaluate_t14(
     reason_codes: list[str] = []
     raw_mapping: Mapping[str, object]
     if isinstance(mlflow_params, MlflowParams):
+        if mlflow_params.is_llm != is_llm:
+            reason_codes.append("is_llm_mismatch")
         if is_llm and mlflow_params.model_cutoff_date is None:
             reason_codes.append("missing_model_cutoff_date")
         raw_mapping = mlflow_params.to_mlflow_params()
@@ -1196,6 +1202,31 @@ def _evaluate_g2(
             thresholds_version=cfg.thresholds_version,
         )
 
+    if data.candidate_trial_sharpes is not None:
+        try:
+            sharpe_count = len(data.candidate_trial_sharpes)
+        except TypeError:
+            return GateCheckResult(
+                gate="G2",
+                passed=False,
+                observed={"n_trials": n_trials},
+                threshold=threshold_meta,
+                reason="invalid_candidate_trial_sharpes",
+                thresholds_version=cfg.thresholds_version,
+            )
+        if sharpe_count != n_trials:
+            return GateCheckResult(
+                gate="G2",
+                passed=False,
+                observed={
+                    "candidate_trial_sharpes_count": sharpe_count,
+                    "n_trials": n_trials,
+                },
+                threshold=threshold_meta,
+                reason="candidate_trial_sharpes_n_mismatch",
+                thresholds_version=cfg.thresholds_version,
+            )
+
     sr_variance: Decimal
     if data.trial_sr_variance is not None:
         try:
@@ -1234,6 +1265,19 @@ def _evaluate_g2(
             observed={"n_trials": n_trials},
             threshold=threshold_meta,
             reason="missing_trial_sr_variance",
+            thresholds_version=cfg.thresholds_version,
+        )
+
+    if n_trials > 1 and sr_variance <= Decimal("0"):
+        return GateCheckResult(
+            gate="G2",
+            passed=False,
+            observed={
+                "n_trials": n_trials,
+                "trial_sr_variance": sr_variance,
+            },
+            threshold=threshold_meta,
+            reason="nonpositive_trial_sr_variance",
             thresholds_version=cfg.thresholds_version,
         )
 
@@ -1309,6 +1353,7 @@ def _resolve_cutoff_result(
 def _evaluate_g3_and_g5(
     data: GoNoGoInput,
     cfg: GoNoGoConfig,
+    provenance: ProvenanceCheckResult,
 ) -> tuple[GateCheckResult, GateCheckResult]:
     ccfg = cfg.cutoff_config
     g3_threshold: dict[str, object] = {
@@ -1414,6 +1459,26 @@ def _evaluate_g3_and_g5(
         and "insufficient_post_cutoff_months" not in reasons
     ):
         reasons.append("insufficient_post_cutoff_months")
+
+    logged_cutoff: object = None
+    if provenance.validated_params is not None:
+        logged_cutoff = provenance.validated_params.get("model_cutoff_date")
+    try:
+        parsed_logged_cutoff = validate_model_cutoff_date(logged_cutoff, required=True)
+        parsed_observed_cutoff = (
+            None
+            if cutoff_res.model_cutoff_date is None
+            else validate_model_cutoff_date(cutoff_res.model_cutoff_date)
+        )
+    except (TypeError, ValueError):
+        parsed_logged_cutoff = None
+        parsed_observed_cutoff = None
+    if (
+        parsed_logged_cutoff is None
+        or parsed_observed_cutoff is None
+        or parsed_logged_cutoff != parsed_observed_cutoff
+    ) and "model_cutoff_date_mismatch" not in reasons:
+        reasons.append("model_cutoff_date_mismatch")
 
     passed = cutoff_res.passed and len(reasons) == 0
     g5 = GateCheckResult(
@@ -1691,7 +1756,7 @@ def evaluate_go_nogo(
     provenance = _evaluate_t14(data.mlflow_params, is_llm=data.is_llm)
     g1 = _evaluate_g1(data, cfg)
     g2 = _evaluate_g2(data, cfg)
-    g3, g5 = _evaluate_g3_and_g5(data, cfg)
+    g3, g5 = _evaluate_g3_and_g5(data, cfg, provenance)
     g4 = _evaluate_g4(data, cfg)
     g6, invalid_json_rate = _evaluate_g6(data, cfg)
 

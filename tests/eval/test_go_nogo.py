@@ -6,7 +6,7 @@ import json
 import os
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -55,6 +55,7 @@ from jev_trading_lab.gate_report import (
     write_go_nogo_markdown_atomic,
 )
 from jev_trading_lab.ledger import ClosedTrade, EndOfRunSummary
+from jev_trading_lab.mlflow_params import MlflowParams
 from jev_trading_lab.trial_registry import trial_row_hash
 
 _FIXED_NOW = datetime(2026, 12, 14, 23, 59, 1, tzinfo=UTC)
@@ -866,6 +867,42 @@ def test_g2_fail_closed_on_incomplete_registry_missing_variance_or_broken_chain(
     )
     assert res_with_sharpes.verdict == "GO"
 
+    # Sharpe vector length must equal Q2 N; a short vector cannot deflate DSR.
+    res_len = evaluate_go_nogo(
+        replace(
+            base,
+            trial_registry_rows=two_trials,
+            candidate_trial_sharpes=(Decimal("0.30"),),
+        )
+    )
+    assert res_len.verdict == "NO_GO"
+    assert res_len.failing_gates == ("G2",)
+    assert res_len.gate_map["G2"].reason == "candidate_trial_sharpes_n_mismatch"
+
+    # N > 1 with sr_variance == 0 zeroes the multiple-testing penalty -> NO_GO.
+    res_zero_var = evaluate_go_nogo(
+        replace(
+            base,
+            trial_registry_rows=two_trials,
+            trial_sr_variance=Decimal("0"),
+        )
+    )
+    assert res_zero_var.verdict == "NO_GO"
+    assert res_zero_var.failing_gates == ("G2",)
+    assert res_zero_var.gate_map["G2"].reason == "nonpositive_trial_sr_variance"
+
+    # Identical trial Sharpes also produce sr_variance == 0 and fail closed.
+    res_equal_sharpes = evaluate_go_nogo(
+        replace(
+            base,
+            trial_registry_rows=two_trials,
+            candidate_trial_sharpes=(Decimal("0.30"), Decimal("0.30")),
+        )
+    )
+    assert res_equal_sharpes.verdict == "NO_GO"
+    assert res_equal_sharpes.failing_gates == ("G2",)
+    assert res_equal_sharpes.gate_map["G2"].reason == "nonpositive_trial_sr_variance"
+
     # Broken hash chain fails closed when verify_trial_chain=True.
     valid_row: dict[str, object] = {
         "trial_id": 1,
@@ -1012,6 +1049,17 @@ def test_g5_llm_post_cutoff_exact_boundaries_and_knowledge_leak() -> None:
     assert res_stress.verdict == "NO_GO"
     assert res_stress.failing_gates == ("G5",)
     assert "pre_cutoff_stress_failed" in res_stress.gate_map["G5"].reason
+
+    # Logged model_cutoff_date must match the CutoffGuardResult used for G5.
+    mismatched_params = dict(base.mlflow_params)
+    mismatched_params["model_cutoff_date"] = "2024-06-01"
+    res_cutoff_mismatch = evaluate_go_nogo(
+        replace(base, mlflow_params=mismatched_params)
+    )
+    assert res_cutoff_mismatch.verdict == "NO_GO"
+    assert res_cutoff_mismatch.valid is True
+    assert res_cutoff_mismatch.failing_gates == ("G5",)
+    assert "model_cutoff_date_mismatch" in res_cutoff_mismatch.gate_map["G5"].reason
 
 
 # ---------------------------------------------------------------------------
@@ -1193,6 +1241,26 @@ def test_llm_invalid_json_rate_from_metrics_exporter_and_mapping() -> None:
     assert inv_z == 0
     assert total_z == 0
 
+    # METRICS.md v1 numerator is invalid_json + out_of_mandate.
+    rate_oom, inv_oom, total_oom, _ = compute_llm_invalid_json_rate(
+        {"ok": 8, "invalid_json": 1, "out_of_mandate": 1}
+    )
+    assert inv_oom == 2
+    assert total_oom == 10
+    assert rate_oom == Decimal("0.2")
+
+    res_oom = evaluate_go_nogo(
+        replace(
+            base,
+            llm_call_counts={"ok": 8, "invalid_json": 1, "out_of_mandate": 1},
+            metrics_exporter=None,
+            llm_model=None,
+        )
+    )
+    assert res_oom.verdict == "GO"
+    assert res_oom.llm_invalid_json_rate == Decimal("0.2")
+    assert res_oom.gate_map["G6"].observed["llm_invalid_json_count"] == 2
+
 
 # ---------------------------------------------------------------------------
 # 8. T14 invalid-run exclusion
@@ -1241,6 +1309,48 @@ def test_t14_rejects_wrong_thresholds_version_secrets_and_none_params() -> None:
     assert res_none.verdict == "NO_GO"
     assert res_none.valid is False
     assert res_none.run_status == "invalid"
+
+
+def _mlflow_params_obj(*, is_llm: bool, model_cutoff_date: date | None) -> MlflowParams:
+    raw = _make_mlflow_params(is_llm=is_llm)
+    return MlflowParams(
+        strategy_id=raw["strategy_id"],
+        strategy_version=raw["strategy_version"],
+        git_commit=raw["git_commit"],
+        data_snapshot_hash=raw["data_snapshot_hash"],
+        model_name=raw["model_name"],
+        model_version=raw["model_version"],
+        prompt_hash=raw["prompt_hash"],
+        cost_model_version=raw["cost_model_version"],
+        thresholds_version=raw["thresholds_version"],
+        window_start=date.fromisoformat(raw["window_start"]),
+        window_end=date.fromisoformat(raw["window_end"]),
+        seed=int(raw["seed"]),
+        model_cutoff_date=model_cutoff_date,
+        is_llm=is_llm,
+    )
+
+
+def test_t14_rejects_mlflow_params_is_llm_mismatch() -> None:
+    non_llm = _make_passing_non_llm_input()
+    llm_params = _mlflow_params_obj(is_llm=True, model_cutoff_date=date(2025, 1, 1))
+    res_non_llm = evaluate_go_nogo(replace(non_llm, mlflow_params=llm_params))
+    assert res_non_llm.verdict == "NO_GO"
+    assert res_non_llm.valid is False
+    assert res_non_llm.run_status == "invalid"
+    assert "T14" in res_non_llm.failing_gates
+    assert "is_llm_mismatch" in res_non_llm.provenance.reason_codes
+
+    llm = _make_passing_llm_input()
+    non_llm_params = _mlflow_params_obj(
+        is_llm=False, model_cutoff_date=date(2025, 1, 1)
+    )
+    res_llm = evaluate_go_nogo(replace(llm, mlflow_params=non_llm_params))
+    assert res_llm.verdict == "NO_GO"
+    assert res_llm.valid is False
+    assert res_llm.run_status == "invalid"
+    assert "T14" in res_llm.failing_gates
+    assert "is_llm_mismatch" in res_llm.provenance.reason_codes
 
 
 # ---------------------------------------------------------------------------
@@ -1419,6 +1529,19 @@ def test_atomic_writers_refuse_symlinks_and_leave_targets_intact(
     assert link_md.is_symlink()
     assert real_json.read_text(encoding="utf-8") == "KEEP_JSON\n"
     assert real_md.read_text(encoding="utf-8") == "KEEP_MD\n"
+
+    with pytest.raises(ValueError, match="must differ"):
+        publish_go_nogo_reports(
+            out_dir,
+            evaluation=evaluation,
+            url="http://127.0.0.1:9090",
+            timeout=1.0,
+            rules_dir=rules,
+            client=_prom_client(alerts=[], rule_names=["AlertA"]),
+            clock=_clock,
+            json_filename="go_nogo.json",
+            markdown_filename="go_nogo.json",
+        )
 
     # Symlinked output_dir is also refused.
     link_dir = tmp_path / "link_dir"
