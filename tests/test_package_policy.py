@@ -201,13 +201,16 @@ _APPROVED_SOURCE_HASHES = {
         "806e4d4681da763cd78efa8b636ad51be74f61b425c9ad833b44781d43b10087"
     ),
     "src/jev_trading_lab/eval/__init__.py": (
-        "8fd4815a59361bcbad5ba316882905959d1fa14d19ea602ac5f813e17a76e4ae"
+        "4b59865e59c6edcedc028eb0ba6b7d1680bc809976e0519e67118ef74647bc41"
     ),
     "src/jev_trading_lab/eval/baselines.py": (
         "619ebf73032e91a4edb0f27fd5e17b4d2e7608d0c72423277a05f26f21f0d522"
     ),
     "src/jev_trading_lab/eval/cutoff.py": (
         "5df130d2cdf27f747428ffaa8d324bcbe533a025ec0509c659eb9f83d4013f7a"
+    ),
+    "src/jev_trading_lab/eval/go_nogo.py": (
+        "10b132486ce74b600db663946b4195bf6bab8514661dac924c07c5ac1fb03cda"
     ),
     "src/jev_trading_lab/eval/mlflow_params.py": (
         "c231c782fef5a1f652015e7f0ab89b87c99c4f3ce1458ac8f3ea9a4212769ed9"
@@ -354,7 +357,7 @@ _APPROVED_SOURCE_HASHES = {
         "cdde98b989e16bc8704d8334506f5ff1159ffa6de3475c8fb5ae80e9025f3609"
     ),
     "src/jev_trading_lab/gate_report.py": (
-        "268fcd4fe424ecc4ad58bbc8d6a46ea4300e5fe0bac1cc67ab721f21fe5ed58b"
+        "fb319939d222fb1059b9729daad011c32adcde5280df3d69f25699990db1e9c7"
     ),
     "src/jev_trading_lab/smoke_backtest.py": (
         "7761e84bdbf581be0bd014316bb3fad7def8755985cd1b2afad6659d0b939d38"
@@ -420,10 +423,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "8e965fefc5e86874a9ec8450b564033aa9f53b422955e7e50f73e24311f8d1a2"
+    "e2b574ec77dd531d7eaf60fafab1b124a490ae815352b7cbb70a4d8008692009"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "db0a1949d241f3d6340780ded286d95abcc7655404907369a2745dc95a56d7c6"
+    "5037879b13b0f4eb747c7754ebf1d20d471374489ea917c1041df40f0bddc532"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",
@@ -1748,6 +1751,7 @@ def test_built_artifacts_exclude_repository_and_host_junk(tmp_path: Path) -> Non
         "jev_trading_lab/eval/__init__.py",
         "jev_trading_lab/eval/baselines.py",
         "jev_trading_lab/eval/cutoff.py",
+        "jev_trading_lab/eval/go_nogo.py",
         "jev_trading_lab/eval/mlflow_params.py",
         "jev_trading_lab/eval/pit_gateway.py",
         "jev_trading_lab/eval/runner.py",

@@ -29,11 +29,16 @@ import math
 import os
 import re
 import secrets
+import stat
 import sys
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
+
+if TYPE_CHECKING:
+    from jev_trading_lab.eval.go_nogo import GoNoGoResult
 
 THRESHOLDS_VERSION = "v1"
 _DEFAULT_TIMEOUT_SECONDS = 5.0
@@ -130,16 +135,18 @@ def resolve_request(
     return alerts_endpoint(raw_url), timeout
 
 
-def run(
-    output: Path,
+def check_prometheus_gate(
     *,
     url: str,
     timeout: float,
     client: AlertsFetcher | None = None,
     clock: Callable[[], datetime] | None = None,
     rules_dir: Path | None = None,
-) -> None:
-    """Fetch alerts and atomically write the report, or raise without writing."""
+) -> tuple[dict[str, list[dict[str, str]]], str]:
+    """Verify Prometheus alerts, rules, and uptime fail-closed.
+
+    Returns ``(grouped_alerts, generated_at_utc)`` or raises ``GateReportError``.
+    """
     bounded = _bounded_timeout(timeout)
     alerts_url = _api_url(url, _ALERTS_PATH)
     directory = default_rules_dir() if rules_dir is None else rules_dir
@@ -157,8 +164,28 @@ def run(
         longest_for,
         now,
     )
+    return grouped, _format_utc(now)
+
+
+def run(
+    output: Path,
+    *,
+    url: str,
+    timeout: float,
+    client: AlertsFetcher | None = None,
+    clock: Callable[[], datetime] | None = None,
+    rules_dir: Path | None = None,
+) -> None:
+    """Fetch alerts and atomically write the report, or raise without writing."""
+    grouped, generated_at = check_prometheus_gate(
+        url=url,
+        timeout=timeout,
+        client=client,
+        clock=clock,
+        rules_dir=rules_dir,
+    )
     try:
-        write_report_atomic(Path(output), _report(grouped, _format_utc(now)))
+        write_report_atomic(Path(output), _report(grouped, generated_at))
     except GateReportError:
         raise
     except OSError as error:
@@ -189,18 +216,27 @@ def load_expected_rules(directory: Path) -> set[str]:
     return expected
 
 
-def write_report_atomic(path: Path, report: Mapping[str, object]) -> None:
-    """Write ``report`` via a temp file, fsync, and rename. Failures leave no temp."""
-    if path.is_symlink():
+def _write_bytes_atomic(path: Path, payload: bytes) -> None:
+    """Write ``payload`` atomically with O_NOFOLLOW checks, fsync, and os.replace."""
+    target = Path(path)
+    if target.is_symlink():
         raise GateReportError("report path is a symlink")
-    parent = path.parent
+    parent = target.parent
+    if parent.is_symlink():
+        raise GateReportError("report directory is a symlink")
     if not parent.is_dir():
         raise GateReportError("report directory is missing")
-    payload = (
-        json.dumps(report, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-        + "\n"
-    ).encode("ascii")
-    temporary = parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
+    try:
+        existing_meta = target.lstat()
+    except FileNotFoundError:
+        existing_meta = None
+    if existing_meta is not None:
+        if stat.S_ISLNK(existing_meta.st_mode):
+            raise GateReportError("report path is a symlink")
+        if not stat.S_ISREG(existing_meta.st_mode):
+            raise GateReportError("report path is not a regular file")
+
+    temporary = parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
     descriptor = os.open(
         temporary,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
@@ -220,15 +256,294 @@ def write_report_atomic(path: Path, report: Mapping[str, object]) -> None:
         raise
     os.close(descriptor)
     try:
-        os.replace(temporary, path)
+        if target.is_symlink():
+            raise GateReportError("report path is a symlink")
+        os.replace(temporary, target)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
-    directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    directory = os.open(
+        parent,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+    )
     try:
         os.fsync(directory)
     finally:
         os.close(directory)
+
+
+def write_report_atomic(path: Path, report: Mapping[str, object]) -> None:
+    """Write ``report`` via a temp file, fsync, and rename. Failures leave no temp."""
+    payload = (
+        json.dumps(report, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        + "\n"
+    ).encode("ascii")
+    _write_bytes_atomic(Path(path), payload)
+
+
+def write_go_nogo_json_atomic(path: Path, report: Mapping[str, object]) -> None:
+    """Atomically write ``go_nogo.json`` enforcing ``thresholds_version="v1"``."""
+    if report.get("thresholds_version") != THRESHOLDS_VERSION:
+        raise GateReportError("thresholds_version is not v1")
+    write_report_atomic(Path(path), report)
+
+
+def write_go_nogo_markdown_atomic(path: Path, markdown: str) -> None:
+    """Atomically write ``go_nogo.md`` using O_NOFOLLOW, fsync, and os.replace."""
+    if type(markdown) is not str or markdown.strip() == "":
+        raise GateReportError("markdown report content is invalid")
+    normalized = markdown if markdown.endswith("\n") else f"{markdown}\n"
+    _write_bytes_atomic(Path(path), normalized.encode("utf-8"))
+
+
+def _validate_report_filename(name: str, *, label: str) -> str:
+    if (
+        type(name) is not str
+        or name.strip() == ""
+        or name != name.strip()
+        or "/" in name
+        or "\\" in name
+        or name in {".", ".."}
+        or "\x00" in name
+    ):
+        raise GateReportError(f"{label} filename is invalid")
+    return name
+
+
+def render_go_nogo_markdown(report: Mapping[str, object]) -> str:
+    """Render a deterministic human-readable ``go_nogo.md`` summary."""
+    verdict = report.get("verdict", "NO_GO")
+    run_status = report.get("run_status", "invalid")
+    thresholds_version = report.get("thresholds_version", THRESHOLDS_VERSION)
+    generated_at = report.get("generated_at", "")
+    experiment_id = report.get("experiment_id", "")
+    strategy_id = report.get("strategy_id", "")
+    is_llm = report.get("is_llm", False)
+    invalid_json_rate = report.get("llm_invalid_json_rate")
+
+    lines: list[str] = [
+        f"# Go/No-Go Gate Report: {verdict}",
+        "",
+        f"- **Verdict:** `{verdict}`",
+        f"- **Run Status (T14):** `{run_status}`",
+        f"- **Thresholds Version:** `{thresholds_version}`",
+        f"- **Experiment ID:** `{experiment_id}`",
+        f"- **Strategy ID:** `{strategy_id}`",
+        f"- **LLM Candidate:** `{is_llm}`",
+    ]
+    if generated_at:
+        lines.append(f"- **Generated At (UTC):** `{generated_at}`")
+    if (
+        isinstance(invalid_json_rate, (int, float))
+        and not isinstance(invalid_json_rate, bool)
+        and math.isfinite(float(invalid_json_rate))
+    ):
+        lines.append(f"- **LLM Invalid JSON Rate:** `{float(invalid_json_rate):.6f}`")
+
+    prometheus = report.get("prometheus")
+    if isinstance(prometheus, Mapping):
+        lines.append(
+            f"- **Prometheus Gate:** checked=`{prometheus.get('checked')}`, "
+            f"passed=`{prometheus.get('passed')}`"
+        )
+
+    alerts = report.get("alerts")
+    if isinstance(alerts, Mapping):
+        counts = alerts.get("counts")
+        if isinstance(counts, Mapping):
+            lines.append(
+                f"- **Alert Counts:** firing=`{counts.get('firing', 0)}`, "
+                f"pending=`{counts.get('pending', 0)}`, "
+                f"inactive=`{counts.get('inactive', 0)}`"
+            )
+
+    provenance = report.get("provenance")
+    if isinstance(provenance, Mapping):
+        lines.extend(
+            [
+                "",
+                "## T14 Provenance",
+                "",
+                f"- **Valid:** `{provenance.get('valid')}`",
+                f"- **Reason:** `{provenance.get('reason')}`",
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Gate Summary (G1-G6)",
+            "",
+            "| Gate | Applicable | Passed | Reason |",
+            "| --- | --- | --- | --- |",
+        ]
+    )
+    gates = report.get("gates")
+    if isinstance(gates, list):
+        for gate in gates:
+            if not isinstance(gate, Mapping):
+                continue
+            lines.append(
+                f"| `{gate.get('gate')}` | `{gate.get('applicable', True)}` | "
+                f"`{gate.get('passed')}` | `{gate.get('reason')}` |"
+            )
+
+    failing_reasons = report.get("failing_reasons")
+    if isinstance(failing_reasons, list) and failing_reasons:
+        lines.extend(["", "## Failing Gates", ""])
+        for item in failing_reasons:
+            lines.append(f"- `{item}`")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def publish_go_nogo_reports(
+    output_dir: Path,
+    *,
+    evaluation: GoNoGoResult,
+    url: str,
+    timeout: float,
+    client: AlertsFetcher | None = None,
+    clock: Callable[[], datetime] | None = None,
+    rules_dir: Path | None = None,
+    json_filename: str = "go_nogo.json",
+    markdown_filename: str = "go_nogo.md",
+) -> tuple[Path, Path, dict[str, object]]:
+    """Compose Prometheus fail-closed gate with Go/No-Go report atomic writers.
+
+    If Prometheus fails (critical/pending alert, unhealthy/stale rules, low
+    uptime, or unreachable), removes any stale regular ``go_nogo.json`` and
+    ``go_nogo.md`` without following symlinks and raises ``GateReportError``
+    without writing a ``GO`` report.
+    """
+    from jev_trading_lab.eval.go_nogo import GoNoGoResult
+
+    if not isinstance(evaluation, GoNoGoResult):
+        raise GateReportError("evaluation must be a GoNoGoResult")
+
+    json_name = _validate_report_filename(json_filename, label="json")
+    md_name = _validate_report_filename(markdown_filename, label="markdown")
+    if json_name == md_name:
+        raise ValueError("json_filename and markdown_filename must differ")
+    directory = Path(output_dir)
+    if directory.is_symlink():
+        raise GateReportError("report directory is a symlink")
+
+    json_path = directory / json_name
+    md_path = directory / md_name
+    if json_path.is_symlink() or md_path.is_symlink():
+        raise GateReportError("report path is a symlink")
+
+    try:
+        grouped, generated_at = check_prometheus_gate(
+            url=url,
+            timeout=timeout,
+            client=client,
+            clock=clock,
+            rules_dir=rules_dir,
+        )
+    except GateReportError:
+        _discard_stale_report(json_path)
+        _discard_stale_report(md_path)
+        raise
+    except Exception as error:
+        _discard_stale_report(json_path)
+        _discard_stale_report(md_path)
+        raise GateReportError("prometheus gate check failed") from error
+
+    alerts_section: dict[str, object] = {
+        "counts": {
+            "firing": len(grouped["firing"]),
+            "pending": len(grouped["pending"]),
+            "inactive": len(grouped["inactive"]),
+        },
+        "firing": grouped["firing"],
+        "pending": grouped["pending"],
+        "inactive": grouped["inactive"],
+    }
+    report = evaluation.to_report_dict(
+        generated_at=generated_at,
+        prometheus_alerts=alerts_section,
+    )
+    if not evaluation.prometheus_checked:
+        report["prometheus"] = {
+            "checked": True,
+            "passed": True,
+            "reason": "ok",
+        }
+    markdown = render_go_nogo_markdown(report)
+
+    try:
+        write_go_nogo_json_atomic(json_path, report)
+        write_go_nogo_markdown_atomic(md_path, markdown)
+    except GateReportError:
+        _discard_stale_report(json_path)
+        _discard_stale_report(md_path)
+        raise
+    except OSError as error:
+        _discard_stale_report(json_path)
+        _discard_stale_report(md_path)
+        raise GateReportError("report write failed") from error
+
+    return json_path, md_path, report
+
+
+def run_go_nogo_gate_report(
+    output_dir: Path,
+    *,
+    evaluation: GoNoGoResult,
+    environ: Mapping[str, str] | None = None,
+    config: Mapping[str, object] | None = None,
+    rules_dir: Path | None = None,
+    client: AlertsFetcher | None = None,
+    clock: Callable[[], datetime] | None = None,
+    json_filename: str = "go_nogo.json",
+    markdown_filename: str = "go_nogo.md",
+) -> int:
+    """Resolve Prometheus config/env, publish Go/No-Go reports, and return exit code.
+
+    Returns ``0`` iff Prometheus passed AND verdict is ``GO``; returns ``1``
+    otherwise (removing any stale reports when Prometheus or writing fails).
+    """
+    env = os.environ if environ is None else environ
+    directory = Path(output_dir)
+    if directory.is_symlink():
+        _LOG.error("go/no-go gate report refused: report directory is a symlink")
+        return 1
+    try:
+        safe_json = _validate_report_filename(json_filename, label="json")
+        safe_md = _validate_report_filename(markdown_filename, label="markdown")
+    except GateReportError as error:
+        _LOG.error("go/no-go gate report refused: %s", error.reason)
+        return 1
+    json_path = directory / safe_json
+    md_path = directory / safe_md
+    try:
+        url, timeout = resolve_request(env, config)
+        resolved_rules = _rules_dir(rules_dir, config)
+        _, _, report = publish_go_nogo_reports(
+            directory,
+            evaluation=evaluation,
+            url=url,
+            timeout=timeout,
+            client=client,
+            clock=clock,
+            rules_dir=resolved_rules,
+            json_filename=safe_json,
+            markdown_filename=safe_md,
+        )
+    except GateReportError as error:
+        _discard_stale_report(json_path)
+        _discard_stale_report(md_path)
+        _LOG.error("go/no-go gate report refused: %s", error.reason)
+        return 1
+    except Exception:
+        _discard_stale_report(json_path)
+        _discard_stale_report(md_path)
+        _LOG.exception("go/no-go gate report refused: unexpected error")
+        return 1
+    return 0 if report.get("verdict") == "GO" else 1
 
 
 def main(
