@@ -25,6 +25,7 @@ EXPECTED_SOURCE_DIRS = frozenset(
         "src/jev_trading_lab/persistence",
         "src/jev_trading_lab/persistence/schema",
         "src/jev_trading_lab/polymarket",
+        "src/jev_trading_lab/risk",
         "src/jev_trading_lab/stocks",
     }
 )
@@ -153,6 +154,15 @@ EXPECTED_SOURCE_HASHES = {
     ),
     "src/jev_trading_lab/polymarket/store.py": (
         "c59946e5c5fca7198a57fb1dcd60c40effd3a77dcaf30c0a0a3afabd8c628872"
+    ),
+    "src/jev_trading_lab/risk/__init__.py": (
+        "60061a26f68e573cae9e6a182c9582ca4e6db63fabdbaeacd48cd56077cfd2fe"
+    ),
+    "src/jev_trading_lab/risk/contracts.py": (
+        "90f5694c0536f00cec4053566e778e8df86d054c32ada96136e0fa0985f74249"
+    ),
+    "src/jev_trading_lab/risk/layer.py": (
+        "3e93b507c15db85a54cf2342af809897c51cde10f1b29e4fb60140b4ac669f2b"
     ),
     "src/jev_trading_lab/stocks/__init__.py": (
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
