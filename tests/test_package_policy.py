@@ -150,6 +150,7 @@ _APPROVED_SOURCE_DIRS = frozenset(
         "src/jev_trading_lab/artifacts",
         "src/jev_trading_lab/core",
         "src/jev_trading_lab/eval",
+        "src/jev_trading_lab/llm",
         "src/jev_trading_lab/persistence",
         "src/jev_trading_lab/persistence/schema",
         "src/jev_trading_lab/polymarket",
@@ -210,6 +211,18 @@ _APPROVED_SOURCE_HASHES = {
     ),
     "src/jev_trading_lab/eval/walk_forward.py": (
         "14cbd831ff32ea72711a746404b592b561bae27ab20b7b8248bfb316fdb80c7e"
+    ),
+    "src/jev_trading_lab/llm/__init__.py": (
+        "8e9d86b683efdf6546d38e45a4aa74ec73f5df50087816f863d7f52114351d4b"
+    ),
+    "src/jev_trading_lab/llm/budget.py": (
+        "288142942cdbe9e44ec781b5472e2c143d0d63a16364ea8878bd857f29ebabb5"
+    ),
+    "src/jev_trading_lab/llm/cache.py": (
+        "1f120fa7fb7fd27d9c5b45f600de25d43d592ef9ffb95bc87c80d36689048bf2"
+    ),
+    "src/jev_trading_lab/llm/client.py": (
+        "fc888c41d6fb75449b5f22f8639478597fd4bc2ace686a100fbf23da692d5951"
     ),
     "src/jev_trading_lab/persistence/__init__.py": (
         "be5cdea878ba9575ad6a83bc43819e3c1cbaecdf8ad351b2d8374f94b6c496e9"
@@ -326,7 +339,7 @@ _APPROVED_SOURCE_HASHES = {
         "71eaa2e315b694b5cfee4c8c49de03db6c8426c23e34e43aa89e2a3bd9954a38"
     ),
     "src/jev_trading_lab/exporter.py": (
-        "1becbcaa5d7cd5fa37d4902697467f5dad97e74bccd2a642c10690e9c6984a21"
+        "cdde98b989e16bc8704d8334506f5ff1159ffa6de3475c8fb5ae80e9025f3609"
     ),
     "src/jev_trading_lab/gate_report.py": (
         "268fcd4fe424ecc4ad58bbc8d6a46ea4300e5fe0bac1cc67ab721f21fe5ed58b"
@@ -395,10 +408,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "ddb4fda30006a7c71d8dd736245aba98bbc70e294d17940b946cd85840d5db44"
+    "26c3708f7ff6dabbf4699e07bdbe5784e117d8f799092b0cc7d9b3090e42d461"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "9a282b4b20696e8b11122bf7017434f078be85718fb8bfd4fff766c2f4bc377f"
+    "c091f18238b2bde30109bf1f8d633d76d7a021b4c80f7830064f39427d25cfa9"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "exchange-calendars==4.11.2",
@@ -1724,6 +1737,10 @@ def test_built_artifacts_exclude_repository_and_host_junk(tmp_path: Path) -> Non
         "jev_trading_lab/eval/baselines.py",
         "jev_trading_lab/eval/pit_gateway.py",
         "jev_trading_lab/eval/walk_forward.py",
+        "jev_trading_lab/llm/__init__.py",
+        "jev_trading_lab/llm/budget.py",
+        "jev_trading_lab/llm/cache.py",
+        "jev_trading_lab/llm/client.py",
         "jev_trading_lab/persistence/__init__.py",
         "jev_trading_lab/persistence/blobs.py",
         "jev_trading_lab/persistence/core_repo.py",

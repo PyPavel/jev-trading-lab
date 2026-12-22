@@ -7,7 +7,11 @@ import re
 from pathlib import Path
 
 import jev_trading_lab.metrics as metrics
-from jev_trading_lab.exporter import QUOTE_REJECTION_REASONS, MetricsExporter
+from jev_trading_lab.exporter import (
+    LLM_OUTCOMES,
+    QUOTE_REJECTION_REASONS,
+    MetricsExporter,
+)
 
 _YAML = Path(__file__).parents[2] / "docs" / "metrics_dictionary.yaml"
 _NAMES = set(re.findall(r"\{name:\s*([a-z0-9_]+)", _YAML.read_text()))
@@ -58,3 +62,42 @@ def test_quote_rejection_reasons_and_metric_align_with_dictionary() -> None:
     exporter = MetricsExporter()
     assert exporter.quote_rejections_total._labelnames == labels
     assert "# TYPE trader_quote_rejections_total counter" in exporter.render()
+
+
+def test_llm_calls_and_latency_metrics_align_with_dictionary() -> None:
+    text = _YAML.read_text()
+    calls_match = re.search(
+        r"\{name:\s*llm_calls_total,\s*type:\s*(\w+),\s*"
+        r"labels:\s*\[([^\]]+)\].*outcome in \{([^}]+)\}",
+        text,
+    )
+    assert calls_match is not None
+    assert calls_match.group(1) == "counter"
+    calls_labels = tuple(part.strip() for part in calls_match.group(2).split(","))
+    yaml_outcomes = frozenset(part.strip() for part in calls_match.group(3).split(","))
+    assert calls_labels == ("model", "outcome")
+    assert LLM_OUTCOMES == yaml_outcomes
+
+    latency_match = re.search(
+        r"\{name:\s*llm_latency_seconds,\s*type:\s*(\w+),\s*labels:\s*\[([^\]]+)\]",
+        text,
+    )
+    assert latency_match is not None
+    assert latency_match.group(1) == "histogram"
+    latency_labels = tuple(part.strip() for part in latency_match.group(2).split(","))
+    assert latency_labels == ("model",)
+
+    exporter = MetricsExporter()
+    assert exporter.llm_calls_total._labelnames == calls_labels
+    assert exporter.llm_latency_seconds._labelnames == latency_labels
+    rendered = exporter.render()
+    assert "# TYPE trader_llm_calls_total counter" in rendered
+    assert "# TYPE trader_llm_latency_seconds histogram" in rendered
+    # Every exported Prometheus metric family name (excluding Prometheus client's
+    # auto-generated *_created companion timestamps) must belong to the dictionary.
+    exported_families = {
+        match.group(1).removeprefix("trader_")
+        for match in re.finditer(r"^# TYPE (trader_[a-z0-9_]+) ", rendered, re.M)
+        if not match.group(1).endswith("_created")
+    }
+    assert exported_families <= _NAMES
