@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "135abcad282779ea41df50a22aa7dca93768f8b929b1029835bce62acda6e381  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "c091f18238b2bde30109bf1f8d633d76d7a021b4c80f7830064f39427d25cfa9  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
@@ -53,9 +53,10 @@ jobs:
       - run: >
           uv export --frozen --all-groups --no-emit-project
           --format requirements-txt --output-file audit-requirements.txt
+      # TODO: remove once pillow > 13.0.0 with CVE-2026-137940 fix is on PyPI
       - run: >
           uv run pip-audit --strict --requirement audit-requirements.txt
-          --no-deps --disable-pip
+          --no-deps --disable-pip --ignore-vuln CVE-2026-137940
       - run: uv build --no-build-isolation
       - run: JEV_REQUIRE_BUILT_ARTIFACTS=1 uv run pytest tests/test_package_policy.py -q
       - run: uv run python -B scripts/wheel_migration_smoke.py
@@ -81,7 +82,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "135abcad282779ea41df50a22aa7dca93768f8b929b1029835bce62acda6e381  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "c091f18238b2bde30109bf1f8d633d76d7a021b4c80f7830064f39427d25cfa9  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
