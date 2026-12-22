@@ -283,7 +283,7 @@ def test_eval_mlflow_builders_bridge_cutoff_and_stability_reports() -> None:
             input_payload={"symbol": "SPY", "i": idx},
             asof_ts_us=asof + idx * 1_000_000,
         )
-        for idx in range(5)
+        for idx in range(50)
     )
     client = LLMSignalClient(
         transport=OfflineMockTransport(
@@ -305,7 +305,7 @@ def test_eval_mlflow_builders_bridge_cutoff_and_stability_reports() -> None:
     stability_report = run_stability_check(
         client,
         reqs,
-        config=StabilityConfig(reruns=5, min_decisions=5),
+        config=StabilityConfig(),
         billing_ts_us=asof,
     )
     assert stability_report.passed is True
@@ -322,7 +322,7 @@ def test_eval_mlflow_builders_bridge_cutoff_and_stability_reports() -> None:
     assert logged_params["post_cutoff_trades"] == "100"
     assert logged_params["llm_signal_agreement"] == "1"
     assert logged_params["stability_reruns"] == "5"
-    assert logged_params["stability_decisions"] == "5"
+    assert logged_params["stability_decisions"] == "50"
 
     logged_metrics = build_eval_mlflow_metrics(
         cutoff_result=cutoff_result,
@@ -332,6 +332,63 @@ def test_eval_mlflow_builders_bridge_cutoff_and_stability_reports() -> None:
         "llm_signal_agreement": 1.0,
         "post_cutoff_months": 13.0,
         "post_cutoff_trades": 100.0,
-        "stability_decisions": 5.0,
+        "stability_decisions": 50.0,
         "stability_reruns": 5.0,
     }
+
+
+def test_build_eval_mlflow_params_rejects_is_llm_false_override() -> None:
+    cutoff = datetime(2025, 1, 1, tzinfo=UTC)
+    start = datetime(2025, 1, 2, tzinfo=UTC)
+    end = datetime(2026, 2, 2, tzinfo=UTC)
+    llm_cutoff_result = evaluate_cutoff_guard(
+        is_llm=True,
+        window_start=start,
+        window_end=end,
+        trades=(),
+        model_cutoff_date=cutoff,
+    )
+    base_non_llm = validate_mlflow_param_mapping(_base_mapping(), is_llm=False)
+
+    # Cannot downgrade cutoff_result.is_llm=True with explicit is_llm=False.
+    with pytest.raises(ValueError, match="is_llm=False"):
+        build_eval_mlflow_params(
+            base_non_llm,
+            cutoff_result=llm_cutoff_result,
+            is_llm=False,
+        )
+
+    # Cannot downgrade base.is_llm=True with explicit is_llm=False.
+    base_llm = validate_mlflow_param_mapping(
+        _base_mapping(model_cutoff_date="2025-01-01"),
+        is_llm=True,
+    )
+    baseline_cutoff_result = evaluate_cutoff_guard(
+        is_llm=False,
+        window_start=datetime(2022, 1, 3, tzinfo=UTC),
+        window_end=datetime(2024, 1, 3, tzinfo=UTC),
+        trades=(),
+    )
+    with pytest.raises(ValueError, match="is_llm=False"):
+        build_eval_mlflow_params(
+            base_llm,
+            cutoff_result=baseline_cutoff_result,
+            is_llm=False,
+        )
+
+    # Tightening non-LLM base + non-LLM cutoff_result with is_llm=True enforces
+    # model_cutoff_date fail-closed.
+    with pytest.raises(ValueError, match="model_cutoff_date"):
+        build_eval_mlflow_params(
+            base_non_llm,
+            cutoff_result=baseline_cutoff_result,
+            is_llm=True,
+        )
+
+    # Default (is_llm=None) preserves effective_is_llm=True from cutoff_result.
+    enriched = build_eval_mlflow_params(
+        base_non_llm,
+        cutoff_result=llm_cutoff_result,
+    )
+    assert enriched.is_llm is True
+    assert enriched.model_cutoff_date == cutoff

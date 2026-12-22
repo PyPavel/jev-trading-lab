@@ -65,12 +65,17 @@ def _require_int(value: object, *, name: str, minimum: int | None = None) -> int
     return value
 
 
-def _require_threshold(value: object, *, name: str = "agreement_threshold") -> float:
+def _require_threshold(
+    value: object,
+    *,
+    name: str = "agreement_threshold",
+    minimum: float = DEFAULT_AGREEMENT_THRESHOLD,
+) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"{name} must be a finite number in (0, 1]")
+        raise TypeError(f"{name} must be a finite number in [{minimum}, 1]")
     as_float = float(value)
-    if not math.isfinite(as_float) or not 0.0 < as_float <= 1.0:
-        raise ValueError(f"{name} must be in (0, 1]")
+    if not math.isfinite(as_float) or not minimum <= as_float <= 1.0:
+        raise ValueError(f"{name} must be in [{minimum}, 1]")
     return as_float
 
 
@@ -110,10 +115,20 @@ class StabilityConfig:
     sample_size: int | None = None
 
     def __post_init__(self) -> None:
-        _require_int(self.reruns, name="reruns", minimum=2)
-        min_dec = _require_int(self.min_decisions, name="min_decisions", minimum=1)
+        _require_int(
+            self.reruns,
+            name="reruns",
+            minimum=DEFAULT_STABILITY_RERUNS,
+        )
+        min_dec = _require_int(
+            self.min_decisions,
+            name="min_decisions",
+            minimum=DEFAULT_MIN_DECISIONS,
+        )
         validated_threshold = _require_threshold(
-            self.agreement_threshold, name="agreement_threshold"
+            self.agreement_threshold,
+            name="agreement_threshold",
+            minimum=DEFAULT_AGREEMENT_THRESHOLD,
         )
         _require_int(self.seed, name="seed")
         if self.sample_size is not None:
@@ -245,9 +260,13 @@ def run_stability_check(
         raise TypeError("client must be an LLMSignalClient")
     if isinstance(decisions, (str, bytes)) or not isinstance(decisions, Sequence):
         raise TypeError("decisions must be a sequence of LLMRequest")
+    seen_cache_keys: set[str] = set()
     for request in decisions:
         if not isinstance(request, LLMRequest):
             raise TypeError("decisions must contain LLMRequest instances")
+        if request.cache_key in seen_cache_keys:
+            raise ValueError(f"duplicate decision cache_key: {request.cache_key!r}")
+        seen_cache_keys.add(request.cache_key)
 
     if config is None:
         cfg = StabilityConfig()

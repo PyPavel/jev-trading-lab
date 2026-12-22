@@ -47,10 +47,15 @@ def build_eval_mlflow_params(
     if is_llm is not None and type(is_llm) is not bool:
         raise TypeError("is_llm must be a bool or None")
 
+    if cutoff_result is not None and cutoff_result.is_llm and is_llm is False:
+        raise ValueError("is_llm=False cannot override cutoff_result.is_llm=True")
+    if base.is_llm and is_llm is False:
+        raise ValueError("is_llm=False cannot override base.is_llm=True")
+
     resolved_is_llm = (
-        is_llm
-        if is_llm is not None
-        else (cutoff_result.is_llm if cutoff_result is not None else base.is_llm)
+        (cutoff_result.is_llm if cutoff_result is not None else False)
+        or base.is_llm
+        or bool(is_llm)
     )
     model_cutoff_date = (
         cutoff_result.model_cutoff_date

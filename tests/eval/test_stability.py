@@ -105,21 +105,21 @@ def test_stability_config_defaults_and_validation() -> None:
     for bad_reruns in (True, False, 5.0, "5"):
         with pytest.raises(TypeError):
             StabilityConfig(reruns=bad_reruns)  # type: ignore[arg-type]
-    for bad_reruns_val in (-1, 0, 1):
+    for bad_reruns_val in (-1, 0, 1, 2, 4):
         with pytest.raises(ValueError, match="reruns"):
             StabilityConfig(reruns=bad_reruns_val)
 
     for bad_min in (True, False, 50.0, "50"):
         with pytest.raises(TypeError):
             StabilityConfig(min_decisions=bad_min)  # type: ignore[arg-type]
-    for bad_min_val in (-5, 0):
+    for bad_min_val in (-5, 0, 1, 49):
         with pytest.raises(ValueError, match="min_decisions"):
             StabilityConfig(min_decisions=bad_min_val)
 
     for bad_thresh_type in (True, False, "0.8"):
         with pytest.raises(TypeError):
             StabilityConfig(agreement_threshold=bad_thresh_type)  # type: ignore[arg-type]
-    for bad_thresh_val in (-0.1, 0.0, 1.01, math.nan, math.inf, -math.inf):
+    for bad_thresh_val in (-0.1, 0.0, 0.5, 0.79, 1.01, math.nan, math.inf, -math.inf):
         with pytest.raises(ValueError, match="agreement_threshold"):
             StabilityConfig(agreement_threshold=bad_thresh_val)
 
@@ -129,6 +129,19 @@ def test_stability_config_defaults_and_validation() -> None:
 
     with pytest.raises(ValueError, match="sample_size"):
         StabilityConfig(min_decisions=50, sample_size=49)
+
+    # Tightening above frozen v1 defaults is allowed.
+    tighter = StabilityConfig(
+        reruns=7,
+        min_decisions=60,
+        agreement_threshold=0.90,
+        seed=7,
+        sample_size=75,
+    )
+    assert tighter.reruns == 7
+    assert tighter.min_decisions == 60
+    assert tighter.agreement_threshold == 0.90
+    assert tighter.sample_size == 75
 
 
 # ---------------------------------------------------------------------------
@@ -341,13 +354,13 @@ def test_stability_deterministic_seeded_sampling_when_more_than_min_decisions() 
         report = run_stability_check(
             client,
             requests,
-            config=StabilityConfig(reruns=3, min_decisions=50, seed=seed),
+            config=StabilityConfig(reruns=5, min_decisions=50, seed=seed),
             billing_ts_us=_BILLING_TS,
         )
         assert report.passed is True
         assert report.decisions_provided == 120
         assert report.decisions_evaluated == 50
-        assert transport.call_count == 150
+        assert transport.call_count == 250
         indices = tuple(dec.decision_index for dec in report.decisions)
         return indices, report.canonical_hash()
 
@@ -359,6 +372,42 @@ def test_stability_deterministic_seeded_sampling_when_more_than_min_decisions() 
     assert hash_a1 == hash_a2
     assert idx_a1 != idx_b
     assert hash_a1 != hash_b
+
+
+def test_stability_rejects_duplicate_cache_keys_fail_closed() -> None:
+    # 50 copies of the exact same request must NOT pass G6 with agreement=1.0.
+    single = _make_requests(1, estimated_cost_micros=0)[0]
+    transport = OfflineMockTransport(
+        responder=lambda req: TransportResponse(
+            raw_output=_signal_json(req, side="BUY")
+        ),
+        is_free=True,
+    )
+    client = LLMSignalClient(transport=transport)
+
+    with pytest.raises(ValueError, match="duplicate decision cache_key"):
+        run_stability_check(client, [single] * 50, billing_ts_us=_BILLING_TS)
+    assert transport.call_count == 0
+
+    # 49 distinct + 1 duplicate also fails closed before any transport call.
+    distinct_49 = _make_requests(49, estimated_cost_micros=0)
+    with pytest.raises(ValueError, match="duplicate decision cache_key"):
+        run_stability_check(
+            client,
+            (*distinct_49, distinct_49[0]),
+            billing_ts_us=_BILLING_TS,
+        )
+    assert transport.call_count == 0
+
+    # Even when len(decisions) > min_decisions, duplicates anywhere in input fail.
+    distinct_60 = _make_requests(60, estimated_cost_micros=0)
+    with pytest.raises(ValueError, match="duplicate decision cache_key"):
+        run_stability_check(
+            client,
+            (*distinct_60, distinct_60[17]),
+            billing_ts_us=_BILLING_TS,
+        )
+    assert transport.call_count == 0
 
 
 # ---------------------------------------------------------------------------
@@ -391,28 +440,28 @@ def test_stability_invalid_json_never_counts_as_agreement() -> None:
 
 
 def test_stability_outcome_breakdown_across_non_ok_classes() -> None:
-    # 5 decisions (min_decisions=5, reruns=3) covering:
-    #   0: all ok unanimous BUY
-    #   1: 2 ok BUY + 1 invalid_json
-    #   2: 2 ok BUY + 1 out_of_mandate (forbidden symbol TSLA)
-    #   3: 2 ok BUY + 1 rate_limited
-    #   4: 2 ok BUY + 1 transport error
-    requests = _make_requests(5, estimated_cost_micros=0)
+    # 50 decisions (v1 defaults: min_decisions=50, reruns=5) with 11 failing:
+    #   1..3:  4 ok BUY + 1 invalid_json (3)
+    #   4..6:  4 ok BUY + 1 out_of_mandate (forbidden symbol TSLA) (3)
+    #   7..9:  4 ok BUY + 1 rate_limited (3)
+    #   10..11: 4 ok BUY + 1 transport error (2)
+    #   0, 12..49: 5 ok unanimous BUY (39/50 = 0.78 < 0.80 -> fail-closed)
+    requests = _make_requests(50, estimated_cost_micros=0)
     counts: dict[int, int] = {}
 
     def _responder(req: LLMRequest) -> TransportResponse:
         seq = int(req.input_payload["decision_seq"])  # type: ignore[arg-type]
         turn = counts.get(seq, 0)
         counts[seq] = turn + 1
-        if seq == 1 and turn == 2:
+        if 1 <= seq <= 3 and turn == 4:
             return TransportResponse(raw_output="not-json")
-        if seq == 2 and turn == 2:
+        if 4 <= seq <= 6 and turn == 4:
             return TransportResponse(
                 raw_output=_signal_json(req, side="BUY", symbol="TSLA")
             )
-        if seq == 3 and turn == 2:
+        if 7 <= seq <= 9 and turn == 4:
             raise LLMRateLimitError("429")
-        if seq == 4 and turn == 2:
+        if 10 <= seq <= 11 and turn == 4:
             raise LLMTransportError("backend down")
         return TransportResponse(raw_output=_signal_json(req, side="BUY"))
 
@@ -428,32 +477,32 @@ def test_stability_outcome_breakdown_across_non_ok_classes() -> None:
     report = run_stability_check(
         client,
         requests,
-        config=StabilityConfig(reruns=3, min_decisions=5, agreement_threshold=0.80),
+        config=StabilityConfig(),
         billing_ts_us=_BILLING_TS,
     )
 
     assert report.passed is False
     assert report.reason == REASON_AGREEMENT_BELOW_THRESHOLD
-    assert report.decisions_evaluated == 5
-    assert report.agreed_decisions == 1
-    assert report.agreement == Decimal("0.2")
-    assert report.ok_count == 11
-    assert report.invalid_json_count == 1
-    assert report.out_of_mandate_count == 1
-    assert report.rate_limited_count == 1
-    assert report.error_count == 1
+    assert report.decisions_evaluated == 50
+    assert report.agreed_decisions == 39
+    assert report.agreement == Decimal("0.78")
+    assert report.ok_count == 239
+    assert report.invalid_json_count == 3
+    assert report.out_of_mandate_count == 3
+    assert report.rate_limited_count == 3
+    assert report.error_count == 2
     assert report.budget_exceeded_count == 0
-    assert report.non_ok_count == 4
+    assert report.non_ok_count == 11
 
     assert report.decisions[0].agreed is True
     assert report.decisions[1].invalid_json_count == 1
-    assert report.decisions[1].outcomes == ("ok", "ok", "invalid_json")
-    assert report.decisions[2].out_of_mandate_count == 1
-    assert report.decisions[2].outcomes == ("ok", "ok", "out_of_mandate")
-    assert report.decisions[3].rate_limited_count == 1
-    assert report.decisions[3].outcomes == ("ok", "ok", "rate_limited")
-    assert report.decisions[4].error_count == 1
-    assert report.decisions[4].outcomes == ("ok", "ok", "error")
+    assert report.decisions[1].outcomes == ("ok", "ok", "ok", "ok", "invalid_json")
+    assert report.decisions[4].out_of_mandate_count == 1
+    assert report.decisions[4].outcomes == ("ok", "ok", "ok", "ok", "out_of_mandate")
+    assert report.decisions[7].rate_limited_count == 1
+    assert report.decisions[7].outcomes == ("ok", "ok", "ok", "ok", "rate_limited")
+    assert report.decisions[10].error_count == 1
+    assert report.decisions[10].outcomes == ("ok", "ok", "ok", "ok", "error")
 
     with pytest.raises(FrozenInstanceError):
         report.passed = True  # type: ignore[misc]

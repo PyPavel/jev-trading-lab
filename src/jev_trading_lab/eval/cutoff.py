@@ -225,37 +225,39 @@ class CutoffGuardConfig:
     llm_min_post_cutoff_months: int = DEFAULT_LLM_MIN_POST_CUTOFF_MONTHS
     baseline_min_trades: int = DEFAULT_BASELINE_MIN_TRADES
     baseline_min_years: int = DEFAULT_BASELINE_MIN_YEARS
-    baseline_required_year: int | None = DEFAULT_BASELINE_REQUIRED_YEAR
+    baseline_required_year: int = DEFAULT_BASELINE_REQUIRED_YEAR
 
     def __post_init__(self) -> None:
         _require_int(
             self.llm_min_post_cutoff_trades,
             name="llm_min_post_cutoff_trades",
-            minimum=1,
+            minimum=DEFAULT_LLM_MIN_POST_CUTOFF_TRADES,
         )
         _require_int(
             self.llm_min_post_cutoff_months,
             name="llm_min_post_cutoff_months",
-            minimum=1,
+            minimum=DEFAULT_LLM_MIN_POST_CUTOFF_MONTHS,
         )
         _require_int(
             self.baseline_min_trades,
             name="baseline_min_trades",
-            minimum=1,
+            minimum=DEFAULT_BASELINE_MIN_TRADES,
         )
         _require_int(
             self.baseline_min_years,
             name="baseline_min_years",
-            minimum=1,
+            minimum=DEFAULT_BASELINE_MIN_YEARS,
         )
-        if self.baseline_required_year is not None:
-            year = _require_int(
-                self.baseline_required_year,
-                name="baseline_required_year",
-                minimum=1900,
+        year = _require_int(
+            self.baseline_required_year,
+            name="baseline_required_year",
+            minimum=1900,
+        )
+        if year != DEFAULT_BASELINE_REQUIRED_YEAR:
+            raise ValueError(
+                "baseline_required_year cannot weaken frozen v1 G3 default "
+                f"({DEFAULT_BASELINE_REQUIRED_YEAR})"
             )
-            if year > 9999:
-                raise ValueError("baseline_required_year must be <= 9999")
 
     def to_canonical(self) -> dict[str, CanonicalValue]:
         return {
@@ -324,10 +326,36 @@ class CutoffSliceMetrics:
         }
 
 
-def compute_slice_metrics(trades: Sequence[ClosedTrade]) -> CutoffSliceMetrics:
-    """Compute exact integer-micros summary metrics for a slice of closed trades."""
+def _validate_trades_sequence(
+    trades: Sequence[ClosedTrade],
+    *,
+    window_start_us: int | None = None,
+    window_end_us: int | None = None,
+) -> None:
     if isinstance(trades, (str, bytes)) or not isinstance(trades, Sequence):
         raise TypeError("trades must be a sequence of ClosedTrade")
+    seen_trade_ids: set[str] = set()
+    for trade in trades:
+        if not isinstance(trade, ClosedTrade):
+            raise TypeError("trades must contain ClosedTrade instances")
+        if trade.trade_id in seen_trade_ids:
+            raise ValueError(f"duplicate trade_id: {trade.trade_id!r}")
+        seen_trade_ids.add(trade.trade_id)
+        if window_start_us is not None and trade.entry_ts < window_start_us:
+            raise ValueError(
+                f"trade {trade.trade_id!r} entry_ts ({trade.entry_ts}) is before "
+                f"window_start ({window_start_us})"
+            )
+        if window_end_us is not None and trade.exit_ts > window_end_us:
+            raise ValueError(
+                f"trade {trade.trade_id!r} exit_ts ({trade.exit_ts}) is after "
+                f"window_end ({window_end_us})"
+            )
+
+
+def compute_slice_metrics(trades: Sequence[ClosedTrade]) -> CutoffSliceMetrics:
+    """Compute exact integer-micros summary metrics for a slice of closed trades."""
+    _validate_trades_sequence(trades)
     wins = 0
     losses = 0
     even = 0
@@ -335,8 +363,6 @@ def compute_slice_metrics(trades: Sequence[ClosedTrade]) -> CutoffSliceMetrics:
     gross = 0
     fees = 0
     for trade in trades:
-        if not isinstance(trade, ClosedTrade):
-            raise TypeError("trades must contain ClosedTrade instances")
         if trade.realized_pnl_micros > 0:
             wins += 1
         elif trade.realized_pnl_micros < 0:
@@ -479,8 +505,7 @@ def split_trades_by_cutoff(
     cutoff (including straddling trades that exit after cutoff) are routed to
     ``pre_cutoff_trades`` fail-closed.
     """
-    if isinstance(trades, (str, bytes)) or not isinstance(trades, Sequence):
-        raise TypeError("trades must be a sequence of ClosedTrade")
+    _validate_trades_sequence(trades)
     cutoff_dt = validate_model_cutoff_date(model_cutoff_date, required=True)
     assert cutoff_dt is not None
     cutoff_us = datetime_to_utc_us(cutoff_dt)
@@ -489,8 +514,6 @@ def split_trades_by_cutoff(
     post: list[ClosedTrade] = []
     straddling = 0
     for trade in trades:
-        if not isinstance(trade, ClosedTrade):
-            raise TypeError("trades must contain ClosedTrade instances")
         if trade.entry_ts > cutoff_us:
             post.append(trade)
         else:
@@ -633,9 +656,6 @@ def evaluate_cutoff_guard(
         _require_bool(post_cutoff_edge_positive, name="post_cutoff_edge_positive")
     if isinstance(trades, (str, bytes)) or not isinstance(trades, Sequence):
         raise TypeError("trades must be a sequence of ClosedTrade")
-    for trade in trades:
-        if not isinstance(trade, ClosedTrade):
-            raise TypeError("trades must contain ClosedTrade instances")
 
     if config is None:
         cfg = CutoffGuardConfig()
@@ -651,15 +671,19 @@ def evaluate_cutoff_guard(
     start_dt = utc_us_to_datetime(start_us)
     end_dt = utc_us_to_datetime(end_us)
 
+    _validate_trades_sequence(
+        trades,
+        window_start_us=start_us,
+        window_end_us=end_us,
+    )
+
     cutoff_dt = validate_model_cutoff_date(model_cutoff_date, required=is_llm)
 
     total_trades = len(trades)
     total_span_months = _full_calendar_months(start_dt, end_dt)
     total_span_years = total_span_months // 12
-    includes_required_year = (
-        True
-        if cfg.baseline_required_year is None
-        else _window_covers_calendar_year(start_dt, end_dt, cfg.baseline_required_year)
+    includes_required_year = _window_covers_calendar_year(
+        start_dt, end_dt, cfg.baseline_required_year
     )
 
     regime: CutoffRegime | None = None

@@ -490,8 +490,9 @@ def test_llm_pre_cutoff_kill_only_stress_failure_kills_passing_post_cutoff() -> 
     assert ok_result.verdict == "GO"
 
 
-def test_llm_adversarial_window_spoofing_cannot_count_pre_cutoff_trades() -> None:
-    # Caller claims window_start > cutoff, but sneaks 10 pre-cutoff trades in.
+def test_llm_adversarial_window_spoofing_rejected_fail_closed() -> None:
+    # Caller claims window_start > cutoff, but sneaks pre-cutoff trades with
+    # entry_ts < window_start -> fail-closed ValueError.
     pre_trades = _make_trades(
         10,
         datetime(2024, 11, 1, tzinfo=UTC),
@@ -506,18 +507,87 @@ def test_llm_adversarial_window_spoofing_cannot_count_pre_cutoff_trades() -> Non
         step_hours=48,
         realized_pnl_micros=100_000,
     )
-    result = evaluate_cutoff_guard(
-        is_llm=True,
-        window_start=datetime(2025, 1, 2, tzinfo=UTC),
-        window_end=datetime(2026, 2, 2, tzinfo=UTC),
-        trades=pre_trades + post_trades,
-        model_cutoff_date=_CUTOFF,
+    with pytest.raises(ValueError, match="before window_start"):
+        evaluate_cutoff_guard(
+            is_llm=True,
+            window_start=datetime(2025, 1, 2, tzinfo=UTC),
+            window_end=datetime(2026, 2, 2, tzinfo=UTC),
+            trades=pre_trades + post_trades,
+            model_cutoff_date=_CUTOFF,
+        )
+
+
+def test_cutoff_rejects_duplicate_trade_ids_fail_closed() -> None:
+    start = datetime(2025, 1, 2, tzinfo=UTC)
+    end = datetime(2026, 2, 2, tzinfo=UTC)
+    t0 = _trade("dup-1", start, start + timedelta(hours=4))
+    t1 = _trade(
+        "dup-1",
+        start + timedelta(days=1),
+        start + timedelta(days=1, hours=4),
     )
-    assert result.passed is False
-    assert result.regime == "mixed"
-    assert result.pre_cutoff_trades == 10
-    assert result.post_cutoff_trades == 95
-    assert REASON_INSUFFICIENT_POST_CUTOFF_TRADES in result.reason_codes
+
+    with pytest.raises(ValueError, match="duplicate trade_id"):
+        split_trades_by_cutoff([t0, t1], _CUTOFF)
+
+    # 50 distinct trades repeated twice (100 total) must NOT pass >= 100 trades.
+    fifty = _make_trades(50, start, prefix="orig", step_hours=48)
+    with pytest.raises(ValueError, match="duplicate trade_id"):
+        evaluate_cutoff_guard(
+            is_llm=True,
+            window_start=start,
+            window_end=end,
+            trades=fifty + fifty,
+            model_cutoff_date=_CUTOFF,
+        )
+
+
+def test_cutoff_rejects_trades_outside_window_bounds_fail_closed() -> None:
+    start = datetime(2025, 1, 2, tzinfo=UTC)
+    end = datetime(2026, 1, 2, tzinfo=UTC)
+
+    before_start = _trade(
+        "early",
+        start - timedelta(microseconds=1),
+        start + timedelta(hours=1),
+    )
+    with pytest.raises(ValueError, match="before window_start"):
+        evaluate_cutoff_guard(
+            is_llm=True,
+            window_start=start,
+            window_end=end,
+            trades=[before_start],
+            model_cutoff_date=_CUTOFF,
+        )
+
+    after_end = _trade(
+        "late",
+        end - timedelta(hours=1),
+        end + timedelta(microseconds=1),
+    )
+    with pytest.raises(ValueError, match="after window_end"):
+        evaluate_cutoff_guard(
+            is_llm=True,
+            window_start=start,
+            window_end=end,
+            trades=[after_end],
+            model_cutoff_date=_CUTOFF,
+        )
+
+    # Also enforced for non-LLM baselines
+    with pytest.raises(ValueError, match="after window_end"):
+        evaluate_cutoff_guard(
+            is_llm=False,
+            window_start=datetime(2022, 1, 3, tzinfo=UTC),
+            window_end=datetime(2024, 1, 3, tzinfo=UTC),
+            trades=[
+                _trade(
+                    "late-base",
+                    datetime(2024, 1, 2, tzinfo=UTC),
+                    datetime(2024, 1, 4, tzinfo=UTC),
+                )
+            ],
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -630,16 +700,37 @@ def test_cutoff_guard_config_validation_rejects_bool_and_invalid_bounds() -> Non
         {"baseline_min_trades": True},
         {"baseline_min_years": True},
         {"baseline_required_year": True},
+        {"baseline_required_year": None},
     ):
         with pytest.raises(TypeError):
             CutoffGuardConfig(**kwargs)  # type: ignore[arg-type]
 
+    # Weakening below frozen v1 defaults is rejected fail-closed.
     for kwargs in (
         {"llm_min_post_cutoff_trades": 0},
+        {"llm_min_post_cutoff_trades": 99},
         {"llm_min_post_cutoff_months": 0},
+        {"llm_min_post_cutoff_months": 11},
         {"baseline_min_trades": 0},
+        {"baseline_min_trades": 99},
         {"baseline_min_years": 0},
+        {"baseline_min_years": 1},
         {"baseline_required_year": 1800},
+        {"baseline_required_year": 2023},
     ):
         with pytest.raises(ValueError):
             CutoffGuardConfig(**kwargs)  # type: ignore[arg-type]
+
+    # Tightening above frozen v1 defaults is allowed.
+    tighter = CutoffGuardConfig(
+        llm_min_post_cutoff_trades=150,
+        llm_min_post_cutoff_months=18,
+        baseline_min_trades=200,
+        baseline_min_years=3,
+        baseline_required_year=DEFAULT_BASELINE_REQUIRED_YEAR,
+    )
+    assert tighter.llm_min_post_cutoff_trades == 150
+    assert tighter.llm_min_post_cutoff_months == 18
+    assert tighter.baseline_min_trades == 200
+    assert tighter.baseline_min_years == 3
+    assert tighter.baseline_required_year == 2022
