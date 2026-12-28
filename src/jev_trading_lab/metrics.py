@@ -3,9 +3,10 @@
 Names live in ``docs/metrics_dictionary.yaml``. Money inputs are integer
 micros. These functions do not consult a calendar: pass daily returns that
 are already restricted to exchange trading days. Annualisation uses 252.
-Nothing returned here is fed to ``canonical_hash``. ``brier``,
-``brier_market``, ``log_loss``, ``resolved_markets`` and
-``delta_brier_ci95_high`` are phase 3 and are not implemented here.
+Nothing returned here is fed to ``canonical_hash``. Polymarket calibration
+metrics use finite Decimal probabilities in ``[0, 1]`` and binary outcomes
+in ``{0, 1}``. ``delta_brier_ci95_high`` is the 97.5th percentile of a
+seeded event-clustered bootstrap of ``brier - brier_market``.
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ _CONTEXT: Final = Context(prec=50, rounding=ROUND_HALF_EVEN)
 _EULER: Final = 0.5772156649015329
 _NORM: Final = NormalDist()
 _CI_PROBABILITY: Final = Decimal("0.025")
+_CI_HIGH_PROBABILITY: Final = Decimal("0.975")
+_DEFAULT_PM_BOOTSTRAP_RESAMPLES: Final = 10_000
 _MICROS_PER_USD: Final = 1_000_000
 
 Statistic = Callable[[Sequence[Decimal]], Decimal]
@@ -43,6 +46,11 @@ METRIC_NAMES: frozenset[str] = frozenset(
         "llm_signal_agreement",
         "fill_price_diff",
         "trade_match_rate",
+        "brier",
+        "brier_market",
+        "delta_brier_ci95_high",
+        "log_loss",
+        "resolved_markets",
     }
 )
 
@@ -304,6 +312,106 @@ def money_usd(micros: int) -> float:
     return micros / _MICROS_PER_USD
 
 
+def brier(probabilities: object, outcomes: object) -> Decimal:
+    """Return mean ``(p - outcome)^2`` over resolved markets."""
+    probs, labels = _pm_pairs(probabilities, outcomes)
+    total = sum(
+        ((prob - Decimal(label)) ** 2 for prob, label in zip(probs, labels)),
+        Decimal(0),
+    )
+    return total / Decimal(len(probs))
+
+
+def brier_score(probabilities: object, outcomes: object) -> Decimal:
+    """Alias of :func:`brier`."""
+    return brier(probabilities, outcomes)
+
+
+def brier_market(market_probabilities: object, outcomes: object) -> Decimal:
+    """Return the Brier score of the market mid at forecast time."""
+    return brier(market_probabilities, outcomes)
+
+
+def delta_brier(
+    probabilities: object, market_probabilities: object, outcomes: object
+) -> Decimal:
+    """Return ``brier - brier_market``. Negative means beating the market."""
+    probs, mids, labels = _pm_triples(probabilities, market_probabilities, outcomes)
+    return brier(probs, labels) - brier_market(mids, labels)
+
+
+def brier_skill_score(
+    probabilities: object, market_probabilities: object, outcomes: object
+) -> Decimal:
+    """Return ``1 - brier / brier_market``. Undefined when market Brier is 0."""
+    probs, mids, labels = _pm_triples(probabilities, market_probabilities, outcomes)
+    baseline = brier_market(mids, labels)
+    if baseline == 0:
+        raise ValueError("brier_skill_score is undefined when brier_market is 0")
+    return Decimal(1) - (brier(probs, labels) / baseline)
+
+
+def log_loss(probabilities: object, outcomes: object) -> Decimal:
+    """Return mean binary log loss. Fail closed when a certain forecast misses."""
+    probs, labels = _pm_pairs(probabilities, outcomes)
+    total = Decimal(0)
+    for prob, label in zip(probs, labels):
+        if label == 1:
+            if prob == 0:
+                raise ValueError("log_loss is undefined for a certain miss")
+            total -= _ln(prob)
+        else:
+            if prob == 1:
+                raise ValueError("log_loss is undefined for a certain miss")
+            total -= _ln(Decimal(1) - prob)
+    return total / Decimal(len(probs))
+
+
+def resolved_markets(count: object) -> int:
+    """Return the count of resolved markets with a valid pre-resolution forecast."""
+    if type(count) is not int or count < 0:
+        raise ValueError("resolved_markets must be a non-negative integer")
+    return count
+
+
+def delta_brier_ci95_high(
+    probabilities: object,
+    market_probabilities: object,
+    outcomes: object,
+    event_ids: object,
+    *,
+    resamples: int = _DEFAULT_PM_BOOTSTRAP_RESAMPLES,
+    seed: int = 0,
+) -> Decimal:
+    """97.5th percentile of an event-clustered bootstrap of ``delta_brier``.
+
+    Markets that share an ``event_id`` are resampled together. Draws use
+    ``random.Random(seed).randrange``. Default resample count is 10_000.
+    """
+    probs, mids, labels = _pm_triples(probabilities, market_probabilities, outcomes)
+    events = _event_ids(event_ids, expected=len(probs))
+    if type(resamples) is not int or resamples < 1:
+        raise ValueError("resamples must be a positive integer")
+    if type(seed) is not int:
+        raise ValueError("seed must be an integer")
+    clusters = _event_clusters(events)
+    generator = random.Random(seed)
+    samples: list[Decimal] = []
+    cluster_count = len(clusters)
+    for _ in range(resamples):
+        indexes: list[int] = []
+        for _draw in range(cluster_count):
+            indexes.extend(clusters[generator.randrange(cluster_count)])
+        samples.append(
+            delta_brier(
+                tuple(probs[index] for index in indexes),
+                tuple(mids[index] for index in indexes),
+                tuple(labels[index] for index in indexes),
+            )
+        )
+    return _percentile(samples, _CI_HIGH_PROBABILITY)
+
+
 def _equity_point(value: object, *, name: str, allow_zero: bool = False) -> Decimal:
     number = _integer(value, name=name)
     if number < 0 or (number == 0 and not allow_zero):
@@ -386,3 +494,89 @@ def _percentile(samples: Sequence[Decimal], probability: Decimal) -> Decimal:
     lower = int(position)
     upper = min(lower + 1, len(ordered) - 1)
     return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
+
+
+def _pm_sequence(values: object, *, name: str) -> tuple[object, ...]:
+    if (
+        isinstance(values, (str, bytes))
+        or not isinstance(values, Sequence)
+        or len(values) == 0
+    ):
+        raise ValueError(f"{name} must be a non-empty sequence")
+    return tuple(values)
+
+
+def _probability(value: object, *, name: str) -> Decimal:
+    if type(value) is bool:
+        raise ValueError(f"{name} must not be a bool")
+    if type(value) is int:
+        if value not in (0, 1):
+            raise ValueError(f"{name} must be in [0, 1]")
+        return Decimal(value)
+    if type(value) is not Decimal or not value.is_finite():
+        raise ValueError(f"{name} must be a finite Decimal in [0, 1]")
+    if value < 0 or value > 1:
+        raise ValueError(f"{name} must be in [0, 1]")
+    return value
+
+
+def _outcome(value: object) -> int:
+    if type(value) is not int or value not in (0, 1):
+        raise ValueError("outcomes must be binary integers in {0, 1}")
+    return value
+
+
+def _pm_pairs(
+    probabilities: object, outcomes: object
+) -> tuple[tuple[Decimal, ...], tuple[int, ...]]:
+    probs = tuple(
+        _probability(item, name="probability")
+        for item in _pm_sequence(probabilities, name="probabilities")
+    )
+    labels = tuple(_outcome(item) for item in _pm_sequence(outcomes, name="outcomes"))
+    if len(probs) != len(labels):
+        raise ValueError("probabilities and outcomes must have the same length")
+    return probs, labels
+
+
+def _pm_triples(
+    probabilities: object, market_probabilities: object, outcomes: object
+) -> tuple[tuple[Decimal, ...], tuple[Decimal, ...], tuple[int, ...]]:
+    probs, labels = _pm_pairs(probabilities, outcomes)
+    mids = tuple(
+        _probability(item, name="market probability")
+        for item in _pm_sequence(market_probabilities, name="market probabilities")
+    )
+    if len(mids) != len(probs):
+        raise ValueError(
+            "probabilities, market probabilities and outcomes must have the same length"
+        )
+    return probs, mids, labels
+
+
+def _event_ids(values: object, *, expected: int) -> tuple[str, ...]:
+    events = _pm_sequence(values, name="event_ids")
+    if len(events) != expected:
+        raise ValueError("event_ids must have the same length as the scored markets")
+    parsed: list[str] = []
+    for item in events:
+        if type(item) is not str or item == "":
+            raise ValueError("event_ids must be non-empty strings")
+        parsed.append(item)
+    return tuple(parsed)
+
+
+def _event_clusters(event_ids: Sequence[str]) -> tuple[tuple[int, ...], ...]:
+    order: list[str] = []
+    grouped: dict[str, list[int]] = {}
+    for index, event_id in enumerate(event_ids):
+        if event_id not in grouped:
+            grouped[event_id] = []
+            order.append(event_id)
+        grouped[event_id].append(index)
+    return tuple(tuple(grouped[event_id]) for event_id in order)
+
+
+def _ln(value: Decimal) -> Decimal:
+    with localcontext(_CONTEXT) as ctx:
+        return ctx.ln(value)
