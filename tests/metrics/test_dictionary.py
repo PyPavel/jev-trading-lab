@@ -15,14 +15,13 @@ from jev_trading_lab.exporter import (
 
 _YAML = Path(__file__).parents[2] / "docs" / "metrics_dictionary.yaml"
 _NAMES = set(re.findall(r"\{name:\s*([a-z0-9_]+)", _YAML.read_text()))
-_HELPERS = frozenset({"block_bootstrap", "money_usd"})
-_PHASE_3 = frozenset(
+_HELPERS = frozenset(
     {
-        "brier",
-        "brier_market",
-        "log_loss",
-        "resolved_markets",
-        "delta_brier_ci95_high",
+        "block_bootstrap",
+        "money_usd",
+        "brier_score",
+        "brier_skill_score",
+        "delta_brier",
     }
 )
 
@@ -37,9 +36,15 @@ def test_dictionary_contains_every_exported_metric_name() -> None:
     }
     assert metrics.METRIC_NAMES <= _NAMES
     assert exported - _HELPERS == metrics.METRIC_NAMES
-    assert _PHASE_3 <= _NAMES
-    for name in _PHASE_3:
-        assert name not in exported
+    for name in (
+        "brier",
+        "brier_market",
+        "log_loss",
+        "resolved_markets",
+        "delta_brier_ci95_high",
+    ):
+        assert name in metrics.METRIC_NAMES
+        assert name in exported
 
 
 def test_quote_rejection_reasons_and_metric_align_with_dictionary() -> None:
