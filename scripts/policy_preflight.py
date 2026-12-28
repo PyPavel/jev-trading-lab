@@ -184,7 +184,7 @@ EXPECTED_SOURCE_HASHES = {
         "c59946e5c5fca7198a57fb1dcd60c40effd3a77dcaf30c0a0a3afabd8c628872"
     ),
     "src/jev_trading_lab/polymarket/forward_log.py": (
-        "84c8cd14f259f10210a7ed916f1688c47bb8e6b1c8089b1d498746eb0778bfea"
+        "b38100e739622355f20cd4d314b318043d4a439ce5c5ad9731910cd5a7a922ca"
     ),
     "src/jev_trading_lab/risk/__init__.py": (
         "60061a26f68e573cae9e6a182c9582ca4e6db63fabdbaeacd48cd56077cfd2fe"

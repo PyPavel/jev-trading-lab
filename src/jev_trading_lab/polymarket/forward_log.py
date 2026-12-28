@@ -5,6 +5,7 @@ Forecast rows are never rewritten. Resolutions append as separate events
 tampered line, a symlink, or a non-canonical record. Q8 scoring keeps the
 last forecast with ``recorded_ts <= close_time - 24h`` and excludes
 short-duration, one-sided, and pre-cutoff markets from G7.
+A market is pre-cutoff when ``open_time <= model_cutoff_date``.
 """
 
 from __future__ import annotations
@@ -34,6 +35,8 @@ from jev_trading_lab.metrics import (
 )
 
 _G7_N_MIN: Final = 200
+_G7_EVENTS_MIN: Final = 30
+_G7_RESAMPLES_MIN: Final = 10_000
 _G7_HORIZON_US: Final = 24 * 60 * 60 * 1_000_000
 _FORECAST_KIND: Final = "forecast"
 _RESOLUTION_KIND: Final = "resolution"
@@ -67,6 +70,14 @@ class ForwardLogSecurityError(OSError):
 
 class ForwardLogCorruptionError(ValueError):
     """Raised fail-closed when a forward log fails hash-chain verification."""
+
+
+@dataclass(slots=True)
+class _MarketState:
+    event_id: str
+    open_time_us: int
+    close_time_us: int
+    resolved: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,12 +121,14 @@ class ForwardLogWriter:
         _ensure_safe_parent(log_path)
         next_seq = 0
         prev_hash = ""
+        markets: dict[str, _MarketState] = {}
         if log_path.exists() or log_path.is_symlink():
             meta = _lstat_regular(log_path)
             if meta.st_size > 0:
                 existing = verify_log(log_path)
                 next_seq = len(existing)
                 prev_hash = str(existing[-1]["entry_hash"])
+                markets = _market_index(existing)
         flags = (
             os.O_WRONLY
             | os.O_APPEND
@@ -139,6 +152,7 @@ class ForwardLogWriter:
         self._fd: int | None = fd
         self._next_seq = next_seq
         self._prev_hash = prev_hash
+        self._markets = markets
 
     @property
     def path(self) -> Path:
@@ -170,19 +184,31 @@ class ForwardLogWriter:
             raise ValueError("close_time must not precede open_time")
         if type(one_sided) is not bool:
             raise ValueError("one_sided must be a bool")
+        market_id = _nonempty_str(market_id, name="market_id")
+        event_id = _nonempty_str(event_id, name="event_id")
+        state = self._markets.get(market_id)
+        if state is not None:
+            if state.resolved:
+                raise ValueError("cannot append forecast for a resolved market")
+            _require_same_metadata(
+                state,
+                event_id=event_id,
+                open_time_us=open_us,
+                close_time_us=close_us,
+            )
         not_scored = False
         if model_cutoff_date is not None:
             cutoff = validate_model_cutoff_date(model_cutoff_date, required=True)
             if cutoff is None:
                 raise ValueError("model_cutoff_date is required")
             cutoff_us = datetime_to_utc_us(cutoff)
-            if close_us < cutoff_us:
+            if open_us <= cutoff_us:
                 not_scored = True
         record = {
             "kind": _FORECAST_KIND,
             "entry_seq": self._next_seq,
-            "market_id": _nonempty_str(market_id, name="market_id"),
-            "event_id": _nonempty_str(event_id, name="event_id"),
+            "market_id": market_id,
+            "event_id": event_id,
             "recorded_ts_us": recorded_us,
             "open_time_us": open_us,
             "close_time_us": close_us,
@@ -194,7 +220,14 @@ class ForwardLogWriter:
             "not_scored": not_scored,
             "prev_hash": self._prev_hash,
         }
-        return self._append(record)
+        stored = self._append(record)
+        if state is None:
+            self._markets[market_id] = _MarketState(
+                event_id=event_id,
+                open_time_us=open_us,
+                close_time_us=close_us,
+            )
+        return stored
 
     def append_resolution(
         self,
@@ -205,15 +238,26 @@ class ForwardLogWriter:
     ) -> dict[str, object]:
         if type(outcome) is not int or outcome not in (0, 1):
             raise ValueError("outcome must be a binary integer in {0, 1}")
+        market_id = _nonempty_str(market_id, name="market_id")
+        resolved_us = _aware_utc_us(resolved_ts, name="resolved_ts")
+        state = self._markets.get(market_id)
+        if state is None:
+            raise ValueError("resolution requires a prior forecast")
+        if state.resolved:
+            raise ValueError("duplicate resolution is forbidden")
+        if resolved_us < state.close_time_us:
+            raise ValueError("resolved_ts must not precede close_time")
         record = {
             "kind": _RESOLUTION_KIND,
             "entry_seq": self._next_seq,
-            "market_id": _nonempty_str(market_id, name="market_id"),
-            "resolved_ts_us": _aware_utc_us(resolved_ts, name="resolved_ts"),
+            "market_id": market_id,
+            "resolved_ts_us": resolved_us,
             "outcome": outcome,
             "prev_hash": self._prev_hash,
         }
-        return self._append(record)
+        stored = self._append(record)
+        state.resolved = True
+        return stored
 
     def _append(self, record: dict[str, object]) -> dict[str, object]:
         if self._fd is None:
@@ -300,6 +344,7 @@ def verify_log(path: str | os.PathLike[str]) -> tuple[dict[str, object], ...]:
             records.append(record)
             expected_seq += 1
             expected_prev = str(record["entry_hash"])
+    _market_index(records)
     return tuple(records)
 
 
@@ -314,8 +359,15 @@ def evaluate_g7(
     resamples: int = 10_000,
     seed: int = 0,
     model_cutoff_date: date | datetime | str | None = None,
+    is_llm: bool = True,
 ) -> G7Result:
     """Score eligible resolved markets and apply frozen METRICS.md v1 G7 gates."""
+    if type(is_llm) is not bool:
+        raise ValueError("is_llm must be a bool")
+    if type(resamples) is not int or resamples < _G7_RESAMPLES_MIN:
+        raise ValueError("resamples must be an integer >= 10000")
+    if is_llm and model_cutoff_date is None:
+        raise ValueError("model_cutoff_date is required")
     records = verify_log(path)
     cutoff_us: int | None = None
     if model_cutoff_date is not None:
@@ -331,6 +383,8 @@ def evaluate_g7(
         if record["kind"] == _FORECAST_KIND:
             forecasts.setdefault(market_id, []).append(record)
         else:
+            if market_id in resolutions:
+                raise ForwardLogCorruptionError("duplicate resolution is forbidden")
             resolutions[market_id] = record
 
     scored: list[dict[str, object]] = []
@@ -350,16 +404,13 @@ def evaluate_g7(
         open_us = _record_int(latest_meta, "open_time_us")
         close_us = _record_int(latest_meta, "close_time_us")
         not_scored = any(bool(row["not_scored"]) for row in rows)
-        if cutoff_us is not None and close_us < cutoff_us:
+        if cutoff_us is not None and open_us <= cutoff_us:
             not_scored = True
         if not_scored:
             excluded_not_scored += 1
             continue
         if close_us - open_us < _G7_HORIZON_US:
             excluded_short += 1
-            continue
-        if any(bool(row["one_sided"]) for row in rows):
-            excluded_one_sided += 1
             continue
         eligible = [
             row
@@ -376,6 +427,9 @@ def evaluate_g7(
                 _record_int(row, "entry_seq"),
             ),
         )
+        if bool(chosen["one_sided"]):
+            excluded_one_sided += 1
+            continue
         scored.append(
             {
                 "market_id": market_id,
@@ -422,7 +476,8 @@ def evaluate_g7(
         seed=seed,
     )
     n_resolved = resolved_markets(scored_count)
-    passed = n_resolved >= _G7_N_MIN and ci_high < 0
+    unique_events = len(set(events))
+    passed = n_resolved >= _G7_N_MIN and unique_events >= _G7_EVENTS_MIN and ci_high < 0
     return G7Result(
         brier=score,
         brier_market=market_score,
@@ -461,6 +516,10 @@ def _validated_record(
         raise ForwardLogCorruptionError(
             f"forward log line {line_number} hash fields must be strings"
         )
+    if type(record["market_id"]) is not str or record["market_id"] == "":
+        raise ForwardLogCorruptionError(
+            f"forward log line {line_number} market_id must be a non-empty string"
+        )
     if kind == _FORECAST_KIND:
         if (
             type(record["one_sided"]) is not bool
@@ -469,12 +528,25 @@ def _validated_record(
             raise ForwardLogCorruptionError(
                 f"forward log line {line_number} flags must be bools"
             )
+        if type(record["event_id"]) is not str or record["event_id"] == "":
+            raise ForwardLogCorruptionError(
+                f"forward log line {line_number} event_id must be a non-empty string"
+            )
+        for name in ("recorded_ts_us", "open_time_us", "close_time_us"):
+            if type(record[name]) is not int:
+                raise ForwardLogCorruptionError(
+                    f"forward log line {line_number} {name} must be an integer"
+                )
         _probability_text(record["probability"], name="probability")
         _probability_text(record["market_probability"], name="market_probability")
     else:
         if type(record["outcome"]) is not int or record["outcome"] not in (0, 1):
             raise ForwardLogCorruptionError(
                 f"forward log line {line_number} outcome must be 0 or 1"
+            )
+        if type(record["resolved_ts_us"]) is not int:
+            raise ForwardLogCorruptionError(
+                f"forward log line {line_number} resolved_ts_us must be an integer"
             )
     return record
 
@@ -509,6 +581,64 @@ def _aware_utc_us(value: object, *, name: str) -> int:
         return datetime_to_utc_us(value)
     except (TypeError, ValueError) as error:
         raise ValueError(f"{name} must be UTC-aware") from error
+
+
+def _require_same_metadata(
+    state: _MarketState,
+    *,
+    event_id: str,
+    open_time_us: int,
+    close_time_us: int,
+) -> None:
+    if (
+        state.event_id != event_id
+        or state.open_time_us != open_time_us
+        or state.close_time_us != close_time_us
+    ):
+        raise ValueError("market metadata diverges")
+
+
+def _market_index(
+    records: list[dict[str, object]] | tuple[dict[str, object], ...],
+) -> dict[str, _MarketState]:
+    markets: dict[str, _MarketState] = {}
+    for record in records:
+        market_id = str(record["market_id"])
+        if record["kind"] == _FORECAST_KIND:
+            event_id = str(record["event_id"])
+            open_us = _record_int(record, "open_time_us")
+            close_us = _record_int(record, "close_time_us")
+            state = markets.get(market_id)
+            if state is None:
+                markets[market_id] = _MarketState(
+                    event_id=event_id,
+                    open_time_us=open_us,
+                    close_time_us=close_us,
+                )
+                continue
+            if state.resolved:
+                raise ForwardLogCorruptionError(
+                    "forecast after resolution is forbidden"
+                )
+            try:
+                _require_same_metadata(
+                    state,
+                    event_id=event_id,
+                    open_time_us=open_us,
+                    close_time_us=close_us,
+                )
+            except ValueError as error:
+                raise ForwardLogCorruptionError(str(error)) from error
+            continue
+        state = markets.get(market_id)
+        if state is None:
+            raise ForwardLogCorruptionError("resolution requires a prior forecast")
+        if state.resolved:
+            raise ForwardLogCorruptionError("duplicate resolution is forbidden")
+        if _record_int(record, "resolved_ts_us") < state.close_time_us:
+            raise ForwardLogCorruptionError("resolved_ts must not precede close_time")
+        state.resolved = True
+    return markets
 
 
 def _record_int(record: Mapping[str, object], name: str) -> int:

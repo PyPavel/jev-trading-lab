@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from jev_trading_lab.core.ids import canonical_json_bytes
 from jev_trading_lab.metrics import (
     brier,
     brier_market,
@@ -18,6 +19,7 @@ from jev_trading_lab.metrics import (
 )
 from jev_trading_lab.polymarket.forward_log import (
     ForwardLogWriter,
+    entry_hash,
     evaluate_g7,
     replay_log,
     verify_log,
@@ -95,7 +97,7 @@ def test_q8_exact_cutoff_and_one_microsecond_boundaries(tmp_path: Path) -> None:
 
     verify_log(path)
     assert exact["recorded_ts_us"] == before["recorded_ts_us"] + 1
-    result = evaluate_g7(path, resamples=20, seed=1)
+    result = evaluate_g7(path, resamples=10_000, seed=1, is_llm=False)
     scored_ids = {row["market_id"] for row in result.scored}
     assert scored_ids == {"m-exact", "m-before"}
     assert "m-after" not in scored_ids
@@ -129,7 +131,7 @@ def test_last_valid_forecast_before_cutoff_is_selected(tmp_path: Path) -> None:
         )
         _resolve(writer, market_id="m1", outcome=1)
 
-    result = evaluate_g7(path, resamples=10, seed=0)
+    result = evaluate_g7(path, resamples=10_000, seed=0, is_llm=False)
     assert len(result.scored) == 1
     assert result.scored[0]["probability"] == Decimal("0.9")
     assert result.scored[0]["entry_hash"] == last_valid["entry_hash"]
@@ -169,7 +171,7 @@ def test_short_duration_and_one_sided_are_excluded_from_g7(tmp_path: Path) -> No
         )
         _resolve(writer, market_id="onesided", outcome=1)
 
-    result = evaluate_g7(path, resamples=10, seed=0)
+    result = evaluate_g7(path, resamples=10_000, seed=0, is_llm=False)
     assert result.coverage["scored_markets"] == 1
     assert result.coverage["excluded_short_duration"] == 1
     assert result.coverage["excluded_one_sided"] == 1
@@ -250,7 +252,9 @@ def test_pre_cutoff_market_is_stored_as_not_scored(tmp_path: Path) -> None:
         )
 
     assert stored["not_scored"] is True
-    result = evaluate_g7(path, resamples=10, seed=0, model_cutoff_date=cutoff)
+    result = evaluate_g7(
+        path, resamples=10_000, seed=0, model_cutoff_date=cutoff, is_llm=True
+    )
     assert result.coverage["excluded_not_scored"] == 1
     assert result.coverage["scored_markets"] == 1
     assert result.scored[0]["market_id"] == "post"
@@ -344,17 +348,17 @@ def test_g7_golden_six_market_three_event_fixture(tmp_path: Path) -> None:
     mids = tuple(row[3] for row in rows)
     outcomes = tuple(row[4] for row in rows)
     events = tuple(row[1] for row in rows)
-    result = evaluate_g7(path, resamples=20, seed=7)
+    result = evaluate_g7(path, resamples=10_000, seed=7, is_llm=False)
     assert result.brier == brier(probabilities, outcomes)
     assert result.brier_market == brier_market(mids, outcomes)
     assert result.delta_brier == delta_brier(probabilities, mids, outcomes)
     assert result.delta_brier_ci95_high == delta_brier_ci95_high(
-        probabilities, mids, outcomes, events, resamples=20, seed=7
+        probabilities, mids, outcomes, events, resamples=10_000, seed=7
     )
     assert result.log_loss == log_loss(probabilities, outcomes)
     assert result.resolved_markets == 6
     assert result.g7_passed is False
-    again = evaluate_g7(path, resamples=20, seed=7)
+    again = evaluate_g7(path, resamples=10_000, seed=7, is_llm=False)
     assert again.delta_brier_ci95_high == result.delta_brier_ci95_high
 
 
@@ -376,7 +380,7 @@ def test_g7_passes_only_with_n_min_and_negative_ci(tmp_path: Path) -> None:
             )
             _resolve(writer, market_id=market_id, outcome=outcome)
 
-    result = evaluate_g7(path, resamples=200, seed=0)
+    result = evaluate_g7(path, resamples=10_000, seed=0, is_llm=False)
     assert result.resolved_markets == 200
     assert result.delta_brier_ci95_high < 0
     assert result.g7_passed is True
@@ -395,7 +399,272 @@ def test_g7_passes_only_with_n_min_and_negative_ci(tmp_path: Path) -> None:
                 market_probability=Decimal("0.9") if outcome == 1 else Decimal("0.1"),
             )
             _resolve(writer, market_id=market_id, outcome=outcome)
-    failed = evaluate_g7(weak, resamples=200, seed=0)
+    failed = evaluate_g7(weak, resamples=10_000, seed=0, is_llm=False)
     assert failed.resolved_markets == 200
     assert failed.delta_brier_ci95_high >= 0
     assert failed.g7_passed is False
+
+
+def _append_hashed(path: Path, record: dict[str, object]) -> None:
+    stored = dict(record)
+    stored["entry_hash"] = entry_hash(stored)
+    with path.open("ab") as handle:
+        handle.write(canonical_json_bytes(stored) + b"\n")
+
+
+def test_open_time_at_or_before_cutoff_is_not_scored(tmp_path: Path) -> None:
+    path = tmp_path / "forward.jsonl"
+    cutoff = datetime(2026, 1, 5, 0, 0, tzinfo=UTC)
+    with ForwardLogWriter(path) as writer:
+        stored = _forecast(
+            writer,
+            market_id="straddle",
+            event_id="e-straddle",
+            recorded_ts=datetime(2026, 1, 6, 0, 0, tzinfo=UTC),
+            open_time=cutoff,
+            close_time=datetime(2026, 1, 20, 0, 0, tzinfo=UTC),
+            model_cutoff_date=cutoff,
+        )
+        writer.append_resolution(
+            market_id="straddle",
+            resolved_ts=datetime(2026, 1, 20, 1, 0, tzinfo=UTC),
+            outcome=1,
+        )
+        _forecast(
+            writer,
+            market_id="after",
+            event_id="e-after",
+            recorded_ts=datetime(2026, 1, 10, 0, 0, tzinfo=UTC),
+            open_time=datetime(2026, 1, 6, 0, 0, tzinfo=UTC),
+            close_time=datetime(2026, 1, 20, 0, 0, tzinfo=UTC),
+            model_cutoff_date=cutoff,
+        )
+        writer.append_resolution(
+            market_id="after",
+            resolved_ts=datetime(2026, 1, 20, 1, 0, tzinfo=UTC),
+            outcome=0,
+        )
+
+    assert stored["not_scored"] is True
+    result = evaluate_g7(
+        path, resamples=10_000, seed=0, model_cutoff_date=cutoff, is_llm=True
+    )
+    assert result.coverage["excluded_not_scored"] == 1
+    assert result.scored[0]["market_id"] == "after"
+
+
+def test_forecast_after_resolution_is_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "forward.jsonl"
+    with ForwardLogWriter(path) as writer:
+        first = _forecast(
+            writer,
+            market_id="m1",
+            event_id="e1",
+            recorded_ts=_CUTOFF_ELIGIBLE,
+        )
+        resolution = _resolve(writer, market_id="m1", outcome=1)
+        with pytest.raises(ValueError, match="resolved"):
+            _forecast(
+                writer,
+                market_id="m1",
+                event_id="e1",
+                recorded_ts=_CUTOFF_ELIGIBLE + timedelta(hours=1),
+            )
+        assert writer.entry_count == 2
+
+    _append_hashed(
+        path,
+        {
+            "kind": "forecast",
+            "entry_seq": 2,
+            "market_id": "m1",
+            "event_id": "e1",
+            "recorded_ts_us": first["recorded_ts_us"],
+            "open_time_us": first["open_time_us"],
+            "close_time_us": first["close_time_us"],
+            "probability": "0.7",
+            "market_probability": "0.5",
+            "one_sided": False,
+            "not_scored": False,
+            "prev_hash": resolution["entry_hash"],
+        },
+    )
+    with pytest.raises(ValueError, match="forecast|resolution|resolved"):
+        verify_log(path)
+    with pytest.raises(ValueError, match="forecast|resolution|resolved"):
+        evaluate_g7(path, is_llm=False)
+
+
+def test_resolution_before_close_is_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "forward.jsonl"
+    with ForwardLogWriter(path) as writer:
+        forecast = _forecast(
+            writer,
+            market_id="m1",
+            event_id="e1",
+            recorded_ts=_CUTOFF_ELIGIBLE,
+        )
+        with pytest.raises(ValueError, match="close_time"):
+            writer.append_resolution(
+                market_id="m1",
+                resolved_ts=_CLOSE - timedelta(microseconds=1),
+                outcome=1,
+            )
+        assert writer.entry_count == 1
+
+    _append_hashed(
+        path,
+        {
+            "kind": "resolution",
+            "entry_seq": 1,
+            "market_id": "m1",
+            "resolved_ts_us": forecast["close_time_us"] - 1,
+            "outcome": 1,
+            "prev_hash": forecast["entry_hash"],
+        },
+    )
+    with pytest.raises(ValueError, match="close_time|resolved"):
+        verify_log(path)
+
+
+def test_duplicate_or_conflicting_resolution_is_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "forward.jsonl"
+    with ForwardLogWriter(path) as writer:
+        _forecast(
+            writer,
+            market_id="m1",
+            event_id="e1",
+            recorded_ts=_CUTOFF_ELIGIBLE,
+        )
+        first = _resolve(writer, market_id="m1", outcome=1)
+        with pytest.raises(ValueError, match="resolution"):
+            _resolve(writer, market_id="m1", outcome=1)
+        with pytest.raises(ValueError, match="resolution"):
+            _resolve(writer, market_id="m1", outcome=0)
+        assert writer.entry_count == 2
+
+    _append_hashed(
+        path,
+        {
+            "kind": "resolution",
+            "entry_seq": 2,
+            "market_id": "m1",
+            "resolved_ts_us": first["resolved_ts_us"],
+            "outcome": 0,
+            "prev_hash": first["entry_hash"],
+        },
+    )
+    with pytest.raises(ValueError, match="resolution"):
+        verify_log(path)
+
+
+def test_divergent_market_metadata_is_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "forward.jsonl"
+    with ForwardLogWriter(path) as writer:
+        first = _forecast(
+            writer,
+            market_id="m1",
+            event_id="e1",
+            recorded_ts=_CUTOFF_ELIGIBLE,
+        )
+        with pytest.raises(ValueError, match="close_time|event_id|open_time|metadata"):
+            _forecast(
+                writer,
+                market_id="m1",
+                event_id="e1",
+                recorded_ts=_CUTOFF_ELIGIBLE,
+                close_time=_CLOSE + timedelta(days=2),
+            )
+        with pytest.raises(ValueError, match="close_time|event_id|open_time|metadata"):
+            _forecast(
+                writer,
+                market_id="m1",
+                event_id="e-other",
+                recorded_ts=_CUTOFF_ELIGIBLE,
+            )
+        assert writer.entry_count == 1
+
+    _append_hashed(
+        path,
+        {
+            "kind": "forecast",
+            "entry_seq": 1,
+            "market_id": "m1",
+            "event_id": "e1",
+            "recorded_ts_us": first["recorded_ts_us"],
+            "open_time_us": first["open_time_us"],
+            "close_time_us": first["close_time_us"] + 1,
+            "probability": "0.7",
+            "market_probability": "0.5",
+            "one_sided": False,
+            "not_scored": False,
+            "prev_hash": first["entry_hash"],
+        },
+    )
+    with pytest.raises(ValueError, match="close_time|metadata"):
+        verify_log(path)
+
+
+def test_one_sided_uses_the_selected_q8_forecast(tmp_path: Path) -> None:
+    path = tmp_path / "forward.jsonl"
+    with ForwardLogWriter(path) as writer:
+        _forecast(
+            writer,
+            market_id="m1",
+            event_id="e1",
+            recorded_ts=_CUTOFF_ELIGIBLE - timedelta(hours=2),
+            one_sided=True,
+        )
+        selected = _forecast(
+            writer,
+            market_id="m1",
+            event_id="e1",
+            recorded_ts=_CUTOFF_ELIGIBLE,
+            one_sided=False,
+            probability=Decimal("0.8"),
+        )
+        _resolve(writer, market_id="m1", outcome=1)
+
+    result = evaluate_g7(path, resamples=10_000, seed=0, is_llm=False)
+    assert result.coverage["excluded_one_sided"] == 0
+    assert result.scored[0]["entry_hash"] == selected["entry_hash"]
+
+
+def test_g7_requires_event_floor_and_resample_floor(tmp_path: Path) -> None:
+    path = tmp_path / "forward.jsonl"
+    with ForwardLogWriter(path) as writer:
+        for index in range(200):
+            outcome = index % 2
+            _forecast(
+                writer,
+                market_id=f"m{index}",
+                event_id=f"e{index % 29}",
+                recorded_ts=_CUTOFF_ELIGIBLE,
+                probability=Decimal("0.9") if outcome == 1 else Decimal("0.1"),
+                market_probability=Decimal("0.5"),
+            )
+            _resolve(writer, market_id=f"m{index}", outcome=outcome)
+
+    with pytest.raises(ValueError, match="resamples"):
+        evaluate_g7(path, resamples=9_999, seed=0, is_llm=False)
+    result = evaluate_g7(path, resamples=10_000, seed=0, is_llm=False)
+    assert result.resolved_markets == 200
+    assert result.delta_brier_ci95_high < 0
+    assert result.g7_passed is False
+
+
+def test_evaluate_g7_requires_cutoff_unless_not_llm(tmp_path: Path) -> None:
+    path = tmp_path / "forward.jsonl"
+    with ForwardLogWriter(path) as writer:
+        _forecast(
+            writer,
+            market_id="m1",
+            event_id="e1",
+            recorded_ts=_CUTOFF_ELIGIBLE,
+        )
+        _resolve(writer, market_id="m1", outcome=1)
+
+    with pytest.raises(ValueError, match="model_cutoff_date"):
+        evaluate_g7(path, resamples=10_000, seed=0)
+    result = evaluate_g7(path, resamples=10_000, seed=0, is_llm=False)
+    assert result.resolved_markets == 1
