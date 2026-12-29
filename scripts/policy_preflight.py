@@ -62,10 +62,10 @@ EXPECTED_SOURCE_HASHES = {
         "63ac2370e453ee66f9f0fa17ad546c7b70f7fb5a0cfed133a32d7955bdfa0ff0"
     ),
     "src/jev_trading_lab/broker/alpaca_paper.py": (
-        "bd8737e474e797c87451ca141139391f572d3c93fdc3ae41c45a247d8b531c66"
+        "9f1018d41c495a6b1c7ef343bf5c1a25443c6c3c24a046830cdb9b24eb81cd36"
     ),
     "src/jev_trading_lab/broker/http.py": (
-        "dc27a3623fd702c742784342bb93ea9b15bf080a0dc8084e67acead3fd2f9e5b"
+        "3e4e2dfb78d03df8205db08ddbef96d7217b61b16fb9b154ac85fa652bf2ab36"
     ),
     "src/jev_trading_lab/core/ids.py": (
         "0e73742a406e112f269e7b8d5fd205c448eb4fbf49541cab3c669bf7b4dc0dd4"

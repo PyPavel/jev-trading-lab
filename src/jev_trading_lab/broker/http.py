@@ -175,6 +175,7 @@ class SecureHttpTransport:
         if parsed.query:
             target = f"{path}?{parsed.query}"
         connection = self._open_connection()
+        header_rejected = False
         try:
             try:
                 connection.request(
@@ -184,7 +185,9 @@ class SecureHttpTransport:
                     headers=dict(request.headers),
                 )
             except ValueError:
-                raise BrokerHttpError("broker HTTPS request failed") from None
+                header_rejected = True
+            if header_rejected:
+                raise BrokerHttpError("broker HTTPS request failed")
             response = connection.getresponse()
             status = int(response.status)
             if 300 <= status < 400:

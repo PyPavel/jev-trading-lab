@@ -105,7 +105,9 @@ def test_timeout_lookup_miss_does_not_blindly_resend() -> None:
     )
     with pytest.raises(BrokerOrderAbsentError, match="absent"):
         adapter.submit_order(_request("missing-1"))
-    assert transport.methods == ["POST", "GET"]
+    assert transport.methods[0] == "POST"
+    assert transport.methods.count("POST") == 1
+    assert transport.methods.count("GET") == 4
 
 
 def _accept_then_fail(fake: FakeAlpaca, failure: object) -> object:
@@ -362,6 +364,119 @@ def test_cancel_order_rejects_path_injection(broker_order_id: str) -> None:
     with pytest.raises(ValueError, match="broker_order_id"):
         adapter.cancel_order(broker_order_id)
     assert transport.calls == []
+
+
+def _order_payload(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "id": "ord-match",
+        "client_order_id": "cid-1",
+        "symbol": "AAPL",
+        "side": "buy",
+        "status": "accepted",
+        "qty": "1.5",
+        "filled_qty": "0",
+        "filled_avg_price": None,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_lookup_retries_404_then_returns_order() -> None:
+    sleeps: list[float] = []
+    transport = ScriptedTransport(
+        [
+            TimeoutError("timeout"),
+            json_response(404, {"message": "order not found"}),
+            json_response(404, {"message": "order not found"}),
+            json_response(200, _order_payload()),
+        ]
+    )
+    adapter = AlpacaPaperAdapter(
+        transport=transport,
+        credentials=TEST_CREDENTIALS,
+        sleep_fn=sleeps.append,
+    )
+    order = adapter.submit_order(_request())
+    assert order.client_order_id == "cid-1"
+    assert [call.method for call in transport.calls] == ["POST", "GET", "GET", "GET"]
+    assert sleeps == [0.5, 1.0]
+
+
+def test_lookup_all_404_declares_absent_after_bounded_retries() -> None:
+    sleeps: list[float] = []
+    transport = ScriptedTransport(
+        [
+            TimeoutError("timeout"),
+            json_response(404, {"message": "order not found"}),
+            json_response(404, {"message": "order not found"}),
+            json_response(404, {"message": "order not found"}),
+            json_response(404, {"message": "order not found"}),
+        ]
+    )
+    adapter = AlpacaPaperAdapter(
+        transport=transport,
+        credentials=TEST_CREDENTIALS,
+        sleep_fn=sleeps.append,
+    )
+    with pytest.raises(BrokerOrderAbsentError, match="absent"):
+        adapter.submit_order(_request())
+    assert [call.method for call in transport.calls] == [
+        "POST",
+        "GET",
+        "GET",
+        "GET",
+        "GET",
+    ]
+    assert sleeps == [0.5, 1.0, 1.0]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    (
+        {"client_order_id": "zzz"},
+        {"symbol": "MSFT"},
+        {"side": "sell"},
+        {"qty": "2"},
+    ),
+)
+def test_post_response_must_match_request(overrides: dict[str, object]) -> None:
+    transport = ScriptedTransport([json_response(200, _order_payload(**overrides))])
+    adapter = AlpacaPaperAdapter(
+        transport=transport,
+        credentials=TEST_CREDENTIALS,
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(BrokerProtocolError, match="does not match request") as error:
+        adapter.submit_order(_request())
+    assert TEST_CREDENTIALS.secret_key not in str(error.value)
+    assert TEST_CREDENTIALS.key_id not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    (
+        {"client_order_id": "zzz"},
+        {"symbol": "MSFT"},
+        {"side": "sell"},
+        {"qty": "2"},
+    ),
+)
+def test_lookup_response_must_match_request(overrides: dict[str, object]) -> None:
+    transport = ScriptedTransport(
+        [
+            TimeoutError("timeout"),
+            json_response(200, _order_payload(**overrides)),
+        ]
+    )
+    adapter = AlpacaPaperAdapter(
+        transport=transport,
+        credentials=TEST_CREDENTIALS,
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(BrokerProtocolError, match="does not match request") as error:
+        adapter.submit_order(_request())
+    assert TEST_CREDENTIALS.secret_key not in str(error.value)
+    assert [call.method for call in transport.calls] == ["POST", "GET"]
 
 
 def test_float_json_numbers_are_rejected() -> None:

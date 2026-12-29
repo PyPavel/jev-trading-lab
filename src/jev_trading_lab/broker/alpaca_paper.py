@@ -53,6 +53,10 @@ KEY_ID_FILE_ENV: Final[str] = "ALPACA_API_KEY_ID_FILE"
 SECRET_FILE_ENV: Final[str] = "ALPACA_API_SECRET_KEY_FILE"
 DEFAULT_KEY_ID_FILE: Final[str] = "/run/secrets/alpaca_api_key_id"
 DEFAULT_SECRET_FILE: Final[str] = "/run/secrets/alpaca_api_secret_key"
+DEFAULT_LOOKUP_ATTEMPTS: Final[int] = 4
+DEFAULT_LOOKUP_INITIAL_BACKOFF_SECONDS: Final[float] = 0.5
+DEFAULT_LOOKUP_BACKOFF_MULTIPLIER: Final[float] = 2.0
+DEFAULT_LOOKUP_MAX_BACKOFF_SECONDS: Final[float] = 1.0
 MAX_SECRET_BYTES: Final[int] = 4096
 _ORDERS_PATH: Final[str] = "/v2/orders"
 _ORDER_BY_CLIENT_PATH: Final[str] = "/v2/orders:by_client_order_id"
@@ -355,6 +359,17 @@ def _parse_micros(
         raise BrokerProtocolError(f"{name} is invalid") from error
 
 
+def require_order_matches_request(order: BrokerOrder, request: OrderRequest) -> None:
+    """Fail closed when a broker order is not the submitted request."""
+    if (
+        order.client_order_id != request.client_order_id
+        or order.symbol != request.symbol
+        or order.side is not request.side
+        or order.quantity_micros != request.quantity_micros
+    ):
+        raise BrokerProtocolError("broker order does not match request")
+
+
 def parse_broker_order(payload: object) -> BrokerOrder:
     data = _require_mapping(payload, label="order")
     broker_order_id = data.get("id")
@@ -455,6 +470,10 @@ class AlpacaPaperAdapter:
         sleep_fn: Callable[[float], None] | None = None,
         timeout_seconds: float = 10.0,
         environ: Mapping[str, str] | None = None,
+        lookup_attempts: int = DEFAULT_LOOKUP_ATTEMPTS,
+        lookup_initial_backoff_seconds: float = DEFAULT_LOOKUP_INITIAL_BACKOFF_SECONDS,
+        lookup_backoff_multiplier: float = DEFAULT_LOOKUP_BACKOFF_MULTIPLIER,
+        lookup_max_backoff_seconds: float = DEFAULT_LOOKUP_MAX_BACKOFF_SECONDS,
     ) -> None:
         self._base_url = validate_paper_base_url(base_url)
         if credentials is None:
@@ -467,7 +486,20 @@ class AlpacaPaperAdapter:
             if transport is not None
             else SecureHttpTransport(timeout_seconds=timeout_seconds)
         )
+        if type(lookup_attempts) is not int or not 1 <= lookup_attempts <= 8:
+            raise BrokerConfigError("lookup_attempts must be an int in 1..8")
+        if (
+            lookup_initial_backoff_seconds <= 0
+            or lookup_backoff_multiplier < 1
+            or lookup_max_backoff_seconds < lookup_initial_backoff_seconds
+        ):
+            raise BrokerConfigError("lookup backoff bounds are invalid")
         sleeper = time.sleep if sleep_fn is None else sleep_fn
+        self._sleep = sleeper
+        self._lookup_attempts = lookup_attempts
+        self._lookup_initial_backoff_seconds = lookup_initial_backoff_seconds
+        self._lookup_backoff_multiplier = lookup_backoff_multiplier
+        self._lookup_max_backoff_seconds = lookup_max_backoff_seconds
         self._client = RetryingHttpClient(
             inner, retry_policy=retry_policy, sleep_fn=sleeper
         )
@@ -500,16 +532,20 @@ class AlpacaPaperAdapter:
                 retry=False,
             )
         except (BrokerTimeoutError, BrokerTransportError):
-            return self._lookup_after_uncertain_submit(request.client_order_id)
+            return self._lookup_after_uncertain_submit(request)
         if response.status_code == 429 or response.status_code >= 500:
-            return self._lookup_after_uncertain_submit(request.client_order_id)
+            return self._lookup_after_uncertain_submit(request)
         if response.status_code in {409, 422}:
             payload = self._decode_optional(response.body)
             reason = map_reject_reason(response.status_code, payload)
             if reason is BrokerRejectReason.DUPLICATE_CLIENT_ORDER_ID:
-                return self.get_order_by_client_id(request.client_order_id)
+                order = self.get_order_by_client_id(request.client_order_id)
+                require_order_matches_request(order, request)
+                return order
             raise BrokerRejectError(reason, status_code=response.status_code)
-        return self._order_from_response(response)
+        order = self._order_from_response(response)
+        require_order_matches_request(order, request)
+        return order
 
     def get_order_by_client_id(self, client_order_id: str) -> BrokerOrder:
         checked = require_nonempty_str(
@@ -549,13 +585,27 @@ class AlpacaPaperAdapter:
             return self._order_from_response(follow)
         return self._order_from_response(response)
 
-    def _lookup_after_uncertain_submit(self, client_order_id: str) -> BrokerOrder:
-        try:
-            return self.get_order_by_client_id(client_order_id)
-        except BrokerRejectError as error:
-            if error.reason is BrokerRejectReason.NOT_FOUND:
-                raise BrokerOrderAbsentError(client_order_id) from None
-            raise
+    def _lookup_delay(self, retry_index: int) -> float:
+        return min(
+            self._lookup_max_backoff_seconds,
+            self._lookup_initial_backoff_seconds
+            * (self._lookup_backoff_multiplier**retry_index),
+        )
+
+    def _lookup_after_uncertain_submit(self, request: OrderRequest) -> BrokerOrder:
+        for attempt in range(self._lookup_attempts):
+            try:
+                order = self.get_order_by_client_id(request.client_order_id)
+            except BrokerRejectError as error:
+                if error.reason is not BrokerRejectReason.NOT_FOUND:
+                    raise
+                if attempt + 1 >= self._lookup_attempts:
+                    raise BrokerOrderAbsentError(request.client_order_id) from None
+                self._sleep(self._lookup_delay(attempt))
+                continue
+            require_order_matches_request(order, request)
+            return order
+        raise BrokerOrderAbsentError(request.client_order_id)
 
     def _order_from_response(self, response: HttpResponse) -> BrokerOrder:
         return parse_broker_order(self._success_json(response))

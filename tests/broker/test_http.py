@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import traceback
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 
@@ -235,9 +236,16 @@ def test_header_valueerror_does_not_leak_secret() -> None:
                 headers={"APCA-API-SECRET-KEY": secret},
             )
         )
+    rendered = "".join(
+        traceback.format_exception(
+            type(error.value), error.value, error.value.__traceback__
+        )
+    )
     assert secret not in str(error.value)
     assert secret not in repr(error.value)
+    assert secret not in rendered
     assert error.value.__cause__ is None
+    assert error.value.__context__ is None
 
 
 def test_retry_after_naive_http_date_is_treated_as_utc() -> None:
