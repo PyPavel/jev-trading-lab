@@ -10,8 +10,12 @@ from jev_trading_lab.broker.adapter import (
     OrderRequest,
     OrderSide,
 )
-from jev_trading_lab.broker.alpaca_paper import AlpacaPaperAdapter, BrokerRejectError
-from jev_trading_lab.broker.http import BrokerProtocolError, BrokerTimeoutError
+from jev_trading_lab.broker.alpaca_paper import (
+    AlpacaPaperAdapter,
+    BrokerOrderAbsentError,
+    BrokerRejectError,
+)
+from jev_trading_lab.broker.http import BrokerProtocolError
 
 
 def _request(client_order_id: str = "cid-1") -> OrderRequest:
@@ -94,10 +98,55 @@ def test_timeout_lookup_miss_does_not_blindly_resend() -> None:
             return json_response(404, {"message": "order not found"})
 
     transport = AlwaysTimeout()
-    adapter = AlpacaPaperAdapter(transport=transport, credentials=TEST_CREDENTIALS)
-    with pytest.raises(BrokerTimeoutError):
+    adapter = AlpacaPaperAdapter(
+        transport=transport,
+        credentials=TEST_CREDENTIALS,
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(BrokerOrderAbsentError, match="absent"):
         adapter.submit_order(_request("missing-1"))
     assert transport.methods == ["POST", "GET"]
+
+
+def _accept_then_fail(fake: FakeAlpaca, failure: object) -> object:
+    class Transport:
+        def __call__(self, request: object) -> object:
+            from jev_trading_lab.broker.http import HttpRequest
+
+            assert isinstance(request, HttpRequest)
+            if request.method == "POST":
+                fake(request)
+                if isinstance(failure, Exception):
+                    raise failure
+                return failure
+            return fake(request)
+
+    return Transport()
+
+
+@pytest.mark.parametrize(
+    ("failure", "client_order_id"),
+    (
+        (json_response(500, {"message": "internal"}), "cid-500"),
+        (json_response(429, {"message": "rate"}), "cid-429"),
+        (ConnectionResetError("reset after accept"), "cid-reset"),
+    ),
+)
+def test_ambiguous_submit_looks_up_without_second_post(
+    failure: object, client_order_id: str
+) -> None:
+    fake = FakeAlpaca()
+    adapter = AlpacaPaperAdapter(
+        transport=_accept_then_fail(fake, failure),
+        credentials=TEST_CREDENTIALS,
+        sleep_fn=lambda _s: None,
+    )
+    order = adapter.submit_order(_request(client_order_id))
+    assert order.client_order_id == client_order_id
+    post_calls = [call for call in fake.calls if call.method == "POST"]
+    assert len(post_calls) == 1
+    assert fake.submit_count == 1
+    assert any(call.method == "GET" for call in fake.calls)
 
 
 def test_partial_fill_parses_to_int_micros() -> None:
@@ -152,6 +201,167 @@ def test_malformed_json_fails_closed() -> None:
     adapter = AlpacaPaperAdapter(transport=transport, credentials=TEST_CREDENTIALS)
     with pytest.raises(BrokerProtocolError, match="JSON"):
         adapter.get_account()
+
+
+def test_unknown_status_fails_closed() -> None:
+    transport = ScriptedTransport(
+        [
+            json_response(
+                200,
+                {
+                    "id": "ord-u",
+                    "client_order_id": "cid-u",
+                    "symbol": "AAPL",
+                    "side": "buy",
+                    "status": "not-a-real-status",
+                    "qty": "1",
+                    "filled_qty": "0",
+                },
+            )
+        ]
+    )
+    adapter = AlpacaPaperAdapter(
+        transport=transport,
+        credentials=TEST_CREDENTIALS,
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(BrokerProtocolError, match="status"):
+        adapter.get_order_by_client_id("cid-u")
+
+
+def test_done_for_day_is_not_terminal() -> None:
+    transport = ScriptedTransport(
+        [
+            json_response(
+                200,
+                {
+                    "id": "ord-d",
+                    "client_order_id": "cid-d",
+                    "symbol": "AAPL",
+                    "side": "buy",
+                    "status": "done_for_day",
+                    "qty": "1",
+                    "filled_qty": "0",
+                },
+            )
+        ]
+    )
+    adapter = AlpacaPaperAdapter(
+        transport=transport,
+        credentials=TEST_CREDENTIALS,
+        sleep_fn=lambda _s: None,
+    )
+    order = adapter.get_order_by_client_id("cid-d")
+    assert order.status is BrokerOrderStatus.PENDING
+    assert order.status is not BrokerOrderStatus.EXPIRED
+
+
+def test_get_order_by_client_id_enforces_max_length() -> None:
+    adapter = AlpacaPaperAdapter(
+        transport=ScriptedTransport([]),
+        credentials=TEST_CREDENTIALS,
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(ValueError, match="client_order_id"):
+        adapter.get_order_by_client_id("x" * 129)
+
+
+def test_quantity_with_more_than_six_decimals_is_rejected() -> None:
+    transport = ScriptedTransport(
+        [
+            json_response(
+                200,
+                {
+                    "id": "ord-q",
+                    "client_order_id": "cid-q",
+                    "symbol": "AAPL",
+                    "side": "buy",
+                    "status": "accepted",
+                    "qty": "1.0000001",
+                    "filled_qty": "0",
+                },
+            )
+        ]
+    )
+    adapter = AlpacaPaperAdapter(
+        transport=transport,
+        credentials=TEST_CREDENTIALS,
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(BrokerProtocolError):
+        adapter.get_order_by_client_id("cid-q")
+
+
+def test_price_finer_than_micros_rounds_half_even() -> None:
+    transport = ScriptedTransport(
+        [
+            json_response(
+                200,
+                {
+                    "id": "ord-p",
+                    "client_order_id": "cid-p",
+                    "symbol": "AAPL",
+                    "side": "buy",
+                    "status": "filled",
+                    "qty": "1",
+                    "filled_qty": "1",
+                    "filled_avg_price": "1.0000005",
+                },
+            )
+        ]
+    )
+    adapter = AlpacaPaperAdapter(
+        transport=transport,
+        credentials=TEST_CREDENTIALS,
+        sleep_fn=lambda _s: None,
+    )
+    order = adapter.get_order_by_client_id("cid-p")
+    # 1.0000005 -> 1000000.5 micros -> ROUND_HALF_EVEN -> 1000000
+    assert order.avg_fill_price_micros == 1_000_000
+
+
+def test_price_half_even_rounds_odd_micro_up() -> None:
+    transport = ScriptedTransport(
+        [
+            json_response(
+                200,
+                {
+                    "id": "ord-p2",
+                    "client_order_id": "cid-p2",
+                    "symbol": "AAPL",
+                    "side": "buy",
+                    "status": "filled",
+                    "qty": "1",
+                    "filled_qty": "1",
+                    "filled_avg_price": "1.0000015",
+                },
+            )
+        ]
+    )
+    adapter = AlpacaPaperAdapter(
+        transport=transport,
+        credentials=TEST_CREDENTIALS,
+        sleep_fn=lambda _s: None,
+    )
+    order = adapter.get_order_by_client_id("cid-p2")
+    # 1.0000015 -> 1000001.5 micros -> ROUND_HALF_EVEN -> 1000002
+    assert order.avg_fill_price_micros == 1_000_002
+
+
+@pytest.mark.parametrize(
+    "broker_order_id",
+    ("../positions", "../orders", "123?status=all", "%2e%2e"),
+)
+def test_cancel_order_rejects_path_injection(broker_order_id: str) -> None:
+    transport = ScriptedTransport([])
+    adapter = AlpacaPaperAdapter(
+        transport=transport,
+        credentials=TEST_CREDENTIALS,
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(ValueError, match="broker_order_id"):
+        adapter.cancel_order(broker_order_id)
+    assert transport.calls == []
 
 
 def test_float_json_numbers_are_rejected() -> None:

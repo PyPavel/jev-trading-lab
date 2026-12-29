@@ -12,9 +12,10 @@ import ssl
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC
 from email.utils import parsedate_to_datetime
 from typing import Final, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 PAPER_BASE_URL: Final[str] = "https://paper-api.alpaca.markets"
 PAPER_HOST: Final[str] = "paper-api.alpaca.markets"
@@ -41,6 +42,10 @@ class BrokerRedirectError(BrokerHttpError):
 
 class BrokerTimeoutError(BrokerHttpError, TimeoutError):
     """The broker request timed out."""
+
+
+class BrokerTransportError(BrokerHttpError):
+    """The HTTPS connection failed during send or receive."""
 
 
 class BrokerAuthError(BrokerHttpError):
@@ -98,6 +103,41 @@ def _header_map(headers: Mapping[str, str]) -> dict[str, str]:
     return {str(key).lower(): str(value) for key, value in headers.items()}
 
 
+_UNSAFE_PATH_TOKENS: Final[tuple[str, ...]] = (
+    "..",
+    "//",
+    "?",
+    "#",
+    "%2e%2e",
+    "%2e.",
+    ".%2e",
+    "%2f%2f",
+    "%3f",
+    "%23",
+)
+
+
+def validate_broker_request_path(path: str, query: str = "") -> None:
+    """Reject traversal and delimiter injection in a request path.
+
+    Query strings built by the adapter are allowed; ``?`` and ``#`` inside the
+    path itself are not.
+    """
+    if type(path) is not str or path == "":
+        raise BrokerConfigError("broker request path is invalid")
+    decoded = unquote(path)
+    twice = unquote(decoded)
+    for candidate in (path, decoded, twice):
+        lowered = candidate.casefold()
+        if any(token in lowered for token in _UNSAFE_PATH_TOKENS):
+            raise BrokerConfigError("broker request path is invalid")
+        segments = candidate.split("/")
+        if any(segment in {".", ".."} for segment in segments):
+            raise BrokerConfigError("broker request path is invalid")
+    if type(query) is not str or "#" in query or "?" in query:
+        raise BrokerConfigError("broker request path is invalid")
+
+
 class SecureHttpTransport:
     """One-attempt HTTPS transport pinned to the paper host, with no redirects."""
 
@@ -129,17 +169,22 @@ class SecureHttpTransport:
             raise BrokerConfigError("Alpaca adapter is paper-only")
         if request.method not in {"GET", "POST", "DELETE"}:
             raise BrokerConfigError("broker transport method is not allowed")
-        target = parsed.path or "/"
+        path = parsed.path or "/"
+        validate_broker_request_path(path, parsed.query)
+        target = path
         if parsed.query:
-            target = f"{target}?{parsed.query}"
+            target = f"{path}?{parsed.query}"
         connection = self._open_connection()
         try:
-            connection.request(
-                request.method,
-                target,
-                body=request.body,
-                headers=dict(request.headers),
-            )
+            try:
+                connection.request(
+                    request.method,
+                    target,
+                    body=request.body,
+                    headers=dict(request.headers),
+                )
+            except ValueError:
+                raise BrokerHttpError("broker HTTPS request failed") from None
             response = connection.getresponse()
             status = int(response.status)
             if 300 <= status < 400:
@@ -160,7 +205,7 @@ class SecureHttpTransport:
         except TimeoutError as error:
             raise BrokerTimeoutError("broker request timed out") from error
         except (OSError, ssl.SSLError, http.client.HTTPException) as error:
-            raise BrokerHttpError("broker HTTPS request failed") from error
+            raise BrokerTransportError("broker HTTPS request failed") from error
         finally:
             connection.close()
 
@@ -186,6 +231,9 @@ def parse_retry_after_seconds(headers: Mapping[str, str]) -> float | None:
         parsed = parsedate_to_datetime(raw)
     except (TypeError, ValueError, OverflowError):
         return None
+    if parsed.tzinfo is None:
+        # RFC 7231 IMF-fixdate is GMT; treat a naive stamp as UTC.
+        parsed = parsed.replace(tzinfo=UTC)
     delay = parsed.timestamp() - time.time()
     if delay < 0:
         return 0.0
@@ -241,10 +289,12 @@ class RetryingHttpClient:
         self,
         request: HttpRequest,
         *,
+        retry: bool = True,
         retry_timeouts: bool = True,
     ) -> HttpResponse:
         last_error: Exception | None = None
-        attempts = self._retry_policy.max_attempts
+        allow_retry = retry and retry_timeouts
+        attempts = self._retry_policy.max_attempts if allow_retry else 1
         for attempt in range(attempts):
             try:
                 response = self._transport(request)
@@ -252,10 +302,24 @@ class RetryingHttpClient:
                 raise
             except (BrokerTimeoutError, TimeoutError) as error:
                 last_error = error
-                if not retry_timeouts or attempt + 1 >= attempts:
+                if not allow_retry or attempt + 1 >= attempts:
                     if isinstance(error, BrokerTimeoutError):
                         raise
                     raise BrokerTimeoutError("broker request timed out") from error
+                self._sleep(self._retry_policy.delay_for_retry(attempt))
+                continue
+            except (
+                BrokerTransportError,
+                ConnectionResetError,
+                BrokenPipeError,
+                http.client.RemoteDisconnected,
+                OSError,
+            ) as error:
+                last_error = error
+                if not allow_retry or attempt + 1 >= attempts:
+                    if isinstance(error, BrokerTransportError):
+                        raise
+                    raise BrokerTransportError("broker HTTPS request failed") from error
                 self._sleep(self._retry_policy.delay_for_retry(attempt))
                 continue
             except BrokerHttpError:
@@ -268,7 +332,7 @@ class RetryingHttpClient:
             if status == 403:
                 return response
             retryable = status == 429 or status >= 500
-            if retryable and attempt + 1 < attempts:
+            if retryable and allow_retry and attempt + 1 < attempts:
                 retry_after = parse_retry_after_seconds(response.headers)
                 self._sleep(
                     self._retry_policy.delay_for_retry(
@@ -276,9 +340,11 @@ class RetryingHttpClient:
                     )
                 )
                 continue
-            if retryable:
+            if retryable and allow_retry:
                 raise BrokerHttpError("broker request failed after retries")
             return response
         if last_error is not None:
-            raise BrokerTimeoutError("broker request timed out") from last_error
+            if isinstance(last_error, BrokerTimeoutError | TimeoutError):
+                raise BrokerTimeoutError("broker request timed out") from last_error
+            raise BrokerTransportError("broker HTTPS request failed") from last_error
         raise BrokerHttpError("broker request failed after retries")

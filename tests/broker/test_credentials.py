@@ -119,6 +119,29 @@ def test_wrong_owner_secret_file_is_rejected_when_feasible(tmp_path: Path) -> No
         )
 
 
+@pytest.mark.parametrize(
+    ("key_id", "secret", "variable"),
+    (
+        ("good-key", "bad\r\nsecret", SECRET_ENV),
+        ("bad\nkey", "good-secret", KEY_ID_ENV),
+        ("good-key", "sécret", SECRET_ENV),
+        ("kéy", "good-secret", KEY_ID_ENV),
+        ("good-key", "bad\x00secret", SECRET_ENV),
+    ),
+)
+def test_control_or_non_ascii_credentials_name_the_bad_field(
+    key_id: str, secret: str, variable: str
+) -> None:
+    with pytest.raises(BrokerConfigError, match=variable) as error:
+        AlpacaCredentials(key_id=key_id, secret_key=secret)
+    assert key_id not in str(error.value)
+    assert secret not in str(error.value)
+    with pytest.raises(BrokerConfigError, match=variable) as loaded:
+        load_alpaca_credentials({KEY_ID_ENV: key_id, SECRET_ENV: secret})
+    assert key_id not in str(loaded.value)
+    assert secret not in str(loaded.value)
+
+
 def test_keys_never_appear_in_logs_repr_or_exceptions(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import time
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
+
 import pytest
 from broker_helpers import TEST_CREDENTIALS, ScriptedTransport, json_response
 
 from jev_trading_lab.broker.alpaca_paper import AlpacaPaperAdapter
 from jev_trading_lab.broker.http import (
     BrokerAuthError,
+    BrokerConfigError,
     BrokerHttpError,
     BrokerRedirectError,
     HttpRequest,
@@ -13,6 +18,7 @@ from jev_trading_lab.broker.http import (
     RetryingHttpClient,
     RetryPolicy,
     SecureHttpTransport,
+    parse_retry_after_seconds,
 )
 
 
@@ -177,6 +183,70 @@ def test_retrying_client_does_not_retry_plain_4xx() -> None:
     )
     assert response.status_code == 422
     assert len(transport.calls) == 1
+
+
+def test_default_adapter_sleeper_is_time_sleep() -> None:
+    adapter = AlpacaPaperAdapter(
+        transport=ScriptedTransport([]),
+        credentials=TEST_CREDENTIALS,
+    )
+    assert adapter._client._sleep is time.sleep
+
+
+@pytest.mark.parametrize(
+    "path",
+    (
+        "/v2/orders/../positions",
+        "/v2/orders/../orders",
+        "/v2/orders/%2e%2e/positions",
+        "/v2/orders//positions",
+        "/v2/orders/123%3Fstatus=all",
+        "/v2/account%23frag",
+    ),
+)
+def test_secure_transport_rejects_unsafe_paths(path: str) -> None:
+    transport = SecureHttpTransport(
+        connection_factory=lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("must not connect")
+        )
+    )
+    with pytest.raises(BrokerConfigError, match="path"):
+        transport(HttpRequest("GET", f"https://paper-api.alpaca.markets{path}"))
+
+
+def test_header_valueerror_does_not_leak_secret() -> None:
+    secret = "super-secret-header-value-do-not-leak"
+
+    class BoomConnection:
+        def request(self, *_a: object, **_k: object) -> None:
+            raise ValueError(f"Invalid header value {secret}")
+
+        def close(self) -> None:
+            return None
+
+    transport = SecureHttpTransport(
+        connection_factory=lambda *_a, **_k: BoomConnection()
+    )
+    with pytest.raises(BrokerHttpError, match="HTTPS request failed") as error:
+        transport(
+            HttpRequest(
+                "GET",
+                "https://paper-api.alpaca.markets/v2/account",
+                headers={"APCA-API-SECRET-KEY": secret},
+            )
+        )
+    assert secret not in str(error.value)
+    assert secret not in repr(error.value)
+    assert error.value.__cause__ is None
+
+
+def test_retry_after_naive_http_date_is_treated_as_utc() -> None:
+    when = datetime.now(UTC) + timedelta(seconds=30)
+    naive = when.replace(tzinfo=None)
+    header = format_datetime(naive, usegmt=False)
+    delay = parse_retry_after_seconds({"Retry-After": header})
+    assert delay is not None
+    assert 0 <= delay <= 31
 
 
 def test_secure_transport_rejects_live_request_url() -> None:

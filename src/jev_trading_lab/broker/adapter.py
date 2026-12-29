@@ -8,7 +8,7 @@ parsed exactly; ``float`` values are rejected.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Final, Protocol
 
@@ -111,18 +111,7 @@ def normalize_symbol(value: object, *, name: str = "symbol") -> str:
     return checked.upper()
 
 
-def parse_decimal_string_to_micros(
-    value: object,
-    *,
-    name: str,
-    allow_negative: bool = False,
-) -> int:
-    """Parse a broker decimal string into exact integer micros.
-
-    Rejects ``float``, ``bool``, non-string JSON numbers, scientific notation
-    that cannot be represented exactly at micro scale, and extra fractional
-    digits beyond 6 that are not trailing zeros.
-    """
+def _parse_decimal_string(value: object, *, name: str) -> Decimal:
     if type(value) is not str:
         raise TypeError(f"{name} must be a decimal string")
     if value == "" or value != value.strip() or len(value) > MAX_DECIMAL_CHARS:
@@ -135,10 +124,61 @@ def parse_decimal_string_to_micros(
         raise ValueError(f"{name} is not a valid decimal string") from error
     if not parsed.is_finite():
         raise ValueError(f"{name} must be finite")
+    return parsed
+
+
+def _fractional_digit_count(value: str) -> int:
+    if "." not in value:
+        return 0
+    return len(value.split(".", 1)[1])
+
+
+def parse_decimal_string_to_micros(
+    value: object,
+    *,
+    name: str,
+    allow_negative: bool = False,
+) -> int:
+    """Parse a broker decimal string into exact integer micros.
+
+    Rejects ``float``, ``bool``, non-string JSON numbers, scientific notation
+    that cannot be represented exactly at micro scale, and extra fractional
+    digits beyond 6 that are not trailing zeros.
+    """
+    parsed = _parse_decimal_string(value, name=name)
     scaled = parsed * MICRO
     if scaled != scaled.to_integral_value():
         raise ValueError(f"{name} is not an exact integer micro quantity")
     micros = int(scaled)
+    if not allow_negative and micros < 0:
+        raise ValueError(f"{name} must be non-negative")
+    return require_int(micros, name=name)
+
+
+def parse_quantity_string_to_micros(
+    value: object,
+    *,
+    name: str,
+    allow_negative: bool = False,
+) -> int:
+    """Parse a share quantity. More than 6 decimal places is fail-closed."""
+    if type(value) is str and _fractional_digit_count(value) > 6:
+        raise ValueError(f"{name} exceeds micro quantity precision")
+    return parse_decimal_string_to_micros(
+        value, name=name, allow_negative=allow_negative
+    )
+
+
+def parse_price_string_to_micros(
+    value: object,
+    *,
+    name: str,
+    allow_negative: bool = False,
+) -> int:
+    """Parse a price, rounding sub-micro fractions with ROUND_HALF_EVEN."""
+    parsed = _parse_decimal_string(value, name=name)
+    scaled = parsed * MICRO
+    micros = int(scaled.to_integral_value(rounding=ROUND_HALF_EVEN))
     if not allow_negative and micros < 0:
         raise ValueError(f"{name} must be non-negative")
     return require_int(micros, name=name)

@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Final
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from jev_trading_lab.broker.adapter import (
+    MAX_CLIENT_ORDER_ID_LENGTH,
     Account,
     BrokerOrder,
     BrokerOrderStatus,
@@ -22,6 +25,8 @@ from jev_trading_lab.broker.adapter import (
     Position,
     micros_to_decimal_string,
     parse_decimal_string_to_micros,
+    parse_price_string_to_micros,
+    parse_quantity_string_to_micros,
     require_nonempty_str,
 )
 from jev_trading_lab.broker.http import (
@@ -30,7 +35,9 @@ from jev_trading_lab.broker.http import (
     BrokerConfigError,
     BrokerHttpError,
     BrokerProtocolError,
+    BrokerRedirectError,
     BrokerTimeoutError,
+    BrokerTransportError,
     HttpRequest,
     HttpResponse,
     HttpTransport,
@@ -51,6 +58,7 @@ _ORDERS_PATH: Final[str] = "/v2/orders"
 _ORDER_BY_CLIENT_PATH: Final[str] = "/v2/orders:by_client_order_id"
 _POSITIONS_PATH: Final[str] = "/v2/positions"
 _ACCOUNT_PATH: Final[str] = "/v2/account"
+_BROKER_ORDER_ID: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 _STATUS_MAP: Final[dict[str, BrokerOrderStatus]] = {
     "new": BrokerOrderStatus.NEW,
@@ -62,16 +70,24 @@ _STATUS_MAP: Final[dict[str, BrokerOrderStatus]] = {
     "held": BrokerOrderStatus.PENDING,
     "partially_filled": BrokerOrderStatus.PARTIALLY_FILLED,
     "filled": BrokerOrderStatus.FILLED,
-    "done_for_day": BrokerOrderStatus.EXPIRED,
+    "done_for_day": BrokerOrderStatus.PENDING,
     "canceled": BrokerOrderStatus.CANCELED,
     "cancelled": BrokerOrderStatus.CANCELED,
     "expired": BrokerOrderStatus.EXPIRED,
     "replaced": BrokerOrderStatus.REPLACED,
     "rejected": BrokerOrderStatus.REJECTED,
-    "stopped": BrokerOrderStatus.UNKNOWN,
-    "suspended": BrokerOrderStatus.UNKNOWN,
-    "calculated": BrokerOrderStatus.UNKNOWN,
+    "stopped": BrokerOrderStatus.PENDING,
+    "suspended": BrokerOrderStatus.PENDING,
+    "calculated": BrokerOrderStatus.PENDING,
 }
+
+
+class BrokerOrderAbsentError(BrokerHttpError):
+    """Lookup after an uncertain submit found no order for ``client_order_id``."""
+
+    def __init__(self, client_order_id: str) -> None:
+        self.client_order_id = client_order_id
+        super().__init__("broker order is absent")
 
 
 class BrokerRejectError(BrokerHttpError):
@@ -91,21 +107,30 @@ class AlpacaCredentials:
     secret_key: str = field(repr=False)
 
     def __post_init__(self) -> None:
-        if type(self.key_id) is not str or type(self.secret_key) is not str:
-            raise BrokerConfigError("ALPACA_API_KEY_ID is invalid")
-        if self.key_id.strip() == "" or self.secret_key.strip() == "":
-            raise BrokerConfigError("ALPACA_API_KEY_ID is missing")
-        if (
-            self.key_id != self.key_id.strip()
-            or self.secret_key != self.secret_key.strip()
-        ):
-            raise BrokerConfigError("ALPACA_API_KEY_ID is invalid")
+        _validate_credential_value(self.key_id, variable=KEY_ID_ENV)
+        _validate_credential_value(self.secret_key, variable=SECRET_ENV)
 
 
 def _credential_error(variable: str, *, missing: bool = False) -> BrokerConfigError:
     if missing:
         return BrokerConfigError(f"{variable} is missing")
     return BrokerConfigError(f"{variable} is invalid")
+
+
+def _credential_chars_ok(value: str) -> bool:
+    if not value.isascii():
+        return False
+    return all(ord(ch) >= 32 and ord(ch) != 127 for ch in value)
+
+
+def _validate_credential_value(value: object, *, variable: str) -> str:
+    if type(value) is not str:
+        raise _credential_error(variable)
+    if value == "":
+        raise _credential_error(variable, missing=True)
+    if value != value.strip() or not _credential_chars_ok(value):
+        raise _credential_error(variable)
+    return value
 
 
 def _read_secret_file(path: str, *, variable: str) -> str:
@@ -144,9 +169,7 @@ def _read_secret_file(path: str, *, variable: str) -> str:
         value = raw.decode("utf-8")
     except UnicodeDecodeError:
         raise _credential_error(variable) from None
-    if value.strip() == "" or value != value.strip():
-        raise _credential_error(variable)
-    return value
+    return _validate_credential_value(value, variable=variable)
 
 
 def _path_exists(path: str) -> bool:
@@ -174,9 +197,7 @@ def _load_one_secret(
     raw = environ.get(value_variable)
     if raw is None or raw == "":
         raise _credential_error(value_variable, missing=True)
-    if type(raw) is not str or raw != raw.strip():
-        raise _credential_error(value_variable)
-    return raw
+    return _validate_credential_value(raw, variable=value_variable)
 
 
 def load_alpaca_credentials(
@@ -232,6 +253,13 @@ def load_broker_json(raw: bytes) -> object:
         raise BrokerProtocolError("broker response is not valid JSON") from error
 
 
+def _require_broker_order_id(value: object) -> str:
+    checked = require_nonempty_str(value, name="broker_order_id", max_length=128)
+    if _BROKER_ORDER_ID.fullmatch(checked) is None:
+        raise ValueError("broker_order_id is invalid")
+    return checked
+
+
 def map_reject_reason(status_code: int, payload: object) -> BrokerRejectReason:
     if status_code == 401:
         return BrokerRejectReason.UNAUTHORIZED
@@ -272,12 +300,19 @@ def _require_mapping(value: object, *, label: str) -> Mapping[str, object]:
 
 
 def _optional_decimal_micros(
-    payload: Mapping[str, object], key: str, *, allow_negative: bool = False
+    payload: Mapping[str, object],
+    key: str,
+    *,
+    allow_negative: bool = False,
+    price: bool = False,
+    quantity: bool = False,
 ) -> int | None:
     raw = payload.get(key)
     if raw is None or raw == "":
         return None
-    return parse_decimal_string_to_micros(raw, name=key, allow_negative=allow_negative)
+    return _parse_micros(
+        raw, name=key, allow_negative=allow_negative, price=price, quantity=quantity
+    )
 
 
 def _required_decimal_micros(
@@ -285,11 +320,39 @@ def _required_decimal_micros(
     key: str,
     *,
     allow_negative: bool = False,
+    price: bool = False,
+    quantity: bool = False,
 ) -> int:
     raw = payload.get(key)
     if raw is None:
         raise BrokerProtocolError(f"{key} is missing")
-    return parse_decimal_string_to_micros(raw, name=key, allow_negative=allow_negative)
+    return _parse_micros(
+        raw, name=key, allow_negative=allow_negative, price=price, quantity=quantity
+    )
+
+
+def _parse_micros(
+    raw: object,
+    *,
+    name: str,
+    allow_negative: bool,
+    price: bool,
+    quantity: bool,
+) -> int:
+    try:
+        if quantity:
+            return parse_quantity_string_to_micros(
+                raw, name=name, allow_negative=allow_negative
+            )
+        if price:
+            return parse_price_string_to_micros(
+                raw, name=name, allow_negative=allow_negative
+            )
+        return parse_decimal_string_to_micros(
+            raw, name=name, allow_negative=allow_negative
+        )
+    except (TypeError, ValueError) as error:
+        raise BrokerProtocolError(f"{name} is invalid") from error
 
 
 def parse_broker_order(payload: object) -> BrokerOrder:
@@ -312,10 +375,12 @@ def parse_broker_order(payload: object) -> BrokerOrder:
         side = OrderSide.SELL
     if side is None:
         raise BrokerProtocolError("order side is invalid")
-    status = _STATUS_MAP.get(status_raw.casefold(), BrokerOrderStatus.UNKNOWN)
-    quantity = _required_decimal_micros(data, "qty")
-    filled = _optional_decimal_micros(data, "filled_qty") or 0
-    avg = _optional_decimal_micros(data, "filled_avg_price")
+    status = _STATUS_MAP.get(status_raw.casefold())
+    if status is None:
+        raise BrokerProtocolError("order status is invalid")
+    quantity = _required_decimal_micros(data, "qty", quantity=True)
+    filled = _optional_decimal_micros(data, "filled_qty", quantity=True) or 0
+    avg = _optional_decimal_micros(data, "filled_avg_price", price=True)
     fills: tuple[Fill, ...] = ()
     if filled > 0:
         if avg is None:
@@ -349,11 +414,15 @@ def parse_position(payload: object) -> Position:
     try:
         return Position(
             symbol=symbol,
-            quantity_micros=_required_decimal_micros(data, "qty", allow_negative=True),
+            quantity_micros=_required_decimal_micros(
+                data, "qty", allow_negative=True, quantity=True
+            ),
             market_value_micros=_required_decimal_micros(
                 data, "market_value", allow_negative=True
             ),
-            avg_entry_price_micros=_required_decimal_micros(data, "avg_entry_price"),
+            avg_entry_price_micros=_required_decimal_micros(
+                data, "avg_entry_price", price=True
+            ),
         )
     except (TypeError, ValueError) as error:
         raise BrokerProtocolError("position payload is invalid") from error
@@ -398,7 +467,7 @@ class AlpacaPaperAdapter:
             if transport is not None
             else SecureHttpTransport(timeout_seconds=timeout_seconds)
         )
-        sleeper = (lambda _seconds: None) if sleep_fn is None else sleep_fn
+        sleeper = time.sleep if sleep_fn is None else sleep_fn
         self._client = RetryingHttpClient(
             inner, retry_policy=retry_policy, sleep_fn=sleeper
         )
@@ -428,9 +497,11 @@ class AlpacaPaperAdapter:
                 "POST",
                 _ORDERS_PATH,
                 body=encoded,
-                retry_timeouts=False,
+                retry=False,
             )
-        except BrokerTimeoutError:
+        except (BrokerTimeoutError, BrokerTransportError):
+            return self._lookup_after_uncertain_submit(request.client_order_id)
+        if response.status_code == 429 or response.status_code >= 500:
             return self._lookup_after_uncertain_submit(request.client_order_id)
         if response.status_code in {409, 422}:
             payload = self._decode_optional(response.body)
@@ -441,7 +512,11 @@ class AlpacaPaperAdapter:
         return self._order_from_response(response)
 
     def get_order_by_client_id(self, client_order_id: str) -> BrokerOrder:
-        checked = require_nonempty_str(client_order_id, name="client_order_id")
+        checked = require_nonempty_str(
+            client_order_id,
+            name="client_order_id",
+            max_length=MAX_CLIENT_ORDER_ID_LENGTH,
+        )
         query = urlencode({"client_order_id": checked})
         response = self._send("GET", f"{_ORDER_BY_CLIENT_PATH}?{query}")
         return self._order_from_response(response)
@@ -466,10 +541,11 @@ class AlpacaPaperAdapter:
         return parse_account(self._success_json(response))
 
     def cancel_order(self, broker_order_id: str) -> BrokerOrder:
-        checked = require_nonempty_str(broker_order_id, name="broker_order_id")
-        response = self._send("DELETE", f"{_ORDERS_PATH}/{checked}")
+        checked = _require_broker_order_id(broker_order_id)
+        encoded = quote(checked, safe="")
+        response = self._send("DELETE", f"{_ORDERS_PATH}/{encoded}")
         if 200 <= response.status_code < 300 and not response.body:
-            follow = self._send("GET", f"{_ORDERS_PATH}/{checked}")
+            follow = self._send("GET", f"{_ORDERS_PATH}/{encoded}")
             return self._order_from_response(follow)
         return self._order_from_response(response)
 
@@ -478,14 +554,8 @@ class AlpacaPaperAdapter:
             return self.get_order_by_client_id(client_order_id)
         except BrokerRejectError as error:
             if error.reason is BrokerRejectReason.NOT_FOUND:
-                raise BrokerTimeoutError(
-                    "broker submit timed out before confirmation"
-                ) from None
+                raise BrokerOrderAbsentError(client_order_id) from None
             raise
-        except BrokerHttpError:
-            raise BrokerTimeoutError(
-                "broker submit timed out before confirmation"
-            ) from None
 
     def _order_from_response(self, response: HttpResponse) -> BrokerOrder:
         return parse_broker_order(self._success_json(response))
@@ -517,7 +587,7 @@ class AlpacaPaperAdapter:
         path: str,
         *,
         body: bytes | None = None,
-        retry_timeouts: bool = True,
+        retry: bool = True,
     ) -> HttpResponse:
         headers = {
             "Accept": "application/json",
@@ -533,10 +603,14 @@ class AlpacaPaperAdapter:
             body=body,
         )
         try:
-            return self._client.request(request, retry_timeouts=retry_timeouts)
+            return self._client.request(request, retry=retry)
         except BrokerAuthError:
             raise
         except BrokerTimeoutError:
+            raise
+        except BrokerTransportError:
+            raise
+        except BrokerRedirectError:
             raise
         except BrokerHttpError:
             raise
