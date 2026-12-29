@@ -1,0 +1,15 @@
+{
+  "markets": [
+    {
+      "ticker": "KXPAGE-B",
+      "event_ticker": "KXPAGE",
+      "open_time": "2026-01-01T00:00:00Z",
+      "close_time": "2026-01-10T00:00:00Z",
+      "updated_time": "2026-01-05T12:00:00Z",
+      "yes_bid_dollars": "0.3000",
+      "yes_ask_dollars": "0.3300",
+      "status": "active"
+    }
+  ],
+  "cursor": ""
+}

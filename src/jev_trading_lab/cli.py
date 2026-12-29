@@ -29,6 +29,10 @@ polymarket = typer.Typer(
 app.add_typer(polymarket, name="polymarket")
 stocks = typer.Typer(help="Paper-only stock observation tools.", no_args_is_help=True)
 app.add_typer(stocks, name="stocks")
+kalshi = typer.Typer(
+    help="Read-only Kalshi demo market collector.", no_args_is_help=True
+)
+app.add_typer(kalshi, name="kalshi")
 
 
 @app.callback()
@@ -251,6 +255,43 @@ def stocks_eval(
         typer.echo("stocks eval failed: invalid input or artifact state", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(json.dumps(summary, sort_keys=True, separators=(",", ":")))
+
+
+@kalshi.command("collect")
+def kalshi_collect(
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="Append-only Kalshi snapshot directory."),
+    ],
+) -> None:
+    """Collect one Kalshi demo markets snapshot; never place orders."""
+    from datetime import UTC, datetime
+
+    from jev_trading_lab.kalshi.client import KalshiDemoClient, load_credentials
+    from jev_trading_lab.kalshi.collector import collect_markets
+
+    try:
+        credentials = load_credentials()
+        client = KalshiDemoClient(credentials)
+        write_time = datetime.now(UTC)
+        snapshots = collect_markets(
+            client,
+            store_path=output_dir / "kalshi-snapshots.jsonl",
+            write_time=write_time,
+        )
+    except ValueError as error:
+        typer.echo(f"kalshi collect failed: {error}", err=True)
+        raise typer.Exit(code=1) from None
+    except Exception:
+        typer.echo("kalshi collect failed: demo data or artifact error", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(
+        json.dumps(
+            {"collected": len(snapshots), "venue": "kalshi"},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    )
 
 
 def main() -> None:

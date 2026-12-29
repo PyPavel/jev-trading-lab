@@ -9,6 +9,7 @@ description = "Paper-only evidence-first market research lab"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "cryptography>=43,<51",
     "exchange-calendars==4.11.2",
     "prometheus-client>=0.21,<1",
     "psycopg2-binary>=2.9,<3",

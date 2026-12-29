@@ -13,7 +13,7 @@ from typing import Any
 
 ROOT = Path(__file__).absolute().parent.parent
 SCRIPT = ROOT / "scripts/policy_preflight.py"
-EXPECTED_LOCK_HASH = "00082d4360e31d44dcaf5276dd918397462b43b783e2073aef96fe42fde72c3b"
+EXPECTED_LOCK_HASH = "a9410aa1f08bad6e9121401f6b13be732398e292f18ae80de74168f8ec2128f1"
 PYPI_SOURCE = {"registry": "https://pypi.org/simple"}
 EXPECTED_SOURCE_DIRS = frozenset(
     {
@@ -22,6 +22,7 @@ EXPECTED_SOURCE_DIRS = frozenset(
         "src/jev_trading_lab/artifacts",
         "src/jev_trading_lab/core",
         "src/jev_trading_lab/eval",
+        "src/jev_trading_lab/kalshi",
         "src/jev_trading_lab/llm",
         "src/jev_trading_lab/persistence",
         "src/jev_trading_lab/persistence/schema",
@@ -33,7 +34,7 @@ EXPECTED_SOURCE_DIRS = frozenset(
 EXPECTED_CONFIG_DIRS = frozenset({"config"})
 EXPECTED_CONFIG_HASHES = {
     "config/phase1.example.json": (
-        "e07706b861551f8e40a8c09c4d8c825fa2a81cf1989402911dfb4dd3375a868a"
+        "47d7f1ac558d13c8153b2f2b4e68d42cfee638407680707822ff80a43de13fad"
     )
 }
 EXPECTED_OPERATIONAL_HASHES = {
@@ -52,7 +53,7 @@ EXPECTED_SOURCE_HASHES = {
         "583ff05fc923ac30ef5cd0e9c44271e53746a65e312f53f112ec1b49e827647b"
     ),
     "src/jev_trading_lab/cli.py": (
-        "d588408113895c91941e5771a8c5b185f328aa3f244f8982de82ab2021259079"
+        "6a5713373876ed5c8c0397529b7a4fa961ba95f5b13f71acd82c1514ad37e8d0"
     ),
     "src/jev_trading_lab/core/ids.py": (
         "0e73742a406e112f269e7b8d5fd205c448eb4fbf49541cab3c669bf7b4dc0dd4"
@@ -98,6 +99,15 @@ EXPECTED_SOURCE_HASHES = {
     ),
     "src/jev_trading_lab/eval/walk_forward.py": (
         "14cbd831ff32ea72711a746404b592b561bae27ab20b7b8248bfb316fdb80c7e"
+    ),
+    "src/jev_trading_lab/kalshi/__init__.py": (
+        "6ef0853f0cbd68e45fee16da715db8603365673e725e753441b901f0d1adeaf4"
+    ),
+    "src/jev_trading_lab/kalshi/client.py": (
+        "4d66d520ef6f69524ce8f2193cf8bc570e8a2b72ee0ae753149239647615631c"
+    ),
+    "src/jev_trading_lab/kalshi/collector.py": (
+        "d8bb0d90a9f58384d1abd4bf4b0b19bdf5683e0e04304e9d2206021655a269a6"
     ),
     "src/jev_trading_lab/llm/__init__.py": (
         "8e9d86b683efdf6546d38e45a4aa74ec73f5df50087816f863d7f52114351d4b"
@@ -199,7 +209,7 @@ EXPECTED_SOURCE_HASHES = {
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
     "src/jev_trading_lab/stocks/calendar.py": (
-        "e3d7ac5ce398011a2d9a955690a29ae3c30ff5cda9562d4aca52ff1b068be8ee"
+        "dc01a8b8c493b23dbc6dce77d382872f146e884276ab2371a35184cd96d7015f"
     ),
     "src/jev_trading_lab/stocks/control.py": (
         "e944d619e5553bf22cc8d0b48cfbc2b6c3efa2616d3a9948c2435b81a24d5741"
@@ -248,6 +258,7 @@ EXPECTED_PROJECT = {
     "readme": "README.md",
     "requires-python": ">=3.12,<3.13",
     "dependencies": [
+        "cryptography>=43,<51",
         "exchange-calendars==4.11.2",
         "prometheus-client>=0.21,<1",
         "psycopg2-binary>=2.9,<3",
@@ -330,6 +341,7 @@ EXPECTED_PROJECT_PACKAGE = {
     "version": "0.1.0",
     "source": {"editable": "."},
     "dependencies": [
+        {"name": "cryptography"},
         {"name": "exchange-calendars"},
         {"name": "prometheus-client"},
         {"name": "psycopg2-binary"},
@@ -351,6 +363,7 @@ EXPECTED_PROJECT_PACKAGE = {
     },
     "metadata": {
         "requires-dist": [
+            {"name": "cryptography", "specifier": ">=43,<51"},
             {"name": "exchange-calendars", "specifier": "==4.11.2"},
             {"name": "prometheus-client", "specifier": ">=0.21,<1"},
             {"name": "psycopg2-binary", "specifier": ">=2.9,<3"},
