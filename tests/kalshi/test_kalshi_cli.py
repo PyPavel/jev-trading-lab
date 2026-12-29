@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
 from jev_trading_lab.cli import app
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _plain(text: str) -> str:
+    return _ANSI.sub("", text)
 
 
 def test_kalshi_collect_fails_closed_without_keys(
@@ -46,7 +53,7 @@ def test_kalshi_collect_requires_explicit_scope(
         app, ["kalshi", "collect", "--output-dir", str(tmp_path)]
     )
     assert result.exit_code != 0
-    combined = result.output + result.stderr
+    combined = _plain(result.output + result.stderr)
     assert "series-ticker" in combined or "event-ticker" in combined
     assert str(tmp_path) not in combined
 
@@ -79,5 +86,6 @@ def test_kalshi_collect_cli_error_is_fixed_and_omits_paths(
 def test_cli_help_lists_kalshi_collect() -> None:
     result = CliRunner().invoke(app, ["kalshi", "collect", "--help"])
     assert result.exit_code == 0
-    assert "series-ticker" in result.output
-    assert "event-ticker" in result.output
+    help_text = _plain(result.output)
+    assert "series-ticker" in help_text
+    assert "event-ticker" in help_text
