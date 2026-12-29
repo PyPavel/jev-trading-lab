@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import json
+import math
+import os
+import re
+import stat
+import tempfile
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
+from jev_trading_lab.exporter import COLLECTOR_REASONS, MetricsExporter
 from jev_trading_lab.polymarket.client import PublicDataError
 from jev_trading_lab.polymarket.metrics_render import ExpositionError
 from jev_trading_lab.polymarket.pipeline import observe_markets, replay_fixture
@@ -29,6 +35,10 @@ polymarket = typer.Typer(
 app.add_typer(polymarket, name="polymarket")
 stocks = typer.Typer(help="Paper-only stock observation tools.", no_args_is_help=True)
 app.add_typer(stocks, name="stocks")
+kalshi = typer.Typer(
+    help="Read-only Kalshi demo market collector.", no_args_is_help=True
+)
+app.add_typer(kalshi, name="kalshi")
 
 
 @app.callback()
@@ -251,6 +261,239 @@ def stocks_eval(
         typer.echo("stocks eval failed: invalid input or artifact state", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(json.dumps(summary, sort_keys=True, separators=(",", ":")))
+
+
+_KALSHI_CLI_CREDENTIAL_VARS = (
+    "KALSHI_DEMO_KEY_ID_FILE",
+    "KALSHI_DEMO_PRIVATE_KEY_FILE",
+    "KALSHI_DEMO_KEY_ID",
+    "KALSHI_DEMO_PRIVATE_KEY",
+)
+
+
+def _kalshi_cli_error(error: BaseException) -> str:
+    if isinstance(error, ValueError):
+        text = str(error)
+        if text == "KALSHI_DEMO_KEY_ID is set; use KALSHI_DEMO_KEY_ID_FILE":
+            return (
+                "kalshi collect failed: KALSHI_DEMO_KEY_ID is set; "
+                "use KALSHI_DEMO_KEY_ID_FILE"
+            )
+        if text == "KALSHI_DEMO_PRIVATE_KEY is set; use KALSHI_DEMO_PRIVATE_KEY_FILE":
+            return (
+                "kalshi collect failed: KALSHI_DEMO_PRIVATE_KEY is set; "
+                "use KALSHI_DEMO_PRIVATE_KEY_FILE"
+            )
+        for name in _KALSHI_CLI_CREDENTIAL_VARS:
+            if text.startswith(name):
+                return f"kalshi collect failed: {name} is missing or invalid"
+        if "series_ticker" in text or "event_ticker" in text:
+            return (
+                "kalshi collect failed: --series-ticker or --event-ticker is required"
+            )
+    return "kalshi collect failed: demo data or artifact error"
+
+
+_KALSHI_METRICS_NAME = "kalshi-metrics.prom"
+_LAST_SUCCESS_LINE = re.compile(
+    r'^trader_collector_last_success_timestamp_seconds\{venue="kalshi"\} (\S+)$'
+)
+_ERROR_LINE = re.compile(
+    r'^trader_collector_errors_total\{reason="([^"]+)",venue="kalshi"\} (\S+)$'
+)
+_SAMPLE_LINE = re.compile(r"^[a-zA-Z_:][a-zA-Z0-9_:]*(\{.*\})? \S+$")
+
+
+def _require_safe_kalshi_metrics_target(path: Path) -> os.stat_result | None:
+    try:
+        metadata = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if (
+        stat.S_ISLNK(metadata.st_mode)
+        or not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_nlink != 1
+    ):
+        raise OSError("kalshi metrics path is unsafe")
+    return metadata
+
+
+def _parse_prom_number(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as error:
+        raise ValueError("kalshi metrics value is invalid") from error
+    if not math.isfinite(value):
+        raise ValueError("kalshi metrics value is invalid")
+    return value
+
+
+def _load_kalshi_metrics_state(path: Path) -> tuple[int | None, dict[str, int]]:
+    metadata = _require_safe_kalshi_metrics_target(path)
+    if metadata is None:
+        return None, {}
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        raise OSError("kalshi metrics path is unsafe") from error
+    try:
+        fd_meta = os.fstat(fd)
+        if (
+            not stat.S_ISREG(fd_meta.st_mode)
+            or fd_meta.st_nlink != 1
+            or fd_meta.st_ino != metadata.st_ino
+            or fd_meta.st_dev != metadata.st_dev
+        ):
+            raise OSError("kalshi metrics path is unsafe")
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            fd = -1
+            text = stream.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    last_success: int | None = None
+    errors: dict[str, int] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not _SAMPLE_LINE.fullmatch(line):
+            raise ValueError("kalshi metrics file is invalid")
+        success_match = _LAST_SUCCESS_LINE.fullmatch(line)
+        if success_match is not None:
+            if last_success is not None:
+                raise ValueError("kalshi metrics file is invalid")
+            value = _parse_prom_number(success_match.group(1))
+            if value < 0 or value != int(value):
+                raise ValueError("kalshi metrics file is invalid")
+            last_success = int(value)
+            continue
+        if line.startswith("trader_collector_last_success_timestamp_seconds"):
+            raise ValueError("kalshi metrics file is invalid")
+        error_match = _ERROR_LINE.fullmatch(line)
+        if error_match is not None:
+            reason = error_match.group(1)
+            if reason not in COLLECTOR_REASONS or reason in errors:
+                raise ValueError("kalshi metrics file is invalid")
+            value = _parse_prom_number(error_match.group(2))
+            if value < 0 or value != int(value):
+                raise ValueError("kalshi metrics file is invalid")
+            errors[reason] = int(value)
+            continue
+        if line.startswith("trader_collector_errors_total"):
+            raise ValueError("kalshi metrics file is invalid")
+    return last_success, errors
+
+
+def _restore_kalshi_metrics(exporter: MetricsExporter, path: Path) -> None:
+    last_success, errors = _load_kalshi_metrics_state(path)
+    if last_success is not None:
+        exporter.set_collector_success("kalshi", last_success)
+    for reason, count in errors.items():
+        if count:
+            exporter.collector_errors_total.labels(venue="kalshi", reason=reason).inc(
+                count
+            )
+
+
+def _write_kalshi_metrics(output_dir: Path, text: str) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    target = output_dir / _KALSHI_METRICS_NAME
+    _require_safe_kalshi_metrics_target(target)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".kalshi-metrics.", suffix=".tmp", dir=output_dir
+    )
+    temporary = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        payload = text.encode("utf-8")
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("kalshi metrics write made no progress")
+            view = view[written:]
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        temporary.unlink(missing_ok=True)
+        raise
+    os.close(fd)
+    try:
+        _require_safe_kalshi_metrics_target(target)
+        os.replace(temporary, target)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    directory = os.open(
+        output_dir,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+    )
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+@kalshi.command("collect")
+def kalshi_collect(
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="Append-only Kalshi snapshot directory."),
+    ],
+    series_ticker: Annotated[
+        str | None,
+        typer.Option("--series-ticker", help="Kalshi series ticker scope."),
+    ] = None,
+    event_ticker: Annotated[
+        str | None,
+        typer.Option("--event-ticker", help="Kalshi event ticker scope."),
+    ] = None,
+) -> None:
+    """Collect one Kalshi demo markets snapshot; never place orders."""
+    from datetime import UTC, datetime
+
+    from jev_trading_lab.kalshi.client import KalshiDemoClient, load_credentials
+    from jev_trading_lab.kalshi.collector import collect_markets
+
+    exporter = MetricsExporter()
+    metrics_path = output_dir / _KALSHI_METRICS_NAME
+    restored = False
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        _restore_kalshi_metrics(exporter, metrics_path)
+        restored = True
+        if not (series_ticker or "").strip() and not (event_ticker or "").strip():
+            raise ValueError("series_ticker or event_ticker is required")
+        credentials = load_credentials()
+        client = KalshiDemoClient(credentials)
+        write_time = datetime.now(UTC)
+        snapshots = collect_markets(
+            client,
+            store_path=output_dir / "kalshi-snapshots.jsonl",
+            write_time=write_time,
+            exporter=exporter,
+            series_ticker=series_ticker,
+            event_ticker=event_ticker,
+        )
+        _write_kalshi_metrics(output_dir, exporter.render())
+    except Exception as error:
+        if restored:
+            try:
+                _write_kalshi_metrics(output_dir, exporter.render())
+            except Exception as write_error:
+                typer.echo(_kalshi_cli_error(write_error), err=True)
+                raise typer.Exit(code=1) from None
+        typer.echo(_kalshi_cli_error(error), err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(
+        json.dumps(
+            {"collected": len(snapshots), "venue": "kalshi"},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    )
 
 
 def main() -> None:
