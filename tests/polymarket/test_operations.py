@@ -2132,18 +2132,94 @@ def test_process_sample_is_exactly_once_immediately_before_terminal(
                 append_operation(invalid_root, value)
 
 
-def _pid_is_running(pid: int) -> bool:
+_DEAD_PID_STATES = frozenset({"Z", "X"})
+
+
+def _read_pid_stat(pid: int) -> tuple[str, str] | None:
     try:
-        state = Path(f"/proc/{pid}/stat").read_text(encoding="ascii").split()[2]
-    except FileNotFoundError:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    close = text.rfind(")")
+    if close < 0:
+        return None
+    fields = text[close + 2 :].split()
+    if len(fields) < 20:
+        return None
+    return fields[0], fields[19]
+
+
+def _pid_is_running(pid: int, *, starttime: str | None = None) -> bool:
+    parsed = _read_pid_stat(pid)
+    if parsed is None:
         return False
-    return state != "Z"
+    state, observed_start = parsed
+    if state in _DEAD_PID_STATES:
+        return False
+    if starttime is not None and observed_start != starttime:
+        return False
+    return True
+
+
+def test_pid_helper_treats_process_lookup_error_as_not_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def raise_lookup(self: Path, encoding: str | None = None) -> str:
+        raise ProcessLookupError
+
+    monkeypatch.setattr(Path, "read_text", raise_lookup)
+    assert _pid_is_running(1) is False
+
+
+def test_pid_helper_treats_dead_and_zombie_states_as_not_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_stat(state: str):
+        def read_text(self: Path, encoding: str | None = None) -> str:
+            rest = " ".join(["0"] * 18 + ["99"])
+            return f"1 (python) {state} {rest}"
+
+        return read_text
+
+    monkeypatch.setattr(Path, "read_text", fake_stat("Z"))
+    assert _pid_is_running(1) is False
+    monkeypatch.setattr(Path, "read_text", fake_stat("X"))
+    assert _pid_is_running(1) is False
+    monkeypatch.setattr(Path, "read_text", fake_stat("S"))
+    assert _pid_is_running(1) is True
+
+
+def test_pid_helper_does_not_treat_permission_error_as_not_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def raise_permission(self: Path, encoding: str | None = None) -> str:
+        raise PermissionError
+
+    monkeypatch.setattr(Path, "read_text", raise_permission)
+    with pytest.raises(PermissionError):
+        _pid_is_running(1)
+
+
+def test_pid_helper_treats_reused_pid_as_original_not_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def read_text(self: Path, encoding: str | None = None) -> str:
+        rest = " ".join(["0"] * 18 + ["100"])
+        return f"1 (python) S {rest}"
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    assert _pid_is_running(1, starttime="99") is False
+    assert _pid_is_running(1, starttime="100") is True
 
 
 def _wait_until_process_stops(pid: int) -> None:
+    parsed = _read_pid_stat(pid)
+    if parsed is None or parsed[0] in _DEAD_PID_STATES:
+        return
+    starttime = parsed[1]
     deadline = time.monotonic() + 1.0
     while time.monotonic() < deadline:
-        if not _pid_is_running(pid):
+        if not _pid_is_running(pid, starttime=starttime):
             return
         time.sleep(0.01)
     pytest.fail(f"process {pid} survived bounded command cleanup")
