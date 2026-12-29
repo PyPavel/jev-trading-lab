@@ -1,0 +1,284 @@
+"""Secure stdlib HTTP transport for the paper-only Alpaca adapter.
+
+The production opener uses ``http.client`` with timeouts, refuses every 3xx
+so auth headers never follow a redirect, and never reads a live-mode flag or
+environment override. Tests inject a fake transport; they never open sockets.
+"""
+
+from __future__ import annotations
+
+import http.client
+import ssl
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
+from typing import Final, Protocol
+from urllib.parse import urlsplit
+
+PAPER_BASE_URL: Final[str] = "https://paper-api.alpaca.markets"
+PAPER_HOST: Final[str] = "paper-api.alpaca.markets"
+LIVE_HOST: Final[str] = "api.alpaca.markets"
+MAX_RESPONSE_BYTES: Final[int] = 2 * 1024 * 1024
+DEFAULT_TIMEOUT_SECONDS: Final[float] = 10.0
+DEFAULT_MAX_ATTEMPTS: Final[int] = 4
+DEFAULT_INITIAL_BACKOFF_SECONDS: Final[float] = 0.05
+DEFAULT_BACKOFF_MULTIPLIER: Final[float] = 2.0
+DEFAULT_MAX_BACKOFF_SECONDS: Final[float] = 2.0
+
+
+class BrokerHttpError(RuntimeError):
+    """Base class for broker HTTP failures. Messages never include secrets."""
+
+
+class BrokerConfigError(BrokerHttpError, ValueError):
+    """Paper endpoint, credentials, or constructor inputs are invalid."""
+
+
+class BrokerRedirectError(BrokerHttpError):
+    """A 3xx response was refused so signed headers cannot leave the paper host."""
+
+
+class BrokerTimeoutError(BrokerHttpError, TimeoutError):
+    """The broker request timed out."""
+
+
+class BrokerAuthError(BrokerHttpError):
+    """HTTP 401 or 403. Not retried."""
+
+
+class BrokerProtocolError(BrokerHttpError, ValueError):
+    """The broker returned a malformed or unexpected payload."""
+
+
+@dataclass(frozen=True, slots=True)
+class HttpRequest:
+    method: str
+    url: str
+    headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+    body: bytes | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class HttpResponse:
+    status_code: int
+    headers: Mapping[str, str] = field(repr=False)
+    body: bytes = field(repr=False)
+
+
+class HttpTransport(Protocol):
+    def __call__(self, request: HttpRequest) -> HttpResponse: ...
+
+
+def validate_paper_base_url(url: object) -> str:
+    """Accept only the exact Alpaca paper origin. Refuse live and look-alike hosts."""
+
+    if type(url) is not str:
+        raise BrokerConfigError("paper base URL is invalid")
+    if url != url.strip() or not url:
+        raise BrokerConfigError("paper base URL is invalid")
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    if (
+        parsed.scheme != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port not in {None, 443}
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in {"", "/"}
+        or host != PAPER_HOST
+        or "@" in parsed.netloc
+    ):
+        raise BrokerConfigError("Alpaca adapter is paper-only")
+    return PAPER_BASE_URL
+
+
+def _header_map(headers: Mapping[str, str]) -> dict[str, str]:
+    return {str(key).lower(): str(value) for key, value in headers.items()}
+
+
+class SecureHttpTransport:
+    """One-attempt HTTPS transport pinned to the paper host, with no redirects."""
+
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        max_bytes: int = MAX_RESPONSE_BYTES,
+        connection_factory: Callable[..., http.client.HTTPSConnection] | None = None,
+    ) -> None:
+        if timeout_seconds <= 0 or max_bytes <= 0:
+            raise BrokerConfigError("transport bounds must be positive")
+        self.timeout_seconds = timeout_seconds
+        self.max_bytes = max_bytes
+        self._connection_factory = connection_factory
+
+    def __call__(self, request: HttpRequest) -> HttpResponse:
+        parsed = urlsplit(request.url)
+        host = parsed.hostname or ""
+        if (
+            parsed.scheme != "https"
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port not in {None, 443}
+            or parsed.fragment
+            or host != PAPER_HOST
+            or "@" in parsed.netloc
+        ):
+            raise BrokerConfigError("Alpaca adapter is paper-only")
+        if request.method not in {"GET", "POST", "DELETE"}:
+            raise BrokerConfigError("broker transport method is not allowed")
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+        connection = self._open_connection()
+        try:
+            connection.request(
+                request.method,
+                target,
+                body=request.body,
+                headers=dict(request.headers),
+            )
+            response = connection.getresponse()
+            status = int(response.status)
+            if 300 <= status < 400:
+                response.read(min(65536, self.max_bytes))
+                raise BrokerRedirectError("broker redirect is forbidden")
+            body = response.read(self.max_bytes + 1)
+            if len(body) > self.max_bytes:
+                raise BrokerProtocolError("broker response exceeds byte limit")
+            return HttpResponse(
+                status_code=status,
+                headers=_header_map(
+                    {key: value for key, value in response.getheaders()}
+                ),
+                body=body,
+            )
+        except BrokerHttpError:
+            raise
+        except TimeoutError as error:
+            raise BrokerTimeoutError("broker request timed out") from error
+        except (OSError, ssl.SSLError, http.client.HTTPException) as error:
+            raise BrokerHttpError("broker HTTPS request failed") from error
+        finally:
+            connection.close()
+
+    def _open_connection(self) -> http.client.HTTPSConnection:
+        if self._connection_factory is not None:
+            return self._connection_factory(PAPER_HOST, timeout=self.timeout_seconds)
+        context = ssl.create_default_context()
+        return http.client.HTTPSConnection(
+            PAPER_HOST,
+            port=443,
+            timeout=self.timeout_seconds,
+            context=context,
+        )
+
+
+def parse_retry_after_seconds(headers: Mapping[str, str]) -> float | None:
+    raw = _header_map(headers).get("retry-after")
+    if raw is None or raw == "":
+        return None
+    if raw.isascii() and raw.isdigit():
+        return float(int(raw))
+    try:
+        parsed = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    delay = parsed.timestamp() - time.time()
+    if delay < 0:
+        return 0.0
+    return delay
+
+
+@dataclass(frozen=True, slots=True)
+class RetryPolicy:
+    """Bounded exponential backoff for 429, 5xx, and timeouts."""
+
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS
+    initial_backoff_seconds: float = DEFAULT_INITIAL_BACKOFF_SECONDS
+    backoff_multiplier: float = DEFAULT_BACKOFF_MULTIPLIER
+    max_backoff_seconds: float = DEFAULT_MAX_BACKOFF_SECONDS
+
+    def __post_init__(self) -> None:
+        if type(self.max_attempts) is not int or not 1 <= self.max_attempts <= 8:
+            raise BrokerConfigError("max_attempts must be an int in 1..8")
+        if self.initial_backoff_seconds <= 0 or self.backoff_multiplier < 1:
+            raise BrokerConfigError("retry backoff bounds are invalid")
+        if self.max_backoff_seconds < self.initial_backoff_seconds:
+            raise BrokerConfigError("retry backoff bounds are invalid")
+
+    def delay_for_retry(
+        self, retry_index: int, *, retry_after_seconds: float | None = None
+    ) -> float:
+        computed = min(
+            self.max_backoff_seconds,
+            self.initial_backoff_seconds * (self.backoff_multiplier**retry_index),
+        )
+        if retry_after_seconds is None:
+            return computed
+        if retry_after_seconds < 0:
+            return computed
+        return min(self.max_backoff_seconds, max(computed, retry_after_seconds))
+
+
+class RetryingHttpClient:
+    """Apply bounded retries. 401/403 and other 4xx besides 429 are not retried."""
+
+    def __init__(
+        self,
+        transport: HttpTransport,
+        *,
+        retry_policy: RetryPolicy | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._transport = transport
+        self._retry_policy = retry_policy or RetryPolicy()
+        self._sleep = sleep_fn
+
+    def request(
+        self,
+        request: HttpRequest,
+        *,
+        retry_timeouts: bool = True,
+    ) -> HttpResponse:
+        last_error: Exception | None = None
+        attempts = self._retry_policy.max_attempts
+        for attempt in range(attempts):
+            try:
+                response = self._transport(request)
+            except BrokerRedirectError:
+                raise
+            except (BrokerTimeoutError, TimeoutError) as error:
+                last_error = error
+                if not retry_timeouts or attempt + 1 >= attempts:
+                    if isinstance(error, BrokerTimeoutError):
+                        raise
+                    raise BrokerTimeoutError("broker request timed out") from error
+                self._sleep(self._retry_policy.delay_for_retry(attempt))
+                continue
+            except BrokerHttpError:
+                raise
+            status = response.status_code
+            if 300 <= status < 400:
+                raise BrokerRedirectError("broker redirect is forbidden")
+            if status == 401:
+                raise BrokerAuthError("broker authentication failed")
+            if status == 403:
+                return response
+            retryable = status == 429 or status >= 500
+            if retryable and attempt + 1 < attempts:
+                retry_after = parse_retry_after_seconds(response.headers)
+                self._sleep(
+                    self._retry_policy.delay_for_retry(
+                        attempt, retry_after_seconds=retry_after
+                    )
+                )
+                continue
+            if retryable:
+                raise BrokerHttpError("broker request failed after retries")
+            return response
+        if last_error is not None:
+            raise BrokerTimeoutError("broker request timed out") from last_error
+        raise BrokerHttpError("broker request failed after retries")
