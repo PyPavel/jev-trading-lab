@@ -18,10 +18,21 @@ from jev_trading_lab.broker.alpaca_paper import (
     AlpacaPaperAdapter,
     load_alpaca_credentials,
 )
+from jev_trading_lab.broker.credentials import (
+    AlpacaCredentials as CredentialsModuleCredentials,
+)
+from jev_trading_lab.broker.credentials import (
+    load_alpaca_credentials as load_credentials_from_module,
+)
 from jev_trading_lab.broker.http import BrokerConfigError
 
 SECRET_VALUE = "super-secret-key-do-not-leak"
 KEY_VALUE = "visible-looking-key-id-do-not-leak"
+
+
+def test_credentials_are_reexported_from_alpaca_paper() -> None:
+    assert AlpacaCredentials is CredentialsModuleCredentials
+    assert load_alpaca_credentials is load_credentials_from_module
 
 
 def _assert_secret_path_not_leaked(error: BaseException, path: Path) -> None:

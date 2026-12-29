@@ -373,7 +373,7 @@ def test_alpaca_failure_does_not_silently_fall_back_to_yahoo(
     def boom(*_a: object, **_k: object) -> Quote:
         raise BrokerHttpError("alpaca down")
 
-    def yahoo(_symbol: str) -> Quote:
+    def yahoo(_symbol: str, **_k: object) -> Quote:
         called["yahoo"] = True
         return Quote(price=1, ts_utc=CLOCK, source="yahoo_chart_v8.regularMarket")
 
@@ -891,6 +891,99 @@ def test_json_prices_are_decimal_before_micros_conversion(
     assert quote.price == 173_060_000
     assert seen
     assert all(type(value) is Decimal for value in seen)
+
+
+def test_yahoo_quote_path_uses_injected_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jev_trading_lab.stocks import alpaca_quotes
+    from jev_trading_lab.stocks import slice as stock_slice
+
+    payload = json.loads(
+        (FIXTURES / "yahoo-aapl-chart-v8-2026-12-08.json").read_text(encoding="utf-8")
+    )
+    raw = json.dumps(payload).encode("utf-8")
+
+    class _YahooResponse:
+        status = 200
+
+        def __init__(self) -> None:
+            self.headers = self
+
+        def get_content_type(self) -> str:
+            return "application/json"
+
+        def __enter__(self) -> _YahooResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, _limit: int) -> bytes:
+            return raw
+
+    seen: list[datetime] = []
+
+    def clock() -> datetime:
+        seen.append(CLOCK)
+        return CLOCK
+
+    monkeypatch.setattr(
+        stock_slice.urllib.request,
+        "urlopen",
+        lambda *_a, **_k: _YahooResponse(),
+    )
+    quote = alpaca_quotes.fetch_paper_quote(
+        "AAPL",
+        provider="yahoo",
+        clock=clock,
+    )
+    assert seen
+    assert quote.source == "yahoo_chart_v8.regularMarket"
+    snapshot = stock_slice._fetch_quote("AAPL", clock=clock)
+    assert snapshot["age_seconds"] == max(
+        0, int((CLOCK - quote.ts_utc).total_seconds())
+    )
+
+
+def test_yahoo_naive_clock_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    from jev_trading_lab.stocks import alpaca_quotes
+    from jev_trading_lab.stocks import slice as stock_slice
+
+    payload = json.loads(
+        (FIXTURES / "yahoo-aapl-chart-v8-2026-12-08.json").read_text(encoding="utf-8")
+    )
+    raw = json.dumps(payload).encode("utf-8")
+
+    class _YahooResponse:
+        status = 200
+
+        def __init__(self) -> None:
+            self.headers = self
+
+        def get_content_type(self) -> str:
+            return "application/json"
+
+        def __enter__(self) -> _YahooResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, _limit: int) -> bytes:
+            return raw
+
+    monkeypatch.setattr(
+        stock_slice.urllib.request,
+        "urlopen",
+        lambda *_a, **_k: _YahooResponse(),
+    )
+    with pytest.raises(ValueError, match="clock"):
+        alpaca_quotes.fetch_paper_quote(
+            "AAPL",
+            provider="yahoo",
+            clock=lambda: datetime(2026, 12, 8, 16, 52, 40),
+        )
 
 
 def test_stocks_alpaca_quotes_does_not_import_llm_or_kalshi() -> None:

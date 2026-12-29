@@ -67,3 +67,12 @@ def test_dunder_import_literal_is_detected() -> None:
 def test_non_literal_dynamic_import_is_flagged(source: str) -> None:
     scan = scan_imported_modules(ast.parse(source), package=_KALSHI_PACKAGE)
     assert scan.non_literal_dynamic_imports
+
+
+def test_star_import_is_recorded_per_node() -> None:
+    scan = scan_imported_modules(
+        ast.parse("from ... import *\n"), package="jev_trading_lab.stocks.alpaca_quotes"
+    )
+    assert scan.records
+    assert scan.records[0].star
+    assert scan.records[0].kind == "from"

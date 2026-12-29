@@ -12,7 +12,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal
 from http.client import HTTPException, IncompleteRead
 from pathlib import Path
@@ -125,6 +125,21 @@ def _symbols(value: str) -> tuple[str, ...]:
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def _clock_now(clock: Callable[[], datetime] | None = None) -> datetime:
+    now = (_utc_now if clock is None else clock)()
+    try:
+        tzinfo = now.tzinfo
+        offset = now.utcoffset()
+    except AttributeError as error:
+        raise ValueError("clock must return a datetime") from error
+    if tzinfo is None or offset is None:
+        raise ValueError("clock must return a timezone-aware datetime")
+    aware = now.astimezone(UTC)
+    if aware.utcoffset() != timedelta(0):
+        raise ValueError("clock must return a UTC datetime")
+    return aware
 
 
 def _reject_quote(symbol: str, reasons: list[str]) -> NoReturn:
@@ -317,7 +332,9 @@ def _validate_quotes(
     return sorted(quotes, key=lambda quote: quote["symbol"])
 
 
-def _fetch_quote(symbol: str) -> SnapshotQuote:
+def _fetch_quote(
+    symbol: str, *, clock: Callable[[], datetime] | None = None
+) -> SnapshotQuote:
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range=5d"
     request = urllib.request.Request(url, headers={"User-Agent": "jev-trading-lab/0.1"})
     started = time.perf_counter_ns()
@@ -343,7 +360,7 @@ def _fetch_quote(symbol: str) -> SnapshotQuote:
         raise
     except (KeyError, IndexError, TypeError, ValueError) as error:
         raise ValueError("Yahoo chart response was invalid") from error
-    now = _utc_now()
+    now = _clock_now(clock)
     return {
         "symbol": symbol,
         "timestamp": trade.ts_utc.isoformat().replace("+00:00", "Z"),
