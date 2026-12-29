@@ -270,7 +270,7 @@ def test_rejected_labels_and_quote_ages_do_not_change_series() -> None:
 
 
 def test_quote_rejections_total_accepts_every_dictionary_reason_and_venue() -> None:
-    assert len(QUOTE_REJECTION_REASONS) == 8
+    assert len(QUOTE_REJECTION_REASONS) == 12
     exporter = MetricsExporter()
     for venue in sorted(VENUES):
         for reason in sorted(QUOTE_REJECTION_REASONS):

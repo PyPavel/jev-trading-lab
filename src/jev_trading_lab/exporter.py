@@ -48,6 +48,10 @@ QUOTE_REJECTION_REASONS = frozenset(
         "outside_session",
         "missing_regular_market_time",
         "missing_fetch_time",
+        "sentinel_timestamp",
+        "empty_quote",
+        "zero_quote",
+        "crossed_quote",
     }
 )
 P1_METRIC_NAMES = frozenset(
