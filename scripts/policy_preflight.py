@@ -63,7 +63,7 @@ EXPECTED_SOURCE_HASHES = {
         "63ac2370e453ee66f9f0fa17ad546c7b70f7fb5a0cfed133a32d7955bdfa0ff0"
     ),
     "src/jev_trading_lab/broker/alpaca_paper.py": (
-        "faab9d624683db42f7721c5deb8d5423098fd5e3dc5fc1a13b581bf78418c91a"
+        "383983284dbc5709362a74f8f39aa69b4b2f974aa443a0dc70f5becaac3fe97a"
     ),
     "src/jev_trading_lab/broker/http.py": (
         "06e70f561ed198b9f3dbeb2a1afc61f5e226f7b6be251e36da2ec11693fd5edd"
@@ -117,7 +117,7 @@ EXPECTED_SOURCE_HASHES = {
         "6ef0853f0cbd68e45fee16da715db8603365673e725e753441b901f0d1adeaf4"
     ),
     "src/jev_trading_lab/kalshi/client.py": (
-        "da7f2ba61a645a4c42f335ab71fe253cd92571b529d06c01aef48757054359d8"
+        "73462c3cdc472f67cac623b430fbb5b1aa9a92767f8d684bf7526003da3c2582"
     ),
     "src/jev_trading_lab/kalshi/collector.py": (
         "b3fa2d2a8c1259f818fb82ca30df3337cb31101ae3a75fd0502a9dc707587141"

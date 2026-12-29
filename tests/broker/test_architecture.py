@@ -1,28 +1,27 @@
 from __future__ import annotations
 
-import ast
 from pathlib import Path
+
+from tests._import_boundaries import ImportScan, scan_imported_modules_from_path
 
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src/jev_trading_lab"
+SRC_ROOT = ROOT / "src"
 
 
-def _imported_modules(path: Path) -> list[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    modules: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            modules.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            modules.append(node.module)
-            modules.extend(f"{node.module}.{alias.name}" for alias in node.names)
-    return modules
+def _scan(path: Path) -> ImportScan:
+    return scan_imported_modules_from_path(path, src_root=SRC_ROOT)
 
 
 def test_llm_and_risk_do_not_import_broker() -> None:
     for package in ("llm", "risk"):
         for path in sorted((SRC / package).rglob("*.py")):
-            for module in _imported_modules(path):
+            scan = _scan(path)
+            assert not scan.non_literal_dynamic_imports, (
+                f"{path.relative_to(ROOT)} uses non-literal dynamic import: "
+                f"{scan.non_literal_dynamic_imports}"
+            )
+            for module in scan.modules:
                 assert "broker" not in module.split("."), (
                     f"{path.relative_to(ROOT)} imports {module}"
                 )
@@ -31,7 +30,25 @@ def test_llm_and_risk_do_not_import_broker() -> None:
 
 def test_broker_does_not_import_llm() -> None:
     for path in sorted((SRC / "broker").rglob("*.py")):
-        for module in _imported_modules(path):
+        scan = _scan(path)
+        assert not scan.non_literal_dynamic_imports, (
+            f"{path.relative_to(ROOT)} uses non-literal dynamic import: "
+            f"{scan.non_literal_dynamic_imports}"
+        )
+        for module in scan.modules:
             segments = module.split(".")
             assert "llm" not in segments, f"{path.name} imports {module}"
             assert not module.startswith("jev_trading_lab.llm")
+
+
+def test_broker_does_not_import_kalshi() -> None:
+    for path in sorted((SRC / "broker").rglob("*.py")):
+        scan = _scan(path)
+        assert not scan.non_literal_dynamic_imports, (
+            f"{path.relative_to(ROOT)} uses non-literal dynamic import: "
+            f"{scan.non_literal_dynamic_imports}"
+        )
+        for module in scan.modules:
+            segments = module.split(".")
+            assert "kalshi" not in segments, f"{path.name} imports {module}"
+            assert not module.startswith("jev_trading_lab.kalshi")

@@ -140,10 +140,18 @@ def _validate_credential_value(value: object, *, variable: str) -> str:
 
 def _read_secret_file(path: str, *, variable: str) -> str:
     flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    open_failed = False
+    descriptor = -1
     try:
         descriptor = os.open(path, flags)
     except OSError:
-        raise _credential_error(variable) from None
+        open_failed = True
+    if open_failed:
+        raise _credential_error(variable)
+    read_failed = False
+    decode_failed = False
+    raw = b""
+    metadata: os.stat_result | None = None
     try:
         metadata = os.fstat(descriptor)
         if (
@@ -161,9 +169,11 @@ def _read_secret_file(path: str, *, variable: str) -> str:
     except BrokerConfigError:
         raise
     except OSError:
-        raise _credential_error(variable) from None
+        read_failed = True
     finally:
         os.close(descriptor)
+    if read_failed or metadata is None:
+        raise _credential_error(variable)
     if len(raw) != metadata.st_size:
         raise _credential_error(variable)
     if raw.endswith(b"\n"):
@@ -175,7 +185,10 @@ def _read_secret_file(path: str, *, variable: str) -> str:
     try:
         value = raw.decode("utf-8")
     except UnicodeDecodeError:
-        raise _credential_error(variable) from None
+        decode_failed = True
+        value = ""
+    if decode_failed:
+        raise _credential_error(variable)
     return _validate_credential_value(value, variable=variable)
 
 
