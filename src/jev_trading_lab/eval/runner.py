@@ -2110,6 +2110,11 @@ def _build_portfolio_risk_state(
             )
 
     positions_notional: dict[str, int] = {}
+    positions_quantity: dict[str, int] = {}
+    for pos in portfolio.positions:
+        if pos.qty_units == 0:
+            continue
+        positions_quantity[pos.instrument_id] = pos.qty_units
     all_symbols = (
         set(filled_notional) | set(pending_buy_notional) | set(pending_sell_notional)
     )
@@ -2125,12 +2130,16 @@ def _build_portfolio_risk_state(
         effective = short_case if abs(short_case) > abs(long_case) else long_case
         if effective != 0:
             positions_notional[sym] = effective
+            # Pending-only exposure is not filled inventory; record 0 so the
+            # risk layer does not treat missing quantity as unknown.
+            positions_quantity.setdefault(sym, 0)
 
     return PortfolioRiskState(
         equity_micros=portfolio.equity_micros,
         peak_equity_micros=peak_equity_micros,
         day_start_equity_micros=day_start_equity_micros,
         positions_notional_micros=positions_notional,
+        positions_quantity_micros=positions_quantity,
     )
 
 

@@ -28,6 +28,7 @@ from jev_trading_lab.core.time import datetime_to_utc_us, validate_utc_us
 
 MICRO: Final[int] = 1_000_000
 BPS_SCALE: Final[int] = 10_000
+MAX_FUTURE_SKEW_US: Final[int] = 2_000_000
 MIN_INT64: Final[int] = -(2**63)
 MAX_INT64: Final[int] = 2**63 - 1
 MAX_RATIONALE_LENGTH: Final[int] = 2_000
@@ -150,6 +151,7 @@ class RiskRejectionReason(StrEnum):
     NON_POSITIVE_EQUITY = "NON_POSITIVE_EQUITY"
     ZERO_APPROVED_QUANTITY = "ZERO_APPROVED_QUANTITY"
     SHORT_SELLING_NOT_ALLOWED = "SHORT_SELLING_NOT_ALLOWED"
+    RISK_STATE_UNAVAILABLE = "RISK_STATE_UNAVAILABLE"
 
 
 def _coerce_signal_side(value: object) -> SignalSide:
@@ -445,6 +447,7 @@ class PortfolioRiskState:
     peak_equity_micros: int
     day_start_equity_micros: int
     positions_notional_micros: Mapping[str, int] = MappingProxyType({})
+    positions_quantity_micros: Mapping[str, int] = MappingProxyType({})
 
     def __post_init__(self) -> None:
         _require_int(self.equity_micros, name="equity_micros")
@@ -466,6 +469,24 @@ class PortfolioRiskState:
             raise ValueError("gross exposure exceeds signed 64-bit integer range")
         ordered = {sym: normalized[sym] for sym in sorted(normalized)}
         object.__setattr__(self, "positions_notional_micros", MappingProxyType(ordered))
+        if not isinstance(self.positions_quantity_micros, Mapping):
+            raise TypeError("positions_quantity_micros must be a mapping")
+        quantities: dict[str, int] = {}
+        for raw_symbol, raw_qty in self.positions_quantity_micros.items():
+            sym = normalize_symbol(raw_symbol, name="position quantity symbol")
+            if sym in quantities:
+                raise ValueError(
+                    f"duplicate normalized symbol in positions_quantity_micros: {sym!r}"
+                )
+            qty = _require_int(
+                raw_qty,
+                name=f"positions_quantity_micros[{sym!r}]",
+            )
+            quantities[sym] = qty
+        ordered_qty = {sym: quantities[sym] for sym in sorted(quantities)}
+        object.__setattr__(
+            self, "positions_quantity_micros", MappingProxyType(ordered_qty)
+        )
 
     @property
     def gross_exposure_micros(self) -> int:
@@ -476,6 +497,10 @@ class PortfolioRiskState:
         """Return signed position notional in micros for ``symbol`` (``0`` if flat)."""
         return self.positions_notional_micros.get(normalize_symbol(symbol), 0)
 
+    def position_quantity_micros(self, symbol: str) -> int:
+        """Return signed held quantity in micro-units for ``symbol`` (``0`` if flat)."""
+        return self.positions_quantity_micros.get(normalize_symbol(symbol), 0)
+
     def to_canonical(self) -> dict[str, CanonicalValue]:
         return {
             "day_start_equity_micros": self.day_start_equity_micros,
@@ -485,6 +510,10 @@ class PortfolioRiskState:
             "positions_notional_micros": {
                 sym: self.positions_notional_micros[sym]
                 for sym in sorted(self.positions_notional_micros)
+            },
+            "positions_quantity_micros": {
+                sym: self.positions_quantity_micros[sym]
+                for sym in sorted(self.positions_quantity_micros)
             },
         }
 

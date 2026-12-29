@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 from jev_trading_lab.core.ids import canonical_json_bytes
 from jev_trading_lab.core.time import datetime_to_utc_us
 from jev_trading_lab.exporter import MetricsExporter
+from jev_trading_lab.risk.contracts import MAX_FUTURE_SKEW_US
 from jev_trading_lab.stocks.calendar import CALENDAR_TIMEZONE, XnysCalendar
 
 DEFAULT_SYMBOLS: Final = ("AAPL", "MSFT", "NVDA")
@@ -59,7 +60,7 @@ class QuoteRejected(ValueError):
         super().__init__(f"quote rejected: {symbol}: {','.join(reasons)}")
 
 
-MAX_FUTURE_SKEW_S: Final = 2.0
+MAX_FUTURE_SKEW_S: Final = MAX_FUTURE_SKEW_US // 1_000_000
 _LOGGER = logging.getLogger(__name__)
 _XNYS: XnysCalendar | None = None
 
