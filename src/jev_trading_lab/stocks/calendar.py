@@ -24,7 +24,7 @@ from jev_trading_lab.core.time import (
 CALENDAR_PACKAGE_NAME: Final = "exchange-calendars"
 CALENDAR_PACKAGE_VERSION: Final = "4.11.2"
 CALENDAR_LOCK_SHA256: Final = (
-    "00082d4360e31d44dcaf5276dd918397462b43b783e2073aef96fe42fde72c3b"
+    "a9410aa1f08bad6e9121401f6b13be732398e292f18ae80de74168f8ec2128f1"
 )
 CALENDAR_ARTIFACT_NAME: Final = "xnys-schedule-2020-2036.json"
 CALENDAR_ARTIFACT_SHA256: Final = (

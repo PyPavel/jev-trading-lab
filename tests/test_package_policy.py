@@ -150,6 +150,7 @@ _APPROVED_SOURCE_DIRS = frozenset(
         "src/jev_trading_lab/artifacts",
         "src/jev_trading_lab/core",
         "src/jev_trading_lab/eval",
+        "src/jev_trading_lab/kalshi",
         "src/jev_trading_lab/llm",
         "src/jev_trading_lab/persistence",
         "src/jev_trading_lab/persistence/schema",
@@ -161,7 +162,7 @@ _APPROVED_SOURCE_DIRS = frozenset(
 _APPROVED_CONFIG_DIRS = frozenset({"config"})
 _APPROVED_CONFIG_HASHES = {
     "config/phase1.example.json": (
-        "e07706b861551f8e40a8c09c4d8c825fa2a81cf1989402911dfb4dd3375a868a"
+        "47d7f1ac558d13c8153b2f2b4e68d42cfee638407680707822ff80a43de13fad"
     )
 }
 _APPROVED_OPERATIONAL_HASHES = {
@@ -180,7 +181,7 @@ _APPROVED_SOURCE_HASHES = {
         "583ff05fc923ac30ef5cd0e9c44271e53746a65e312f53f112ec1b49e827647b"
     ),
     "src/jev_trading_lab/cli.py": (
-        "d588408113895c91941e5771a8c5b185f328aa3f244f8982de82ab2021259079"
+        "1c859064309de7a3786120013c7074d3e19f0b0ea08baa032d95b93da08ccaaf"
     ),
     "src/jev_trading_lab/core/ids.py": (
         "0e73742a406e112f269e7b8d5fd205c448eb4fbf49541cab3c669bf7b4dc0dd4"
@@ -226,6 +227,15 @@ _APPROVED_SOURCE_HASHES = {
     ),
     "src/jev_trading_lab/eval/walk_forward.py": (
         "14cbd831ff32ea72711a746404b592b561bae27ab20b7b8248bfb316fdb80c7e"
+    ),
+    "src/jev_trading_lab/kalshi/__init__.py": (
+        "6ef0853f0cbd68e45fee16da715db8603365673e725e753441b901f0d1adeaf4"
+    ),
+    "src/jev_trading_lab/kalshi/client.py": (
+        "da7f2ba61a645a4c42f335ab71fe253cd92571b529d06c01aef48757054359d8"
+    ),
+    "src/jev_trading_lab/kalshi/collector.py": (
+        "b3fa2d2a8c1259f818fb82ca30df3337cb31101ae3a75fd0502a9dc707587141"
     ),
     "src/jev_trading_lab/llm/__init__.py": (
         "8e9d86b683efdf6546d38e45a4aa74ec73f5df50087816f863d7f52114351d4b"
@@ -333,7 +343,7 @@ _APPROVED_SOURCE_HASHES = {
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
     "src/jev_trading_lab/stocks/calendar.py": (
-        "e3d7ac5ce398011a2d9a955690a29ae3c30ff5cda9562d4aca52ff1b068be8ee"
+        "dc01a8b8c493b23dbc6dce77d382872f146e884276ab2371a35184cd96d7015f"
     ),
     "src/jev_trading_lab/stocks/control.py": (
         "e944d619e5553bf22cc8d0b48cfbc2b6c3efa2616d3a9948c2435b81a24d5741"
@@ -432,12 +442,13 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "c39f3bf201e7e75a7636184ed4e9d32e07cc491af722c78ddf78540a4a93b8cf"
+    "f966d259325a6120450893e78bb911108405f9144b663aac73aaf5aa3f5af246"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "e55fd431bec0bae51222cb1dedecacd561a3e55723bd83d26138ac92a0c8690c"
+    "2a0cea0b7d8248355ac13f5b56d32ad0018aef65f4317f8ffabc76d7e49bf36c"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
+    "cryptography>=43,<51",
     "exchange-calendars==4.11.2",
     "prometheus-client>=0.21,<1",
     "psycopg2-binary>=2.9,<3",
@@ -740,6 +751,7 @@ def _runtime_policy_violations(root: Path) -> list[str]:
     project_data = _project_data(root)
     project = project_data.get("project", {})
     allowed_runtime = {
+        "cryptography",
         "exchange-calendars",
         "prometheus-client",
         "psycopg2-binary",
@@ -1766,6 +1778,9 @@ def test_built_artifacts_exclude_repository_and_host_junk(tmp_path: Path) -> Non
         "jev_trading_lab/eval/runner.py",
         "jev_trading_lab/eval/stability.py",
         "jev_trading_lab/eval/walk_forward.py",
+        "jev_trading_lab/kalshi/__init__.py",
+        "jev_trading_lab/kalshi/client.py",
+        "jev_trading_lab/kalshi/collector.py",
         "jev_trading_lab/llm/__init__.py",
         "jev_trading_lab/llm/budget.py",
         "jev_trading_lab/llm/cache.py",
