@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "e55fd431bec0bae51222cb1dedecacd561a3e55723bd83d26138ac92a0c8690c  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "3dd70ac851da96db469717343e74f2ad79459b9a13ea9763430c51bf20a0b99b  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
@@ -82,7 +82,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "e55fd431bec0bae51222cb1dedecacd561a3e55723bd83d26138ac92a0c8690c  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "3dd70ac851da96db469717343e74f2ad79459b9a13ea9763430c51bf20a0b99b  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
@@ -124,3 +124,7 @@ jobs:
           -v "$PWD/deploy/prometheus:/etc/prometheus:ro"
           prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
           test rules /etc/prometheus/tests/trial_registry_test.yml
+      - name: Prometheus rule severity labels
+        run: python3 -I -B scripts/check_prometheus_rule_severity.py
+      - name: Severity gate must reject a planted bad-severity fixture
+        run: python3 -I -B scripts/check_prometheus_rule_severity.py --negative-control

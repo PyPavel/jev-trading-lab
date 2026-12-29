@@ -37,6 +37,9 @@ EXPECTED_CONFIG_HASHES = {
     )
 }
 EXPECTED_OPERATIONAL_HASHES = {
+    "scripts/check_prometheus_rule_severity.py": (
+        "4aa21431718ac3633f4958bb516a20b2d58f430e8474f7f67717cc1fd344dcf8"
+    ),
     "scripts/gitleaks_gate.sh": (
         "76582dfe657b5c1631b12346cb345ae0c3cc7a327e54c287117dd0b58fd68674"
     ),
@@ -507,6 +510,10 @@ jobs:
           -v "$PWD/deploy/prometheus:/etc/prometheus:ro"
           prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
           test rules /etc/prometheus/tests/trial_registry_test.yml
+      - name: Prometheus rule severity labels
+        run: python3 -I -B scripts/check_prometheus_rule_severity.py
+      - name: Severity gate must reject a planted bad-severity fixture
+        run: python3 -I -B scripts/check_prometheus_rule_severity.py --negative-control
 '''.encode()
 
 

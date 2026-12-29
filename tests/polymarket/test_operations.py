@@ -2437,14 +2437,20 @@ def test_bounded_runner_kills_same_group_descendant_after_parent_exits(
         "time.sleep(30)"
     )
     parent = (
-        "import subprocess,sys; "
+        "import pathlib,subprocess,sys,time; "
         f"subprocess.Popen((sys.executable, '-c', {descendant!r})); "
+        f"marker=pathlib.Path({str(pid_path)!r}); "
+        "[(time.sleep(0.01)) for _ in range(500) if not marker.exists()]; "
         "sys.exit(0)"
     )
 
     try:
         with pytest.raises(subprocess.TimeoutExpired):
-            operations._run_bounded((sys.executable, "-c", parent), timeout=0.2)
+            operations._run_bounded((sys.executable, "-c", parent), timeout=5.0)
+        deadline = time.monotonic() + 5.0
+        while not pid_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert pid_path.exists(), "descendant did not publish its pid"
         pid = int(pid_path.read_text(encoding="ascii"))
         _wait_until_process_stops(pid)
     finally:
