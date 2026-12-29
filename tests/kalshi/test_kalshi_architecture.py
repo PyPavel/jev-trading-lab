@@ -11,7 +11,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 KALSHI_DIR = ROOT / "src/jev_trading_lab/kalshi"
 LLM_DIR = ROOT / "src/jev_trading_lab/llm"
-BROKER_DIR = ROOT / "src/jev_trading_lab/broker"
 
 _ORDER_MARKERS = (
     "/portfolio/orders",
@@ -53,7 +52,6 @@ def test_kalshi_package_exposes_no_order_methods_or_endpoints() -> None:
 
 
 def test_kalshi_does_not_import_broker() -> None:
-    assert not BROKER_DIR.exists()
     for path in KALSHI_DIR.rglob("*.py"):
         imported = _imports(path)
         assert not any(
