@@ -32,6 +32,7 @@ def _state(
     peak_equity_micros: int | None = None,
     day_start_equity_micros: int | None = None,
     positions: dict[str, int] | None = None,
+    quantities: dict[str, int] | None = None,
 ) -> PortfolioRiskState:
     return PortfolioRiskState(
         equity_micros=equity_micros,
@@ -44,6 +45,7 @@ def _state(
             else day_start_equity_micros
         ),
         positions_notional_micros={} if positions is None else positions,
+        positions_quantity_micros={} if quantities is None else quantities,
     )
 
 
@@ -578,11 +580,11 @@ def test_stale_quote_c4_boundaries_missing_stale_future_and_invalid_price() -> N
     assert v_stale.status is RiskStatus.REJECTED
     assert v_stale.reasons == (RiskRejectionReason.STALE_QUOTE,)
 
-    # Future quote (quote_ts_us == now_ts_us + 1, NEVER clamped) -> FUTURE_QUOTE
+    # Future quote beyond the shared 2s skew -> FUTURE_QUOTE
     v_future = layer.evaluate(
         _signal(signal_id="q-future", target_notional_micros=5_000 * MICRO),
         state,
-        _quote(quote_ts_us=NOW_US + 1),
+        _quote(quote_ts_us=NOW_US + 2_000_000 + 1),
         now_ts_us=NOW_US,
     )
     assert v_future.status is RiskStatus.REJECTED

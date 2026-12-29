@@ -37,6 +37,7 @@ from jev_trading_lab.eval.runner import (
     JournalCorruptionError,
     JournalReplayMismatchError,
     JournalSecurityError,
+    _build_portfolio_risk_state,
     generate_offline_eval_bars,
     iter_decision_journal,
     read_decision_journal,
@@ -49,9 +50,11 @@ from jev_trading_lab.ledger import (
     MICRO,
     CostModel,
     ExecutionConfig,
+    LedgerSnapshot,
     MarketBar,
     Order,
     PortfolioLedger,
+    Position,
 )
 from jev_trading_lab.llm.budget import BudgetConfig, LLMBudgetEnforcer
 from jev_trading_lab.llm.cache import ReplayCache
@@ -61,7 +64,13 @@ from jev_trading_lab.llm.client import (
     OfflineMockTransport,
     TransportResponse,
 )
-from jev_trading_lab.risk.layer import RiskConfig
+from jev_trading_lab.risk.contracts import (
+    QuoteSnapshot,
+    RiskStatus,
+    Signal,
+    SignalSide,
+)
+from jev_trading_lab.risk.layer import DeterministicRiskLayer, RiskConfig
 from jev_trading_lab.trial_registry import (
     DSR_KINDS,
     verify_event_chain,
@@ -1613,3 +1622,80 @@ def test_mlflow_run_id_consistent_between_journal_logger_and_result(
             ),
             mlflow_logger=_mismatched_logger,
         )
+
+
+def _long_ledger_snapshot() -> LedgerSnapshot:
+    held_qty = 80 * MICRO
+    mark_px = 100 * MICRO
+    notional = 8_000 * MICRO
+    cash = 92_000 * MICRO
+    return LedgerSnapshot(
+        asof_ts=1_760_000_000_000_000,
+        event_seq=1,
+        initial_cash_micros=100_000 * MICRO,
+        cash_micros=cash,
+        positions_value_micros=notional,
+        equity_micros=100_000 * MICRO,
+        realized_pnl_micros=0,
+        unrealized_pnl_micros=0,
+        gross_realized_pnl_micros=0,
+        gross_unrealized_pnl_micros=0,
+        fees_total_micros=0,
+        slippage_total_micros=0,
+        llm_cost_total_micros=0,
+        positions=(
+            Position(
+                instrument_id="AAPL",
+                qty_units=held_qty,
+                cost_basis_micros=notional,
+                gross_cost_basis_micros=notional,
+            ),
+        ),
+        open_orders=(),
+        last_mark_micros={"AAPL": mark_px},
+    )
+
+
+def test_runner_partial_quantity_sell_approved_oversell_rejected() -> None:
+    snapshot = _long_ledger_snapshot()
+    state = _build_portfolio_risk_state(
+        snapshot,
+        peak_equity_micros=snapshot.equity_micros,
+        day_start_equity_micros=snapshot.equity_micros,
+    )
+    assert state.positions_quantity_micros["AAPL"] == 80 * MICRO
+    quote = QuoteSnapshot(
+        symbol="AAPL",
+        price_micros=100 * MICRO,
+        quote_ts_us=1_760_000_000_000_000,
+        source="pit_bar",
+    )
+    partial = DeterministicRiskLayer().evaluate(
+        Signal(
+            symbol="AAPL",
+            side=SignalSide.SELL,
+            asof_ts_us=1_760_000_000_000_000,
+            strategy_id="strat-1",
+            signal_id="runner-partial-qty",
+            quantity_micros=40 * MICRO,
+        ),
+        state,
+        quote,
+        now_ts_us=1_760_000_000_000_000,
+    )
+    assert partial.status is RiskStatus.APPROVED
+    oversell = DeterministicRiskLayer().evaluate(
+        Signal(
+            symbol="AAPL",
+            side=SignalSide.SELL,
+            asof_ts_us=1_760_000_000_000_000,
+            strategy_id="strat-1",
+            signal_id="runner-oversell-qty",
+            quantity_micros=80 * MICRO + 1,
+        ),
+        state,
+        quote,
+        now_ts_us=1_760_000_000_000_000,
+    )
+    assert oversell.status is RiskStatus.REJECTED
+    assert oversell.approved is False
