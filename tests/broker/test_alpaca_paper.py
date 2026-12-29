@@ -57,6 +57,29 @@ def test_duplicate_client_order_id_returns_the_same_broker_order() -> None:
     assert len(fake.orders) == 1
 
 
+def test_duplicate_422_retries_lookup_404_then_returns_order() -> None:
+    sleeps: list[float] = []
+    transport = ScriptedTransport(
+        [
+            json_response(
+                422,
+                {"message": "client_order_id must be unique", "code": 42210000},
+            ),
+            json_response(404, {"message": "order not found"}),
+            json_response(200, _order_payload()),
+        ]
+    )
+    adapter = AlpacaPaperAdapter(
+        transport=transport,
+        credentials=TEST_CREDENTIALS,
+        sleep_fn=sleeps.append,
+    )
+    order = adapter.submit_order(_request())
+    assert order.client_order_id == "cid-1"
+    assert [call.method for call in transport.calls] == ["POST", "GET", "GET"]
+    assert sleeps == [0.5]
+
+
 def test_timeout_after_send_looks_up_instead_of_resubmitting() -> None:
     fake = FakeAlpaca()
 

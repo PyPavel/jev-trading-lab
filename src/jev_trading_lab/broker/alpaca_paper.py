@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -138,7 +139,7 @@ def _validate_credential_value(value: object, *, variable: str) -> str:
 
 
 def _read_secret_file(path: str, *, variable: str) -> str:
-    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         descriptor = os.open(path, flags)
     except OSError:
@@ -154,6 +155,8 @@ def _read_secret_file(path: str, *, variable: str) -> str:
             or metadata.st_size > MAX_SECRET_BYTES
         ):
             raise _credential_error(variable)
+        current_flags = fcntl.fcntl(descriptor, fcntl.F_GETFL)
+        fcntl.fcntl(descriptor, fcntl.F_SETFL, current_flags & ~os.O_NONBLOCK)
         raw = os.read(descriptor, MAX_SECRET_BYTES + 1)
     except BrokerConfigError:
         raise
@@ -539,9 +542,7 @@ class AlpacaPaperAdapter:
             payload = self._decode_optional(response.body)
             reason = map_reject_reason(response.status_code, payload)
             if reason is BrokerRejectReason.DUPLICATE_CLIENT_ORDER_ID:
-                order = self.get_order_by_client_id(request.client_order_id)
-                require_order_matches_request(order, request)
-                return order
+                return self._lookup_after_uncertain_submit(request)
             raise BrokerRejectError(reason, status_code=response.status_code)
         order = self._order_from_response(response)
         require_order_matches_request(order, request)

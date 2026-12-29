@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 from pathlib import Path
 
 import pytest
@@ -102,6 +103,31 @@ def test_hardlink_secret_file_is_rejected(tmp_path: Path) -> None:
                 SECRET_FILE_ENV: str(secret_file),
             }
         )
+
+
+def test_fifo_secret_file_fails_immediately_without_writer(tmp_path: Path) -> None:
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo, 0o600)
+    secret_file = _write_secret(tmp_path / "secret", SECRET_VALUE)
+
+    def _on_alarm(_signum: int, _frame: object) -> None:
+        raise TimeoutError("FIFO secret open hung")
+
+    previous = signal.signal(signal.SIGALRM, _on_alarm)
+    signal.alarm(2)
+    try:
+        with pytest.raises(BrokerConfigError, match=KEY_ID_FILE_ENV) as error:
+            load_alpaca_credentials(
+                {
+                    KEY_ID_FILE_ENV: str(fifo),
+                    SECRET_FILE_ENV: str(secret_file),
+                }
+            )
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+    assert SECRET_VALUE not in str(error.value)
+    assert str(fifo) not in str(error.value)
 
 
 def test_wrong_owner_secret_file_is_rejected_when_feasible(tmp_path: Path) -> None:
