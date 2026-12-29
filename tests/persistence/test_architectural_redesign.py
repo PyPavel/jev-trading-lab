@@ -1224,6 +1224,8 @@ def test_parent_database_descriptors_are_not_inheritable(tmp_path: Path) -> None
 def test_built_wheel_contains_helper_and_migrations() -> None:
     wheels = tuple((Path(__file__).resolve().parents[2] / "dist").glob("*.whl"))
     if not wheels:
+        if os.environ.get("JEV_REQUIRE_BUILT_ARTIFACTS") == "1":
+            pytest.fail("exactly one built wheel is required after build")
         pytest.skip("built wheel is checked in required-artifact mode")
     with zipfile.ZipFile(wheels[0]) as archive:
         names = set(archive.namelist())

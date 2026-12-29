@@ -4,40 +4,35 @@
 from __future__ import annotations
 
 import argparse
-import re
 import shutil
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
+
+import yaml
 
 ROOT = Path(__file__).absolute().parent.parent
 RULES_DIR = ROOT / "deploy/prometheus/rules"
 ALLOWED_SEVERITIES = frozenset({"critical", "warning", "info"})
-_ALERT_RE = re.compile(r"^(\s*)-\s+alert:\s*(.+?)\s*$")
-_RECORD_RE = re.compile(r"^(\s*)-\s+record:\s*(.+?)\s*$")
-_SEVERITY_RE = re.compile(r"^\s*severity:\s*(.*?)\s*$")
-_COMMENT_RE = re.compile(r"^\s*#")
 
 
-def _strip_comment(line: str) -> str:
-    if _COMMENT_RE.match(line):
-        return ""
-    return line.split(" #", 1)[0].rstrip()
-
-
-def _unquote(value: str) -> str:
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
-        return value[1:-1]
-    return value
-
-
-def severity_violations(rules_dir: Path) -> list[str]:
-    violations: list[str] = []
-    rule_files = sorted(
+def _rule_files(rules_dir: Path) -> list[Path]:
+    return sorted(
         path
         for path in rules_dir.glob("*")
         if path.is_file() and path.suffix in {".yml", ".yaml"}
     )
+
+
+def _alert_name(rule: dict[str, Any]) -> str:
+    alert = rule.get("alert")
+    return alert if isinstance(alert, str) else repr(alert)
+
+
+def severity_violations(rules_dir: Path) -> list[str]:
+    violations: list[str] = []
+    rule_files = _rule_files(rules_dir)
     if not rule_files:
         return [f"{rules_dir}: no Prometheus rule files found"]
 
@@ -48,44 +43,50 @@ def severity_violations(rules_dir: Path) -> list[str]:
         except (OSError, UnicodeError) as error:
             violations.append(f"{relative}: unreadable rule file: {error}")
             continue
-        current_alert: str | None = None
-        seen_severity = False
-        for line_number, raw in enumerate(text.splitlines(), start=1):
-            line = _strip_comment(raw)
-            if not line:
+        try:
+            data = yaml.safe_load(text)
+        except yaml.YAMLError as error:
+            violations.append(f"{relative}: invalid YAML: {error}")
+            continue
+        if not isinstance(data, dict):
+            violations.append(f"{relative}: rule file must be a mapping")
+            continue
+        groups = data.get("groups")
+        if not isinstance(groups, list):
+            violations.append(f"{relative}: groups must be a list")
+            continue
+        for group_index, group in enumerate(groups):
+            if not isinstance(group, dict):
+                violations.append(f"{relative}: group {group_index} must be a mapping")
                 continue
-            alert_match = _ALERT_RE.match(line)
-            record_match = _RECORD_RE.match(line)
-            if alert_match or record_match:
-                if current_alert is not None and not seen_severity:
-                    violations.append(
-                        f"{relative}: alert {current_alert!r} is missing "
-                        "a severity label"
-                    )
-                current_alert = (
-                    _unquote(alert_match.group(2).strip()) if alert_match else None
-                )
-                seen_severity = False
-                continue
-            severity_match = _SEVERITY_RE.match(line)
-            if severity_match is None:
-                continue
-            seen_severity = True
-            severity = _unquote(severity_match.group(1).strip())
-            if severity not in ALLOWED_SEVERITIES:
-                location = (
-                    f"alert {current_alert!r}"
-                    if current_alert
-                    else f"line {line_number}"
-                )
+            rules = group.get("rules")
+            if not isinstance(rules, list):
                 violations.append(
-                    f"{relative}: {location} severity {severity!r} is not in "
-                    "{critical, warning, info}"
+                    f"{relative}: group {group_index} rules must be a list"
                 )
-        if current_alert is not None and not seen_severity:
-            violations.append(
-                f"{relative}: alert {current_alert!r} is missing a severity label"
-            )
+                continue
+            for rule_index, rule in enumerate(rules):
+                if not isinstance(rule, dict):
+                    violations.append(
+                        f"{relative}: group {group_index} rule {rule_index} "
+                        "must be a mapping"
+                    )
+                    continue
+                if "alert" not in rule:
+                    continue
+                alert = _alert_name(rule)
+                labels = rule.get("labels")
+                if not isinstance(labels, dict) or "severity" not in labels:
+                    violations.append(
+                        f"{relative}: alert {alert!r} is missing a severity label"
+                    )
+                    continue
+                severity = labels["severity"]
+                if type(severity) is not str or severity not in ALLOWED_SEVERITIES:
+                    violations.append(
+                        f"{relative}: alert {alert!r} severity {severity!r} is not in "
+                        "{critical, warning, info}"
+                    )
     return violations
 
 
