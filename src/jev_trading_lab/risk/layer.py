@@ -418,21 +418,9 @@ class DeterministicRiskLayer:
             reasons.append(RiskRejectionReason.NON_POSITIVE_EQUITY)
 
         current_pos = state.position_notional_micros(signal.symbol)
+        qty_known = signal.symbol in state.positions_quantity_micros
         held_qty = state.position_quantity_micros(signal.symbol)
         sell_reduces_long = current_pos > 0 and signal.side is SignalSide.SELL
-        oversell = False
-        if sell_reduces_long:
-            if signal.quantity_micros is not None:
-                oversell = held_qty <= 0 or signal.quantity_micros > held_qty
-            elif signal.target_notional_micros is not None:
-                oversell = signal.target_notional_micros > current_pos
-            elif signal.target_weight_bps is not None:
-                oversell = (
-                    state.equity_micros <= 0
-                    or state.equity_micros * signal.target_weight_bps
-                    > current_pos * BPS_SCALE
-                )
-        stale_exit_candidate = sell_reduces_long and not oversell
 
         # Quote validation and order-time freshness gate (C4).
         quote_price_usable = False
@@ -460,6 +448,30 @@ class DeterministicRiskLayer:
                     freshness_reasons.append(RiskRejectionReason.STALE_QUOTE)
                     quote_unusable_for_exit = True
 
+        # Unknown ledger quantity may be inferred only from a fresh usable quote.
+        # Round down so a derived holding never overstates inventory.
+        if (
+            not qty_known
+            and quote_price_usable
+            and not quote_unusable_for_exit
+            and current_pos > 0
+            and quote is not None
+        ):
+            held_qty = (current_pos * MICRO) // quote.price_micros
+
+        oversell = False
+        if sell_reduces_long:
+            if signal.quantity_micros is not None:
+                oversell = held_qty <= 0 or signal.quantity_micros > held_qty
+            elif signal.target_notional_micros is not None:
+                oversell = signal.target_notional_micros > current_pos
+            elif signal.target_weight_bps is not None:
+                oversell = (
+                    state.equity_micros <= 0
+                    or state.equity_micros * signal.target_weight_bps
+                    > current_pos * BPS_SCALE
+                )
+        stale_exit_candidate = sell_reduces_long and not oversell
         stale_exit = stale_exit_candidate and quote_unusable_for_exit
         if not stale_exit:
             reasons.extend(freshness_reasons)

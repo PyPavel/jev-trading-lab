@@ -274,3 +274,64 @@ def test_missing_price_flatten_uses_ledger_quantity() -> None:
     assert flatten.approved_quantity_micros == HELD_QTY
     assert flatten.approved_notional_micros == HELD_NOTIONAL
     assert PRICE_100 > 0
+
+
+def test_unknown_qty_derives_held_qty_from_fresh_quote_rounding_down() -> None:
+    layer = DeterministicRiskLayer()
+    price = 3 * MICRO
+    notional = 10 * MICRO
+    derived_qty = (notional * MICRO) // price
+    assert derived_qty == 3_333_333
+    state = _state(positions={"AAPL": notional})
+    quote = _quote(price_micros=price)
+    approved = layer.evaluate(
+        _signal(
+            side=SignalSide.SELL,
+            signal_id="derived-partial",
+            quantity_micros=derived_qty,
+            target_notional_micros=None,
+        ),
+        state,
+        quote,
+        now_ts_us=NOW_US,
+    )
+    assert approved.status is RiskStatus.APPROVED
+    assert approved.approved_quantity_micros == derived_qty
+    oversell = DeterministicRiskLayer().evaluate(
+        _signal(
+            side=SignalSide.SELL,
+            signal_id="derived-oversell",
+            quantity_micros=derived_qty + 1,
+            target_notional_micros=None,
+        ),
+        state,
+        quote,
+        now_ts_us=NOW_US,
+    )
+    assert oversell.status is RiskStatus.REJECTED
+    assert oversell.approved is False
+
+
+@pytest.mark.parametrize(
+    "quote",
+    (
+        None,
+        _quote(quote_ts_us=NOW_US - (60 * MICRO + 1)),
+        _quote(quote_ts_us=NOW_US + MAX_FUTURE_SKEW_US + 1),
+    ),
+)
+def test_unknown_qty_with_unusable_quote_is_rejected(quote: object) -> None:
+    layer = DeterministicRiskLayer()
+    verdict = layer.evaluate(
+        _signal(
+            side=SignalSide.SELL,
+            signal_id="unknown-qty-unusable",
+            quantity_micros=HELD_QTY // 2,
+            target_notional_micros=None,
+        ),
+        _state(positions={"AAPL": HELD_NOTIONAL}),
+        quote,
+        now_ts_us=NOW_US,
+    )
+    assert verdict.status is RiskStatus.REJECTED
+    assert verdict.approved is False
