@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "87d231266d3f5e18f9d70b5c795d026806cfcf10964ed1f8390f527691673a7d  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "1163236b3318aadecdabf932e3090776d8445f77deb323548b4a255a787a8eb5  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
@@ -82,7 +82,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "87d231266d3f5e18f9d70b5c795d026806cfcf10964ed1f8390f527691673a7d  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "1163236b3318aadecdabf932e3090776d8445f77deb323548b4a255a787a8eb5  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
@@ -96,7 +96,8 @@ jobs:
         run: >
           TRADER_PG_DSN=postgresql://postgres@127.0.0.1:5432/postgres
           uv run pytest tests/trial_registry/test_postgres_guards.py
-          tests/metrics/test_smoke_backtest.py -q
+          tests/metrics/test_smoke_backtest.py
+          tests/risk/test_state_store.py -q
   prometheus-rules:
     runs-on: ubuntu-latest
     steps:

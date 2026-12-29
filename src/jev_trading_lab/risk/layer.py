@@ -16,10 +16,14 @@ broker/LLM imports):
   checked via exact integer cross-multiplication.
 - Order-time stale-quote block at ``60 s`` (``max_quote_age_s=60``, C4):
   fail-closed on missing, non-positive, mismatched-symbol, stale
-  (``age > 60 s``), or future (``quote_ts_us > now_ts_us``, never clamped)
-  quotes when ``enforce_quote_freshness=True``.
+  (``age > 60 s``), or future (``quote_ts_us > now_ts_us + 2 s``) quotes
+  when ``enforce_quote_freshness=True``. Strictly risk-reducing ``SELL``
+  exits are not blocked by stale, future, or missing quotes; without a
+  usable quote price the exit quantity is the full held ledger quantity.
 - Deterministic, idempotent SHA-256 ``client_order_id`` deduplication
   preventing replayed signals from generating duplicate approved orders.
+- Latched ``HALT`` and approved ids persist through :class:`RiskStateStore`.
+  Store errors fail closed with ``RISK_STATE_UNAVAILABLE``.
 """
 
 from __future__ import annotations
@@ -28,8 +32,10 @@ from dataclasses import dataclass
 from typing import Final, Literal
 
 from jev_trading_lab.core.ids import CanonicalValue, canonical_hash
+from jev_trading_lab.risk.config_env import read_max_quote_age_s
 from jev_trading_lab.risk.contracts import (
     BPS_SCALE,
+    MAX_FUTURE_SKEW_US,
     MAX_INT64,
     MICRO,
     PortfolioRiskState,
@@ -43,6 +49,12 @@ from jev_trading_lab.risk.contracts import (
     _require_nonempty_str,
     _require_positive_utc_us,
     derive_client_order_id,
+)
+from jev_trading_lab.risk.state_store import (
+    InMemoryRiskStateStore,
+    RiskStateStore,
+    RiskStateStoreError,
+    StoredHaltEvent,
 )
 
 HaltAction = Literal["HALT_TRIGGERED", "HALT_RESET"]
@@ -175,17 +187,42 @@ class DeterministicRiskLayer:
       replayed signal never produces a duplicate approved order.
     """
 
-    def __init__(self, config: RiskConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: RiskConfig | None = None,
+        store: RiskStateStore | None = None,
+    ) -> None:
         if config is None:
-            resolved = RiskConfig()
+            resolved = RiskConfig(max_quote_age_s=read_max_quote_age_s())
         elif isinstance(config, RiskConfig):
             resolved = config
         else:
             raise TypeError("config must be a RiskConfig or None")
         self._config: RiskConfig = resolved
+        self._store: RiskStateStore = (
+            InMemoryRiskStateStore() if store is None else store
+        )
         self._halted: bool = False
         self._halt_history: list[HaltAuditEvent] = []
         self._approved_client_order_ids: set[str] = set()
+        self._store_unavailable: bool = False
+        try:
+            loaded = self._store.load()
+        except Exception:
+            self._store_unavailable = True
+        else:
+            self._halted = loaded.halted
+            self._halt_history = [
+                HaltAuditEvent(
+                    action=event.action,
+                    reason=event.reason,
+                    ts_us=event.ts_us,
+                    equity_micros=event.equity_micros,
+                    peak_equity_micros=event.peak_equity_micros,
+                )
+                for event in loaded.halt_history
+            ]
+            self._approved_client_order_ids = set(loaded.approved_client_order_ids)
 
     @property
     def config(self) -> RiskConfig:
@@ -225,14 +262,26 @@ class DeterministicRiskLayer:
             if reset_ts_us is None
             else _require_positive_utc_us(reset_ts_us, name="reset_ts_us")
         )
-        self._halted = False
-        self._halt_history.append(
-            HaltAuditEvent(
-                action="HALT_RESET",
-                reason=reason,
-                ts_us=ts_us,
-            )
+        event = HaltAuditEvent(
+            action="HALT_RESET",
+            reason=reason,
+            ts_us=ts_us,
         )
+        try:
+            self._store.persist_halt_event(
+                StoredHaltEvent(
+                    action=event.action,
+                    reason=event.reason,
+                    ts_us=event.ts_us,
+                    equity_micros=event.equity_micros,
+                    peak_equity_micros=event.peak_equity_micros,
+                )
+            )
+        except Exception as error:
+            self._store_unavailable = True
+            raise RiskStateStoreError("risk state store is unavailable") from error
+        self._halted = False
+        self._halt_history.append(event)
 
     def _update_drawdown_latch(
         self,
@@ -252,16 +301,27 @@ class DeterministicRiskLayer:
             >= effective_peak * self._config.halt_drawdown_bps
         ):
             if not self._halted:
-                self._halted = True
-                self._halt_history.append(
-                    HaltAuditEvent(
-                        action="HALT_TRIGGERED",
-                        reason="drawdown_limit_breached",
-                        ts_us=eval_ts_us,
-                        equity_micros=state.equity_micros,
-                        peak_equity_micros=effective_peak,
-                    )
+                event = HaltAuditEvent(
+                    action="HALT_TRIGGERED",
+                    reason="drawdown_limit_breached",
+                    ts_us=eval_ts_us,
+                    equity_micros=state.equity_micros,
+                    peak_equity_micros=effective_peak,
                 )
+                try:
+                    self._store.persist_halt_event(
+                        StoredHaltEvent(
+                            action=event.action,
+                            reason=event.reason,
+                            ts_us=event.ts_us,
+                            equity_micros=event.equity_micros,
+                            peak_equity_micros=event.peak_equity_micros,
+                        )
+                    )
+                except Exception:
+                    self._store_unavailable = True
+                self._halted = True
+                self._halt_history.append(event)
 
     def _is_daily_loss_breached(self, state: PortfolioRiskState) -> bool:
         if state.day_start_equity_micros <= 0:
@@ -326,6 +386,16 @@ class DeterministicRiskLayer:
                 asof_ts_us=eval_ts_us,
             )
 
+        if self._store_unavailable:
+            return RiskVerdict(
+                status=RiskStatus.REJECTED,
+                reasons=(RiskRejectionReason.RISK_STATE_UNAVAILABLE,),
+                client_order_id=client_order_id,
+                approved_quantity_micros=0,
+                approved_notional_micros=0,
+                asof_ts_us=eval_ts_us,
+            )
+
         if client_order_id in self._approved_client_order_ids:
             return RiskVerdict(
                 status=RiskStatus.REJECTED,
@@ -346,13 +416,27 @@ class DeterministicRiskLayer:
         if not equity_valid:
             reasons.append(RiskRejectionReason.NON_POSITIVE_EQUITY)
 
+        current_pos = state.position_notional_micros(signal.symbol)
+        held_qty = state.position_quantity_micros(signal.symbol)
+        sell_reduces_long = current_pos > 0 and signal.side is SignalSide.SELL
+        oversell_qty = (
+            sell_reduces_long
+            and signal.quantity_micros is not None
+            and held_qty > 0
+            and signal.quantity_micros > held_qty
+        )
+        stale_exit_candidate = sell_reduces_long and not oversell_qty
+
         # Quote validation and order-time freshness gate (C4).
         quote_price_usable = False
+        quote_unusable_for_exit = False
+        freshness_reasons: list[RiskRejectionReason] = []
         if quote is None:
             if self._config.enforce_quote_freshness or (
                 signal.quantity_micros is not None
             ):
-                reasons.append(RiskRejectionReason.MISSING_QUOTE)
+                freshness_reasons.append(RiskRejectionReason.MISSING_QUOTE)
+                quote_unusable_for_exit = True
         else:
             symbol_matches = quote.symbol == signal.symbol
             if not symbol_matches:
@@ -362,11 +446,18 @@ class DeterministicRiskLayer:
             if symbol_matches and quote.is_valid_price:
                 quote_price_usable = True
             if self._config.enforce_quote_freshness:
-                age_us = eval_ts_us - quote.quote_ts_us
-                if age_us < 0:
-                    reasons.append(RiskRejectionReason.FUTURE_QUOTE)
-                elif age_us > self._config.max_quote_age_us:
-                    reasons.append(RiskRejectionReason.STALE_QUOTE)
+                if quote.quote_ts_us > eval_ts_us + MAX_FUTURE_SKEW_US:
+                    freshness_reasons.append(RiskRejectionReason.FUTURE_QUOTE)
+                    quote_unusable_for_exit = True
+                elif eval_ts_us - quote.quote_ts_us > self._config.max_quote_age_us:
+                    freshness_reasons.append(RiskRejectionReason.STALE_QUOTE)
+                    quote_unusable_for_exit = True
+
+        stale_exit = stale_exit_candidate and quote_unusable_for_exit
+        if not stale_exit:
+            reasons.extend(freshness_reasons)
+        elif held_qty <= 0:
+            reasons.append(RiskRejectionReason.MISSING_QUOTE)
 
         # Exact integer sizing & post-trade exposure math.
         order_notional_micros: int | None = None
@@ -374,7 +465,14 @@ class DeterministicRiskLayer:
         scale: int | None = None
         order_scaled: int | None = None
 
-        if signal.target_notional_micros is not None:
+        if stale_exit and held_qty > 0:
+            # Never size a stale/missing/future exit from the quote price.
+            approved_quantity_micros = held_qty
+            order_notional_micros = current_pos
+            scale = 1
+            order_scaled = current_pos
+            quote_price_usable = False
+        elif signal.target_notional_micros is not None:
             order_notional_micros = signal.target_notional_micros
             scale = 1
             order_scaled = order_notional_micros
@@ -413,8 +511,6 @@ class DeterministicRiskLayer:
                     ) // quote.price_micros
                     if approved_quantity_micros <= 0:
                         reasons.append(RiskRejectionReason.ZERO_APPROVED_QUANTITY)
-
-        current_pos = state.position_notional_micros(signal.symbol)
 
         if scale is not None and order_scaled is not None:
             current_pos_scaled = current_pos * scale
@@ -494,6 +590,23 @@ class DeterministicRiskLayer:
 
         if not reasons:
             assert order_notional_micros is not None
+            try:
+                self._store.persist_approved_order(
+                    client_order_id,
+                    approved_quantity_micros=approved_quantity_micros,
+                    approved_notional_micros=order_notional_micros,
+                    asof_ts_us=eval_ts_us,
+                )
+            except Exception:
+                self._store_unavailable = True
+                return RiskVerdict(
+                    status=RiskStatus.REJECTED,
+                    reasons=(RiskRejectionReason.RISK_STATE_UNAVAILABLE,),
+                    client_order_id=client_order_id,
+                    approved_quantity_micros=0,
+                    approved_notional_micros=0,
+                    asof_ts_us=eval_ts_us,
+                )
             self._approved_client_order_ids.add(client_order_id)
             return RiskVerdict(
                 status=RiskStatus.APPROVED,

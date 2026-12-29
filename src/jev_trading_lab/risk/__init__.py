@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from jev_trading_lab.risk.contracts import (
     BPS_SCALE,
+    MAX_FUTURE_SKEW_US,
     MAX_INT64,
     MICRO,
     MIN_INT64,
@@ -29,6 +30,7 @@ __all__ = [
     "DeterministicRiskLayer",
     "HaltAction",
     "HaltAuditEvent",
+    "MAX_FUTURE_SKEW_US",
     "MAX_INT64",
     "MICRO",
     "MIN_INT64",
