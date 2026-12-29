@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import ssl
+import stat
 import time
 import urllib.error
 import urllib.request
@@ -20,8 +21,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from pathlib import Path
-from typing import Final
+from typing import IO, Any, Final
 from urllib.parse import urlencode, urlsplit
 
 from cryptography.hazmat.primitives import hashes, serialization
@@ -29,10 +29,14 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes
 
 DEMO_READ_BASE_URL: Final = "https://external-api-read.demo.kalshi.co/trade-api/v2"
-DEMO_SHARED_BASE_URL: Final = "https://demo-api.kalshi.co/trade-api/v2"
-_ALLOWED_DEMO_HOSTS: Final = frozenset(
-    {"external-api-read.demo.kalshi.co", "demo-api.kalshi.co"}
+_ALLOWED_DEMO_HOSTS: Final = frozenset({"external-api-read.demo.kalshi.co"})
+_LOCAL_MOCK_HOSTS: Final = frozenset({"127.0.0.1", "localhost", "::1"})
+MAX_MARKETS_LIMIT: Final = 1000
+ALLOWED_MARKET_STATUS: Final = frozenset(
+    {"unopened", "open", "paused", "closed", "settled"}
 )
+ALLOWED_MVE_FILTER: Final = frozenset({"only", "exclude"})
+_MAX_SECRET_BYTES: Final = 16 * 1024
 _PROD_HOST_MARKERS: Final = (
     "kalshi.com",
     "elections.kalshi.com",
@@ -104,7 +108,7 @@ class KalshiCredentials:
 
 
 def validate_demo_base_url(base_url: str) -> str:
-    """Return a pinned demo GET base URL or raise if the host is not demo."""
+    """Return the pinned demo GET base URL or raise if the host is not demo."""
     if type(base_url) is not str or base_url == "":
         raise ValueError("Kalshi demo base URL is required")
     parsed = urlsplit(base_url)
@@ -127,7 +131,25 @@ def validate_demo_base_url(base_url: str) -> str:
         raise ValueError("Kalshi demo base URL must end with /trade-api/v2")
     if parsed.query:
         raise ValueError("Kalshi demo base URL must not include a query string")
-    return f"https://{host}/trade-api/v2"
+    return DEMO_READ_BASE_URL
+
+
+def _validate_client_base_url(base_url: str, *, allow_local_mock: bool) -> str:
+    if allow_local_mock:
+        parsed = urlsplit(base_url)
+        host = (parsed.hostname or "").lower()
+        if (
+            host in _LOCAL_MOCK_HOSTS
+            and parsed.scheme in {"http", "https"}
+            and not parsed.username
+            and not parsed.password
+            and not parsed.fragment
+            and not parsed.query
+            and parsed.path.rstrip("/") == "/trade-api/v2"
+        ):
+            port = f":{parsed.port}" if parsed.port is not None else ""
+            return f"{parsed.scheme}://{host}{port}/trade-api/v2"
+    return validate_demo_base_url(base_url)
 
 
 def load_credentials(
@@ -178,10 +200,7 @@ def _read_secret(
 ) -> str:
     file_path = env.get(file_var, "").strip()
     if file_path:
-        try:
-            raw = Path(file_path).read_text(encoding="utf-8")
-        except OSError:
-            raise ValueError(f"{file_var} is missing or unreadable") from None
+        raw = _read_secret_file(file_path, file_var=file_var)
         value = raw.strip()
         if value == "":
             raise ValueError(f"{file_var} is empty")
@@ -190,6 +209,33 @@ def _read_secret(
     if value == "":
         raise ValueError(f"{missing_name} is required")
     return value
+
+
+def _read_secret_file(file_path: str, *, file_var: str) -> str:
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        descriptor = os.open(file_path, flags)
+    except OSError:
+        raise ValueError(f"{file_var} is missing or unreadable") from None
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.geteuid()
+            or stat.S_IMODE(metadata.st_mode) & 0o077
+            or metadata.st_nlink != 1
+            or metadata.st_size <= 0
+            or metadata.st_size > _MAX_SECRET_BYTES
+        ):
+            raise ValueError(f"{file_var} is missing or unreadable")
+        raw = os.read(descriptor, _MAX_SECRET_BYTES + 1)
+        if len(raw) != metadata.st_size:
+            raise ValueError(f"{file_var} is missing or unreadable")
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError(f"{file_var} is invalid") from None
+    finally:
+        os.close(descriptor)
 
 
 def _sign(
@@ -239,14 +285,42 @@ def parse_retry_after(value: str | None, *, now: datetime) -> float | None:
     return max(0.0, delay)
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """Refuse every 3xx so signed Kalshi headers never follow another host."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes] | None,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+
+def refuse_redirects() -> _RefuseRedirects:
+    return _RefuseRedirects()
+
+
 class UrllibHttpsTransport:
     """One-attempt HTTPS GET transport used when no test double is injected."""
 
-    def __init__(self, *, timeout_seconds: float = 10.0) -> None:
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = 10.0,
+        opener: Any | None = None,
+    ) -> None:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
         self.timeout_seconds = timeout_seconds
         self._context = ssl.create_default_context()
+        self._opener = opener or urllib.request.build_opener(
+            refuse_redirects(),
+            urllib.request.HTTPSHandler(context=self._context),
+        )
 
     def __call__(self, request: HttpRequest) -> HttpResponse:
         if request.method != "GET" or request.body is not None:
@@ -256,19 +330,24 @@ class UrllibHttpsTransport:
             request.url, method="GET", headers=dict(request.headers)
         )
         try:
-            with urllib.request.urlopen(
-                req, timeout=self.timeout_seconds, context=self._context
-            ) as response:
+            with self._opener.open(req, timeout=self.timeout_seconds) as response:
+                status = int(response.status)
+                if 300 <= status < 400:
+                    raise KalshiHttpError(
+                        "Kalshi demo redirect refused",
+                        status_code=status,
+                        reason="http_4xx",
+                    )
                 body = response.read(_MAX_BODY_BYTES + 1)
                 if len(body) > _MAX_BODY_BYTES:
                     raise KalshiHttpError(
                         "Kalshi demo response exceeded size bound",
-                        status_code=int(response.status),
+                        status_code=status,
                         reason="parse",
                     )
                 headers = {key: value for key, value in response.headers.items()}
                 return HttpResponse(
-                    status_code=int(response.status),
+                    status_code=status,
                     headers=headers,
                     body=body,
                     retrieved_at=datetime.now(UTC),
@@ -276,6 +355,12 @@ class UrllibHttpsTransport:
         except TimeoutError as error:
             raise KalshiTimeoutError("Kalshi demo request timed out") from error
         except urllib.error.HTTPError as error:
+            if 300 <= int(error.code) < 400:
+                raise KalshiHttpError(
+                    "Kalshi demo redirect refused",
+                    status_code=int(error.code),
+                    reason="http_4xx",
+                ) from error
             body = error.read(_MAX_BODY_BYTES + 1)
             headers = {key: value for key, value in error.headers.items()}
             return HttpResponse(
@@ -294,6 +379,14 @@ class UrllibHttpsTransport:
                 status_code=0,
                 reason="timeout",
             ) from error
+
+
+def _optional_ticker(value: str | None, *, name: str) -> str | None:
+    if value is None:
+        return None
+    if type(value) is not str or value.strip() == "":
+        raise ValueError(f"{name} must be a non-empty string")
+    return value.strip()
 
 
 def _origin_base(url: str) -> str:
@@ -323,7 +416,9 @@ class KalshiDemoClient:
         if type(max_retries) is not int or max_retries < 0 or max_retries > 8:
             raise ValueError("max_retries must be an integer from 0 to 8")
         self._credentials = credentials
-        self._base_url = validate_demo_base_url(base_url)
+        self._base_url = _validate_client_base_url(
+            base_url, allow_local_mock=transport is not None
+        )
         self._transport: ByteTransport = (
             UrllibHttpsTransport() if transport is None else transport
         )
@@ -345,8 +440,33 @@ class KalshiDemoClient:
         cursor: str | None = None,
         limit: int = 100,
         status: str = "open",
+        series_ticker: str | None = None,
+        event_ticker: str | None = None,
+        mve_filter: str = "exclude",
     ) -> dict[str, object]:
-        query: dict[str, str] = {"limit": str(limit), "status": status}
+        series = _optional_ticker(series_ticker, name="series_ticker")
+        event = _optional_ticker(event_ticker, name="event_ticker")
+        if series is None and event is None:
+            raise ValueError("series_ticker or event_ticker is required")
+        if (
+            type(limit) is not int
+            or isinstance(limit, bool)
+            or not (1 <= limit <= MAX_MARKETS_LIMIT)
+        ):
+            raise ValueError("limit must be an integer from 1 to 1000")
+        if status not in ALLOWED_MARKET_STATUS:
+            raise ValueError("status is not an allowed Kalshi market filter")
+        if mve_filter not in ALLOWED_MVE_FILTER:
+            raise ValueError("mve_filter must be only or exclude")
+        query: dict[str, str] = {
+            "limit": str(limit),
+            "status": status,
+            "mve_filter": mve_filter,
+        }
+        if series is not None:
+            query["series_ticker"] = series
+        if event is not None:
+            query["event_ticker"] = event
         if cursor:
             query["cursor"] = cursor
         return self._get_json("/markets", query)
@@ -398,6 +518,12 @@ class KalshiDemoClient:
                 )
                 self._sleep(self._delay(attempt, retry_after=retry_after))
                 continue
+            if 300 <= response.status_code < 400:
+                raise KalshiHttpError(
+                    "Kalshi demo redirect refused",
+                    status_code=response.status_code,
+                    reason="http_4xx",
+                )
             if response.status_code >= 400:
                 raise KalshiHttpError(
                     "Kalshi demo request failed",

@@ -53,7 +53,7 @@ EXPECTED_SOURCE_HASHES = {
         "583ff05fc923ac30ef5cd0e9c44271e53746a65e312f53f112ec1b49e827647b"
     ),
     "src/jev_trading_lab/cli.py": (
-        "6a5713373876ed5c8c0397529b7a4fa961ba95f5b13f71acd82c1514ad37e8d0"
+        "9af1d46ddb0b80753790d5d1fc6750e0b39611d0870d4ce65e338136e24d50cb"
     ),
     "src/jev_trading_lab/core/ids.py": (
         "0e73742a406e112f269e7b8d5fd205c448eb4fbf49541cab3c669bf7b4dc0dd4"
@@ -104,10 +104,10 @@ EXPECTED_SOURCE_HASHES = {
         "6ef0853f0cbd68e45fee16da715db8603365673e725e753441b901f0d1adeaf4"
     ),
     "src/jev_trading_lab/kalshi/client.py": (
-        "4d66d520ef6f69524ce8f2193cf8bc570e8a2b72ee0ae753149239647615631c"
+        "d08045a596d5137d35b7de27fc35793d7444a0b01b385225e529d23ba46355e5"
     ),
     "src/jev_trading_lab/kalshi/collector.py": (
-        "d8bb0d90a9f58384d1abd4bf4b0b19bdf5683e0e04304e9d2206021655a269a6"
+        "b0baf881cdaba5b2e02e9d024aa8113a382e41494924f8520827011c7ee1278e"
     ),
     "src/jev_trading_lab/llm/__init__.py": (
         "8e9d86b683efdf6546d38e45a4aa74ec73f5df50087816f863d7f52114351d4b"

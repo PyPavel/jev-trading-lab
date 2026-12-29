@@ -79,7 +79,8 @@ def test_default_base_url_is_demo_read_host() -> None:
         "https://external-api-read.demo.kalshi.co/trade-api/v2"
     )
     validate_demo_base_url(DEMO_READ_BASE_URL)
-    validate_demo_base_url("https://demo-api.kalshi.co/trade-api/v2")
+    with pytest.raises(ValueError, match="demo"):
+        validate_demo_base_url("https://demo-api.kalshi.co/trade-api/v2")
 
 
 @pytest.mark.parametrize(
@@ -89,6 +90,7 @@ def test_default_base_url_is_demo_read_host() -> None:
         "https://external-api.kalshi.com/trade-api/v2",
         "https://api.elections.kalshi.com/trade-api/v2",
         "https://external-api.demo.kalshi.co/trade-api/v2",
+        "https://demo-api.kalshi.co/trade-api/v2",
         "http://external-api-read.demo.kalshi.co/trade-api/v2",
         "https://example.test/trade-api/v2",
     ],
@@ -114,16 +116,95 @@ def test_get_markets_signs_and_returns_payload(
     payload = json.loads((FIXTURES / "markets_normal.json").read_text(encoding="utf-8"))
     transport = ScriptedTransport([_json_response(200, payload)])
     client = _client(demo_key_files, transport)
-    result = client.get_markets()
+    result = client.get_markets(series_ticker="KXTEST")
     assert result["markets"][0]["ticker"] == "KXTEST-26JAN10-T50"
     assert len(transport.requests) == 1
     request = transport.requests[0]
     assert request.method == "GET"
     assert request.url.startswith(DEMO_READ_BASE_URL + "/markets")
+    assert "series_ticker=KXTEST" in request.url
+    assert "mve_filter=exclude" in request.url
     assert "KALSHI-ACCESS-KEY" in request.headers
     assert "KALSHI-ACCESS-TIMESTAMP" in request.headers
     assert "KALSHI-ACCESS-SIGNATURE" in request.headers
     assert request.headers["KALSHI-ACCESS-KEY"] == "kalshi-demo-test-key-id"
+
+
+def test_get_markets_requires_series_or_event_scope(
+    demo_key_files: tuple[Path, Path],
+) -> None:
+    transport = ScriptedTransport([])
+    client = _client(demo_key_files, transport)
+    with pytest.raises(ValueError, match="series_ticker|event_ticker"):
+        client.get_markets()
+    assert transport.requests == []
+
+
+def test_get_markets_rejects_limit_above_documented_max(
+    demo_key_files: tuple[Path, Path],
+) -> None:
+    transport = ScriptedTransport([])
+    client = _client(demo_key_files, transport)
+    with pytest.raises(ValueError, match="limit"):
+        client.get_markets(series_ticker="KXTEST", limit=1001)
+    assert transport.requests == []
+
+
+def test_client_allows_local_mock_base_url_with_injected_transport(
+    demo_key_files: tuple[Path, Path],
+) -> None:
+    payload = json.loads((FIXTURES / "markets_empty.json").read_text(encoding="utf-8"))
+    transport = ScriptedTransport([_json_response(200, payload)])
+    client = _client(
+        demo_key_files,
+        transport,
+        base_url="http://127.0.0.1:9/trade-api/v2",
+    )
+    assert client.get_markets(event_ticker="KXTEST-26JAN10")["markets"] == []
+    assert transport.requests[0].url.startswith("http://127.0.0.1:9/trade-api/v2/")
+
+
+def test_https_transport_raises_on_redirect() -> None:
+    import urllib.error
+    import urllib.request
+
+    from jev_trading_lab.kalshi.client import (
+        HttpRequest,
+        UrllibHttpsTransport,
+        refuse_redirects,
+    )
+
+    handler = refuse_redirects()
+    request = urllib.request.Request(DEMO_READ_BASE_URL + "/markets")
+    with pytest.raises(urllib.error.HTTPError) as redirected:
+        handler.redirect_request(
+            request,
+            None,
+            302,
+            "Found",
+            {"Location": "https://evil.example/steal"},
+            "https://evil.example/steal",
+        )
+    assert redirected.value.code == 302
+
+    class _RedirectOpener:
+        def open(self, request: object, timeout: float | None = None) -> object:
+            raise urllib.error.HTTPError(
+                DEMO_READ_BASE_URL + "/markets",
+                302,
+                "Found",
+                {"Location": "https://evil.example/steal"},
+                None,
+            )
+
+    transport = UrllibHttpsTransport(opener=_RedirectOpener())
+    signed = HttpRequest(
+        method="GET",
+        url=DEMO_READ_BASE_URL + "/markets",
+        headers={"KALSHI-ACCESS-KEY": "secret-should-not-leak"},
+    )
+    with pytest.raises(KalshiHttpError, match="redirect|3xx"):
+        transport(signed)
 
 
 def test_429_honours_retry_after_then_succeeds(
@@ -138,7 +219,7 @@ def test_429_honours_retry_after_then_succeeds(
     )
     sleeps: list[float] = []
     client = _client(demo_key_files, transport, sleeps=sleeps)
-    assert client.get_markets()["markets"] == []
+    assert client.get_markets(series_ticker="KXTEST")["markets"] == []
     assert sleeps == [3.0]
     assert len(transport.requests) == 2
 
@@ -156,7 +237,7 @@ def test_5xx_retries_with_bounded_exponential_backoff(
     )
     sleeps: list[float] = []
     client = _client(demo_key_files, transport, sleeps=sleeps)
-    client.get_markets()
+    client.get_markets(series_ticker="KXTEST")
     assert sleeps == [1.0, 2.0]
 
 
@@ -167,7 +248,7 @@ def test_timeout_is_retried(demo_key_files: tuple[Path, Path]) -> None:
     )
     sleeps: list[float] = []
     client = _client(demo_key_files, transport, sleeps=sleeps)
-    client.get_markets()
+    client.get_markets(series_ticker="KXTEST")
     assert sleeps == [1.0]
 
 
@@ -181,7 +262,7 @@ def test_auth_error_is_not_retried(demo_key_files: tuple[Path, Path]) -> None:
     sleeps: list[float] = []
     client = _client(demo_key_files, transport, sleeps=sleeps)
     with pytest.raises(KalshiAuthError):
-        client.get_markets()
+        client.get_markets(series_ticker="KXTEST")
     assert sleeps == []
     assert len(transport.requests) == 1
 
@@ -190,7 +271,7 @@ def test_403_auth_error_is_not_retried(demo_key_files: tuple[Path, Path]) -> Non
     transport = ScriptedTransport([_json_response(403, {"error": "forbidden"})])
     client = _client(demo_key_files, transport)
     with pytest.raises(KalshiAuthError):
-        client.get_markets()
+        client.get_markets(series_ticker="KXTEST")
     assert len(transport.requests) == 1
 
 
@@ -200,7 +281,7 @@ def test_exhausted_429_raises_http_error(demo_key_files: tuple[Path, Path]) -> N
     )
     client = _client(demo_key_files, transport)
     with pytest.raises(KalshiHttpError) as caught:
-        client.get_markets()
+        client.get_markets(series_ticker="KXTEST")
     assert caught.value.reason == "rate_limited"
     assert len(transport.requests) == 4
 

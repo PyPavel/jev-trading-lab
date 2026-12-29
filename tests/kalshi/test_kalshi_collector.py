@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -69,6 +70,7 @@ def test_collect_paginates_and_appends(
         store_path=store_path,
         write_time=WRITE_TIME,
         exporter=exporter,
+        series_ticker="KXPAGE",
     )
     assert [row.ticker for row in snapshots] == ["KXPAGE-A", "KXPAGE-B"]
     stored = read_snapshots(store_path)
@@ -96,6 +98,7 @@ def test_empty_market_list_is_success_without_invented_rows(
         _client(demo_key_files, transport),
         store_path=store_path,
         write_time=WRITE_TIME,
+        event_ticker="KXTEST-26JAN10",
     )
     assert snapshots == ()
     assert store_path.exists()
@@ -111,6 +114,7 @@ def test_append_only_storage_never_rewrites(
         _client(demo_key_files, first),
         store_path=store_path,
         write_time=WRITE_TIME,
+        series_ticker="KXTEST",
     )
     original = store_path.read_bytes()
     second = ScriptedTransport([(FIXTURES / "markets_one_sided.json").read_bytes()])
@@ -118,6 +122,7 @@ def test_append_only_storage_never_rewrites(
         _client(demo_key_files, second),
         store_path=store_path,
         write_time=WRITE_TIME,
+        series_ticker="KXONE",
     )
     updated = store_path.read_bytes()
     assert updated.startswith(original)
@@ -141,6 +146,7 @@ def test_parse_failure_records_bounded_metric_and_does_not_fill_gaps(
             store_path=store_path,
             write_time=WRITE_TIME,
             exporter=exporter,
+            series_ticker="KXMISS",
         )
     assert not store_path.exists() or read_snapshots(store_path) == ()
     text = exporter.render()
@@ -155,6 +161,86 @@ def test_store_rejects_symlink(tmp_path: Path) -> None:
     link.symlink_to(target)
     with pytest.raises(OSError):
         SnapshotStore(link)
+
+
+def test_collect_requires_series_or_event_scope(
+    tmp_path: Path, demo_key_files: tuple[Path, Path]
+) -> None:
+    transport = ScriptedTransport([(FIXTURES / "markets_empty.json").read_bytes()])
+    store_path = tmp_path / "kalshi.jsonl"
+    with pytest.raises(ValueError, match="series_ticker|event_ticker"):
+        collect_markets(
+            _client(demo_key_files, transport),
+            store_path=store_path,
+            write_time=WRITE_TIME,
+        )
+    assert transport.requests == []
+    assert not store_path.exists()
+
+
+def test_collect_rejects_invalid_status_and_limit(
+    tmp_path: Path, demo_key_files: tuple[Path, Path]
+) -> None:
+    transport = ScriptedTransport([(FIXTURES / "markets_empty.json").read_bytes()])
+    client = _client(demo_key_files, transport)
+    with pytest.raises(ValueError, match="status"):
+        collect_markets(
+            client,
+            store_path=tmp_path / "a.jsonl",
+            write_time=WRITE_TIME,
+            series_ticker="KXTEST",
+            status="active",
+        )
+    with pytest.raises(ValueError, match="limit"):
+        collect_markets(
+            client,
+            store_path=tmp_path / "b.jsonl",
+            write_time=WRITE_TIME,
+            series_ticker="KXTEST",
+            limit=1001,
+        )
+    assert transport.requests == []
+
+
+def test_page_cap_writes_no_partial_snapshot(
+    tmp_path: Path, demo_key_files: tuple[Path, Path]
+) -> None:
+    looping = json.loads(
+        (FIXTURES / "markets_unbounded_cursor.json").read_text(encoding="utf-8")
+    )
+
+    class LoopingTransport(ScriptedTransport):
+        def __call__(self, request: HttpRequest) -> HttpResponse:
+            self.requests.append(request)
+            payload = dict(looping)
+            payload["cursor"] = f"cursor-{len(self.requests)}"
+            return HttpResponse(
+                status_code=200,
+                headers={"content-type": "application/json"},
+                body=json.dumps(payload).encode("utf-8"),
+                retrieved_at=WRITE_TIME,
+            )
+
+    transport = LoopingTransport([])
+    store_path = tmp_path / "kalshi.jsonl"
+    with pytest.raises(ValueError, match="page"):
+        collect_markets(
+            _client(demo_key_files, transport),
+            store_path=store_path,
+            write_time=WRITE_TIME,
+            series_ticker="KXPAGE",
+            limit=100,
+        )
+    assert not store_path.exists() or read_snapshots(store_path) == ()
+
+
+def test_read_snapshots_rejects_symlink(tmp_path: Path) -> None:
+    target = tmp_path / "real.jsonl"
+    target.write_text("{}\n", encoding="utf-8")
+    link = tmp_path / "link.jsonl"
+    link.symlink_to(target)
+    with pytest.raises(OSError):
+        read_snapshots(link)
 
 
 def test_metrics_reason_cardinality_is_bounded() -> None:

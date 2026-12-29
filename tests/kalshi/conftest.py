@@ -25,6 +25,7 @@ def _no_network(monkeypatch: pytest.MonkeyPatch) -> None:
         import urllib.request
 
         monkeypatch.setattr(urllib.request, "urlopen", no_network)
+        monkeypatch.setattr(urllib.request.OpenerDirector, "open", no_network)
     except ImportError:  # pragma: no cover
         pass
 

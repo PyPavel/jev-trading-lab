@@ -49,13 +49,28 @@ def test_parse_one_sided_book() -> None:
     assert market.one_sided is True
 
 
-def test_parse_zero_book_is_not_one_sided() -> None:
+def test_parse_zero_book_is_one_sided() -> None:
     page = parse_markets_page(_load("markets_zero.json"), write_time=WRITE_TIME)
     market = page.markets[0]
-    assert market.bid == Decimal("0.0000")
-    assert market.ask == Decimal("0.0000")
-    assert market.mid == Decimal("0.0000")
-    assert market.one_sided is False
+    assert market.bid is None
+    assert market.ask is None
+    assert market.mid is None
+    assert market.one_sided is True
+
+
+def test_parse_live_shaped_empty_ask_is_one_sided() -> None:
+    payload = _load("markets_normal.json")
+    markets = payload["markets"]
+    assert isinstance(markets, list)
+    row = dict(markets[0])
+    row["yes_ask_dollars"] = "1.0000"
+    row["yes_ask_size_fp"] = "0.00"
+    payload["markets"] = [row]
+    market = parse_markets_page(payload, write_time=WRITE_TIME).markets[0]
+    assert market.bid == Decimal("0.4100")
+    assert market.ask is None
+    assert market.mid is None
+    assert market.one_sided is True
 
 
 def test_parse_crossed_book_is_rejected() -> None:

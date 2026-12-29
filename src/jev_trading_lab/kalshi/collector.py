@@ -1,9 +1,10 @@
 """Collect Kalshi demo markets and quotes into append-only storage.
 
-``ts_utc`` is timezone-aware UTC and never later than write time. Naive or
-missing timestamps are rejected; pagination gaps are never filled. Market
-metadata is exposed in the Q8 forward-log shape (``market_id``, ``event_id``,
-``open_time``, ``close_time``, ``one_sided``).
+``ts_utc`` is taken from Kalshi ``updated_time``, timezone-aware UTC, and never
+later than write time. Naive or missing timestamps are rejected; pagination
+gaps are never filled. A book side is absent when its ``*_size_fp`` is zero.
+Market metadata is exposed in the Q8 forward-log shape (``market_id``,
+``event_id``, ``open_time``, ``close_time``, ``one_sided``).
 """
 
 from __future__ import annotations
@@ -22,14 +23,16 @@ from jev_trading_lab.core.ids import canonical_json_bytes
 from jev_trading_lab.core.time import datetime_to_utc_us
 from jev_trading_lab.exporter import COLLECTOR_REASONS, MetricsExporter
 from jev_trading_lab.kalshi.client import (
+    ALLOWED_MARKET_STATUS,
+    MAX_MARKETS_LIMIT,
     KalshiAuthError,
     KalshiDemoClient,
     KalshiHttpError,
     KalshiTimeoutError,
 )
 
-_UTC_SUFFIXES: Final = ("Z", "+00:00")
-_MAX_PAGES: Final = 50
+_EVENT_MARKET_BUDGET: Final = 2_000
+_SERIES_MARKET_BUDGET: Final = 20_000
 _VENUE: Final = "kalshi"
 
 
@@ -105,6 +108,30 @@ def _price(value: object, *, name: str) -> Decimal | None:
     return parsed
 
 
+def _size(value: object, *, name: str) -> Decimal:
+    if type(value) is not str or value.strip() == "":
+        raise ValueError(f"{name} must be a decimal string")
+    try:
+        parsed = Decimal(value.strip())
+    except InvalidOperation as error:
+        raise ValueError(f"{name} must be a decimal string") from error
+    if not parsed.is_finite() or parsed < 0:
+        raise ValueError(f"{name} must be a finite Decimal >= 0")
+    return parsed
+
+
+def _book_side(
+    price_raw: object, size_raw: object, *, price_name: str, size_name: str
+) -> Decimal | None:
+    size = _size(size_raw, name=size_name)
+    if size == 0:
+        return None
+    price = _price(price_raw, name=price_name)
+    if price is None:
+        raise ValueError(f"{price_name} is missing for a live book side")
+    return price
+
+
 def _nonempty(value: object, *, name: str) -> str:
     if type(value) is not str or value.strip() == "":
         raise ValueError(f"{name} must be a non-empty string")
@@ -121,11 +148,22 @@ def parse_market(raw: object, *, write_time: datetime) -> MarketSnapshot:
     close_time = parse_utc(raw.get("close_time"), name="close_time")
     if close_time < open_time:
         raise ValueError("close_time must not precede open_time")
+    # ts_utc is the market updated_time, not the local write clock.
     ts_utc = parse_utc(raw.get("updated_time"), name="updated_time")
     if ts_utc > write_time:
         raise ValueError("ts_utc must not be later than write time")
-    bid = _price(raw.get("yes_bid_dollars"), name="bid")
-    ask = _price(raw.get("yes_ask_dollars"), name="ask")
+    bid = _book_side(
+        raw.get("yes_bid_dollars"),
+        raw.get("yes_bid_size_fp"),
+        price_name="bid",
+        size_name="yes_bid_size_fp",
+    )
+    ask = _book_side(
+        raw.get("yes_ask_dollars"),
+        raw.get("yes_ask_size_fp"),
+        price_name="ask",
+        size_name="yes_ask_size_fp",
+    )
     if bid is not None and ask is not None and bid > ask:
         raise ValueError("crossed book is rejected")
     one_sided = bid is None or ask is None
@@ -213,6 +251,7 @@ class SnapshotStore:
             os.O_WRONLY
             | os.O_APPEND
             | os.O_CREAT
+            | os.O_NONBLOCK
             | getattr(os, "O_NOFOLLOW", 0)
             | getattr(os, "O_CLOEXEC", 0)
         )
@@ -222,6 +261,23 @@ class SnapshotStore:
             raise SnapshotStoreError(
                 f"snapshot store cannot be opened safely: {log_path}"
             ) from error
+        try:
+            fd_meta = os.fstat(fd)
+        except OSError as error:
+            os.close(fd)
+            raise SnapshotStoreError(
+                f"snapshot store cannot be inspected safely: {log_path}"
+            ) from error
+        if (
+            not stat.S_ISREG(fd_meta.st_mode)
+            or fd_meta.st_uid != os.geteuid()
+            or stat.S_IMODE(fd_meta.st_mode) & 0o077
+            or fd_meta.st_nlink != 1
+        ):
+            os.close(fd)
+            raise SnapshotStoreError(
+                f"snapshot store must be a private owner-only regular file: {log_path}"
+            )
         self._path = log_path
         self._fd: int | None = fd
 
@@ -261,16 +317,38 @@ def read_snapshots(path: str | os.PathLike[str]) -> tuple[dict[str, object], ...
     meta = os.lstat(log_path)
     if stat.S_ISLNK(meta.st_mode) or not stat.S_ISREG(meta.st_mode):
         raise SnapshotStoreError(f"snapshot store must be a regular file: {log_path}")
-    records: list[dict[str, object]] = []
-    with log_path.open("rb") as stream:
-        for line_number, raw in enumerate(stream, start=1):
-            if not raw.endswith(b"\n"):
-                raise ValueError(f"snapshot line {line_number} is truncated")
-            parsed = json.loads(raw.decode("utf-8"))
-            if not isinstance(parsed, dict):
-                raise ValueError(f"snapshot line {line_number} must be an object")
-            records.append(parsed)
-    return tuple(records)
+    flags = (
+        os.O_RDONLY
+        | os.O_NONBLOCK
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(log_path, flags)
+    except OSError as error:
+        raise SnapshotStoreError(
+            f"snapshot store cannot be opened safely: {log_path}"
+        ) from error
+    try:
+        fd_meta = os.fstat(fd)
+        if not stat.S_ISREG(fd_meta.st_mode):
+            raise SnapshotStoreError(
+                f"snapshot store must be a regular file: {log_path}"
+            )
+        records: list[dict[str, object]] = []
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            for line_number, raw in enumerate(stream, start=1):
+                if not raw.endswith(b"\n"):
+                    raise ValueError(f"snapshot line {line_number} is truncated")
+                parsed = json.loads(raw.decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    raise ValueError(f"snapshot line {line_number} must be an object")
+                records.append(parsed)
+        return tuple(records)
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def collect_markets(
@@ -281,14 +359,37 @@ def collect_markets(
     exporter: MetricsExporter | None = None,
     status: str = "open",
     limit: int = 100,
+    series_ticker: str | None = None,
+    event_ticker: str | None = None,
+    mve_filter: str = "exclude",
 ) -> tuple[MarketSnapshot, ...]:
     write_time = _require_write_time(write_time)
+    series = None if series_ticker is None else series_ticker.strip()
+    event = None if event_ticker is None else event_ticker.strip()
+    if not series and not event:
+        raise ValueError("series_ticker or event_ticker is required")
+    if status not in ALLOWED_MARKET_STATUS:
+        raise ValueError("status is not an allowed Kalshi market filter")
+    if (
+        type(limit) is not int
+        or isinstance(limit, bool)
+        or not (1 <= limit <= MAX_MARKETS_LIMIT)
+    ):
+        raise ValueError("limit must be an integer from 1 to 1000")
+    page_cap = _page_cap(series_ticker=series, event_ticker=event, limit=limit)
     collected: list[MarketSnapshot] = []
     cursor: str | None = None
     seen_cursors: set[str] = set()
     try:
-        for _page in range(_MAX_PAGES):
-            payload = client.get_markets(cursor=cursor, limit=limit, status=status)
+        for _page in range(page_cap):
+            payload = client.get_markets(
+                cursor=cursor,
+                limit=limit,
+                status=status,
+                series_ticker=series or None,
+                event_ticker=event or None,
+                mve_filter=mve_filter,
+            )
             page = parse_markets_page(payload, write_time=write_time)
             collected.extend(page.markets)
             if page.cursor == "":
@@ -318,6 +419,17 @@ def collect_markets(
     if exporter is not None:
         exporter.set_collector_success(_VENUE, int(write_time.timestamp()))
     return tuple(collected)
+
+
+def _page_cap(
+    *, series_ticker: str | None, event_ticker: str | None, limit: int
+) -> int:
+    budget = (
+        _EVENT_MARKET_BUDGET
+        if event_ticker and not series_ticker
+        else _SERIES_MARKET_BUDGET
+    )
+    return max(1, (budget + limit - 1) // limit)
 
 
 def _record_error(exporter: MetricsExporter | None, reason: str) -> None:

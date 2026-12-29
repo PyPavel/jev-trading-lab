@@ -15,6 +15,7 @@ def test_missing_key_id_fails_closed_naming_variable(
 ) -> None:
     private_path = tmp_path / "kalshi_demo_private_key"
     private_path.write_bytes(rsa_private_pem)
+    private_path.chmod(0o600)
     monkeypatch.delenv("KALSHI_DEMO_KEY_ID", raising=False)
     monkeypatch.delenv("KALSHI_DEMO_KEY_ID_FILE", raising=False)
     monkeypatch.setenv("KALSHI_DEMO_PRIVATE_KEY_FILE", str(private_path))
@@ -43,6 +44,7 @@ def test_invalid_private_key_fails_closed_without_leaking(
     private_path = tmp_path / "bad.key"
     sentinel = "NOT-A-REAL-KEY-MATERIAL-SENTINEL"
     private_path.write_text(sentinel, encoding="utf-8")
+    private_path.chmod(0o600)
     monkeypatch.setenv("KALSHI_DEMO_KEY_ID", "kid")
     monkeypatch.setenv("KALSHI_DEMO_PRIVATE_KEY_FILE", str(private_path))
     with pytest.raises(ValueError, match="KALSHI_DEMO_PRIVATE_KEY_FILE") as caught:
@@ -78,3 +80,34 @@ def test_file_path_is_preferred_over_env_value(
     credentials = load_credentials()
     assert isinstance(credentials, KalshiCredentials)
     assert credentials.key_id == "kalshi-demo-test-key-id"
+
+
+def test_world_readable_key_file_is_rejected(
+    demo_key_files: tuple[Path, Path],
+) -> None:
+    _key_id_path, private_path = demo_key_files
+    private_path.chmod(0o644)
+    with pytest.raises(ValueError, match="KALSHI_DEMO_PRIVATE_KEY_FILE"):
+        load_credentials()
+
+
+def test_symlink_key_file_is_rejected(
+    demo_key_files: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _key_id_path, private_path = demo_key_files
+    link = tmp_path / "private_link"
+    link.symlink_to(private_path)
+    monkeypatch.setenv("KALSHI_DEMO_PRIVATE_KEY_FILE", str(link))
+    with pytest.raises(ValueError, match="KALSHI_DEMO_PRIVATE_KEY_FILE"):
+        load_credentials()
+
+
+def test_hardlink_key_file_is_rejected(
+    demo_key_files: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _key_id_path, private_path = demo_key_files
+    hard = tmp_path / "private_hard"
+    hard.hardlink_to(private_path)
+    monkeypatch.setenv("KALSHI_DEMO_PRIVATE_KEY_FILE", str(hard))
+    with pytest.raises(ValueError, match="KALSHI_DEMO_PRIVATE_KEY_FILE"):
+        load_credentials()

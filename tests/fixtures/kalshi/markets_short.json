@@ -7,7 +7,9 @@
       "close_time": "2026-01-01T23:00:00Z",
       "updated_time": "2026-01-01T12:00:00Z",
       "yes_bid_dollars": "0.4100",
+      "yes_bid_size_fp": "12.00",
       "yes_ask_dollars": "0.4300",
+      "yes_ask_size_fp": "8.00",
       "status": "active"
     }
   ],

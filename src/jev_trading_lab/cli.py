@@ -257,20 +257,53 @@ def stocks_eval(
     typer.echo(json.dumps(summary, sort_keys=True, separators=(",", ":")))
 
 
+_KALSHI_CLI_CREDENTIAL_VARS = (
+    "KALSHI_DEMO_KEY_ID_FILE",
+    "KALSHI_DEMO_PRIVATE_KEY_FILE",
+    "KALSHI_DEMO_KEY_ID",
+    "KALSHI_DEMO_PRIVATE_KEY",
+)
+
+
+def _kalshi_cli_error(error: BaseException) -> str:
+    if isinstance(error, ValueError):
+        text = str(error)
+        for name in _KALSHI_CLI_CREDENTIAL_VARS:
+            if text.startswith(name):
+                return f"kalshi collect failed: {name} is missing or invalid"
+        if "series_ticker" in text or "event_ticker" in text:
+            return (
+                "kalshi collect failed: --series-ticker or --event-ticker is required"
+            )
+    return "kalshi collect failed: demo data or artifact error"
+
+
 @kalshi.command("collect")
 def kalshi_collect(
     output_dir: Annotated[
         Path,
         typer.Option("--output-dir", help="Append-only Kalshi snapshot directory."),
     ],
+    series_ticker: Annotated[
+        str | None,
+        typer.Option("--series-ticker", help="Kalshi series ticker scope."),
+    ] = None,
+    event_ticker: Annotated[
+        str | None,
+        typer.Option("--event-ticker", help="Kalshi event ticker scope."),
+    ] = None,
 ) -> None:
     """Collect one Kalshi demo markets snapshot; never place orders."""
     from datetime import UTC, datetime
 
+    from jev_trading_lab.exporter import MetricsExporter
     from jev_trading_lab.kalshi.client import KalshiDemoClient, load_credentials
     from jev_trading_lab.kalshi.collector import collect_markets
 
+    exporter = MetricsExporter()
     try:
+        if not (series_ticker or "").strip() and not (event_ticker or "").strip():
+            raise ValueError("series_ticker or event_ticker is required")
         credentials = load_credentials()
         client = KalshiDemoClient(credentials)
         write_time = datetime.now(UTC)
@@ -278,12 +311,23 @@ def kalshi_collect(
             client,
             store_path=output_dir / "kalshi-snapshots.jsonl",
             write_time=write_time,
+            exporter=exporter,
+            series_ticker=series_ticker,
+            event_ticker=event_ticker,
         )
-    except ValueError as error:
-        typer.echo(f"kalshi collect failed: {error}", err=True)
-        raise typer.Exit(code=1) from None
-    except Exception:
-        typer.echo("kalshi collect failed: demo data or artifact error", err=True)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "kalshi-metrics.prom").write_text(
+            exporter.render(), encoding="utf-8"
+        )
+    except Exception as error:
+        try:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            (output_dir / "kalshi-metrics.prom").write_text(
+                exporter.render(), encoding="utf-8"
+            )
+        except OSError:
+            pass
+        typer.echo(_kalshi_cli_error(error), err=True)
         raise typer.Exit(code=1) from None
     typer.echo(
         json.dumps(
