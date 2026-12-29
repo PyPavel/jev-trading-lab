@@ -274,6 +274,16 @@ _KALSHI_CLI_CREDENTIAL_VARS = (
 def _kalshi_cli_error(error: BaseException) -> str:
     if isinstance(error, ValueError):
         text = str(error)
+        if text == "KALSHI_DEMO_KEY_ID is set; use KALSHI_DEMO_KEY_ID_FILE":
+            return (
+                "kalshi collect failed: KALSHI_DEMO_KEY_ID is set; "
+                "use KALSHI_DEMO_KEY_ID_FILE"
+            )
+        if text == "KALSHI_DEMO_PRIVATE_KEY is set; use KALSHI_DEMO_PRIVATE_KEY_FILE":
+            return (
+                "kalshi collect failed: KALSHI_DEMO_PRIVATE_KEY is set; "
+                "use KALSHI_DEMO_PRIVATE_KEY_FILE"
+            )
         for name in _KALSHI_CLI_CREDENTIAL_VARS:
             if text.startswith(name):
                 return f"kalshi collect failed: {name} is missing or invalid"

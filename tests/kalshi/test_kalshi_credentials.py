@@ -1,4 +1,4 @@
-"""Fail-closed Kalshi demo credential loading and secret redaction."""
+"""Fail-closed Kalshi demo credential loading from files and secret redaction."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from jev_trading_lab.kalshi.client import KalshiCredentials, load_credentials
+from jev_trading_lab.kalshi.client import load_credentials
 
 
 def test_missing_key_id_fails_closed_naming_variable(
@@ -27,15 +27,13 @@ def test_missing_key_id_fails_closed_naming_variable(
 
 
 def test_missing_private_key_fails_closed_naming_variable(
-    monkeypatch: pytest.MonkeyPatch,
+    demo_key_files: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("KALSHI_DEMO_KEY_ID", "visible-key-id")
-    monkeypatch.delenv("KALSHI_DEMO_KEY_ID_FILE", raising=False)
     monkeypatch.delenv("KALSHI_DEMO_PRIVATE_KEY_FILE", raising=False)
     monkeypatch.delenv("KALSHI_DEMO_PRIVATE_KEY", raising=False)
-    with pytest.raises(ValueError, match="KALSHI_DEMO_PRIVATE_KEY") as caught:
+    with pytest.raises(ValueError, match="KALSHI_DEMO_PRIVATE_KEY_FILE") as caught:
         load_credentials()
-    assert "visible-key-id" not in str(caught.value)
+    assert "kalshi-demo-test-key-id" not in str(caught.value)
 
 
 def test_invalid_private_key_fails_closed_without_leaking(
@@ -45,7 +43,10 @@ def test_invalid_private_key_fails_closed_without_leaking(
     sentinel = "NOT-A-REAL-KEY-MATERIAL-SENTINEL"
     private_path.write_text(sentinel, encoding="utf-8")
     private_path.chmod(0o600)
-    monkeypatch.setenv("KALSHI_DEMO_KEY_ID", "kid")
+    key_id_path = tmp_path / "kalshi_demo_key_id"
+    key_id_path.write_text("kid\n", encoding="utf-8")
+    key_id_path.chmod(0o600)
+    monkeypatch.setenv("KALSHI_DEMO_KEY_ID_FILE", str(key_id_path))
     monkeypatch.setenv("KALSHI_DEMO_PRIVATE_KEY_FILE", str(private_path))
     with pytest.raises(ValueError, match="KALSHI_DEMO_PRIVATE_KEY_FILE") as caught:
         load_credentials()
@@ -73,13 +74,22 @@ def test_credentials_repr_and_logs_redact_secrets(
     assert "kalshi-demo-test-key-id" not in joined
 
 
-def test_file_path_is_preferred_over_env_value(
+def test_raw_env_alongside_file_vars_is_rejected(
     demo_key_files: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("KALSHI_DEMO_KEY_ID", "env-should-not-win")
-    credentials = load_credentials()
-    assert isinstance(credentials, KalshiCredentials)
-    assert credentials.key_id == "kalshi-demo-test-key-id"
+    with pytest.raises(ValueError, match="KALSHI_DEMO_KEY_ID_FILE") as caught:
+        load_credentials()
+    text = str(caught.value)
+    assert "use KALSHI_DEMO_KEY_ID_FILE" in text
+    assert "env-should-not-win" not in text
+    monkeypatch.delenv("KALSHI_DEMO_KEY_ID", raising=False)
+    monkeypatch.setenv("KALSHI_DEMO_PRIVATE_KEY", "raw-private-should-not-win")
+    with pytest.raises(ValueError, match="KALSHI_DEMO_PRIVATE_KEY_FILE") as caught:
+        load_credentials()
+    text = str(caught.value)
+    assert "use KALSHI_DEMO_PRIVATE_KEY_FILE" in text
+    assert "raw-private-should-not-win" not in text
 
 
 def test_world_readable_key_file_is_rejected(

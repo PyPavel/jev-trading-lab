@@ -40,7 +40,7 @@ def test_kalshi_collect_fails_closed_without_keys(
     )
     assert result.exit_code != 0
     combined = result.output + result.stderr
-    assert "KALSHI_DEMO_KEY_ID" in combined
+    assert "KALSHI_DEMO_KEY_ID_FILE" in combined
     assert "BEGIN" not in combined
     assert str(tmp_path) not in combined
 
@@ -64,8 +64,8 @@ def test_kalshi_collect_requires_explicit_scope(
 def test_kalshi_collect_cli_error_is_fixed_and_omits_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("KALSHI_DEMO_KEY_ID", "kid")
-    monkeypatch.delenv("KALSHI_DEMO_KEY_ID_FILE", raising=False)
+    monkeypatch.delenv("KALSHI_DEMO_KEY_ID", raising=False)
+    monkeypatch.setenv("KALSHI_DEMO_KEY_ID_FILE", str(tmp_path / "missing-key-id"))
     monkeypatch.delenv("KALSHI_DEMO_PRIVATE_KEY_FILE", raising=False)
     monkeypatch.delenv("KALSHI_DEMO_PRIVATE_KEY", raising=False)
     result = CliRunner().invoke(
@@ -84,6 +84,66 @@ def test_kalshi_collect_cli_error_is_fixed_and_omits_paths(
     assert "kalshi collect failed:" in combined
     assert "secret-output-dir" not in combined
     assert str(tmp_path) not in combined
+
+
+def test_raw_env_alone_exits_without_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    constructed = {"count": 0}
+
+    class ForbiddenClient:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            constructed["count"] += 1
+            raise AssertionError("Kalshi client must not be constructed")
+
+    monkeypatch.setenv("KALSHI_DEMO_KEY_ID", "raw-key-id-must-not-leak")
+    monkeypatch.setenv("KALSHI_DEMO_PRIVATE_KEY", "raw-private-must-not-leak")
+    monkeypatch.delenv("KALSHI_DEMO_KEY_ID_FILE", raising=False)
+    monkeypatch.delenv("KALSHI_DEMO_PRIVATE_KEY_FILE", raising=False)
+    monkeypatch.setattr(
+        "jev_trading_lab.kalshi.client.KalshiDemoClient", ForbiddenClient
+    )
+    result = _invoke_collect(tmp_path)
+    assert result.exit_code == 1
+    combined = result.output + result.stderr
+    assert constructed["count"] == 0
+    assert "KALSHI_DEMO_KEY_ID_FILE" in combined
+    assert "raw-key-id-must-not-leak" not in combined
+    assert "raw-private-must-not-leak" not in combined
+    assert str(tmp_path) not in combined
+
+
+def test_raw_env_alongside_file_vars_names_file_variable(
+    tmp_path: Path,
+    demo_key_files: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    constructed = {"count": 0}
+
+    class ForbiddenClient:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            constructed["count"] += 1
+            raise AssertionError("Kalshi client must not be constructed")
+
+    monkeypatch.setenv("KALSHI_DEMO_KEY_ID", "raw-key-id-must-not-leak")
+    monkeypatch.setattr(
+        "jev_trading_lab.kalshi.client.KalshiDemoClient", ForbiddenClient
+    )
+    result = _invoke_collect(tmp_path)
+    assert result.exit_code == 1
+    combined = result.output + result.stderr
+    assert constructed["count"] == 0
+    assert "use KALSHI_DEMO_KEY_ID_FILE" in combined
+    assert "raw-key-id-must-not-leak" not in combined
+    assert str(tmp_path) not in combined
+    monkeypatch.delenv("KALSHI_DEMO_KEY_ID", raising=False)
+    monkeypatch.setenv("KALSHI_DEMO_PRIVATE_KEY", "raw-private-must-not-leak")
+    result = _invoke_collect(tmp_path)
+    assert result.exit_code == 1
+    combined = result.output + result.stderr
+    assert constructed["count"] == 0
+    assert "use KALSHI_DEMO_PRIVATE_KEY_FILE" in combined
+    assert "raw-private-must-not-leak" not in combined
 
 
 def test_cli_help_lists_kalshi_collect() -> None:

@@ -1,9 +1,9 @@
 """Read-only Kalshi demo HTTP client.
 
 The client talks only to Kalshi demo GET hosts, signs requests with demo
-credentials loaded from secret files or the environment, retries 429/5xx
-and timeouts with bounded exponential backoff, and never retries 4xx auth
-failures. Order placement, cancel, and amend are intentionally absent.
+credentials loaded from secret files, retries 429/5xx and timeouts with
+bounded exponential backoff, and never retries 4xx auth failures. Order
+placement, cancel, and amend are intentionally absent.
 """
 
 from __future__ import annotations
@@ -156,38 +156,29 @@ def load_credentials(
     *,
     environ: Mapping[str, str] | None = None,
 ) -> KalshiCredentials:
-    """Load demo credentials fail-closed. Errors name variables, never values."""
+    """Load demo credentials from files fail-closed.
+
+    Errors name variables, never values.
+    """
     env = os.environ if environ is None else environ
     key_id = _read_secret(
         env,
         file_var=_KEY_ID_FILE_ENV,
         value_var=_KEY_ID_ENV,
-        missing_name=_KEY_ID_ENV,
     )
     pem = _read_secret(
         env,
         file_var=_PRIVATE_KEY_FILE_ENV,
         value_var=_PRIVATE_KEY_ENV,
-        missing_name=_PRIVATE_KEY_FILE_ENV,
     )
     try:
         private_key = serialization.load_pem_private_key(
             pem.encode("utf-8"), password=None
         )
     except (ValueError, TypeError):
-        source = (
-            _PRIVATE_KEY_FILE_ENV
-            if env.get(_PRIVATE_KEY_FILE_ENV)
-            else _PRIVATE_KEY_ENV
-        )
-        raise ValueError(f"{source} is invalid") from None
+        raise ValueError(f"{_PRIVATE_KEY_FILE_ENV} is invalid") from None
     if not isinstance(private_key, (rsa.RSAPrivateKey, ed25519.Ed25519PrivateKey)):
-        source = (
-            _PRIVATE_KEY_FILE_ENV
-            if env.get(_PRIVATE_KEY_FILE_ENV)
-            else _PRIVATE_KEY_ENV
-        )
-        raise ValueError(f"{source} is invalid")
+        raise ValueError(f"{_PRIVATE_KEY_FILE_ENV} is invalid")
     return KalshiCredentials(key_id=key_id, private_key=private_key)
 
 
@@ -196,18 +187,16 @@ def _read_secret(
     *,
     file_var: str,
     value_var: str,
-    missing_name: str,
 ) -> str:
+    if value_var in env:
+        raise ValueError(f"{value_var} is set; use {file_var}")
     file_path = env.get(file_var, "").strip()
-    if file_path:
-        raw = _read_secret_file(file_path, file_var=file_var)
-        value = raw.strip()
-        if value == "":
-            raise ValueError(f"{file_var} is empty")
-        return value
-    value = env.get(value_var, "").strip()
+    if not file_path:
+        raise ValueError(f"{file_var} is required")
+    raw = _read_secret_file(file_path, file_var=file_var)
+    value = raw.strip()
     if value == "":
-        raise ValueError(f"{missing_name} is required")
+        raise ValueError(f"{file_var} is empty")
     return value
 
 
