@@ -8,7 +8,10 @@ from pathlib import Path
 
 import pytest
 
+from tests._import_boundaries import scan_imported_modules_from_path
+
 ROOT = Path(__file__).resolve().parents[2]
+SRC_ROOT = ROOT / "src"
 KALSHI_DIR = ROOT / "src/jev_trading_lab/kalshi"
 LLM_DIR = ROOT / "src/jev_trading_lab/llm"
 
@@ -21,16 +24,27 @@ _ORDER_MARKERS = (
     "create_order",
 )
 
+_FORBIDDEN_BROKER = ("jev_trading_lab.broker",)
+_FORBIDDEN_LLM_IMPORTS = (
+    "jev_trading_lab.broker",
+    "jev_trading_lab.kalshi",
+    "jev_trading_lab.kalshi.client",
+)
 
-def _imports(path: Path) -> set[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            names.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            names.add(node.module)
-    return names
+
+def _assert_no_forbidden_imports(directory: Path, forbidden: tuple[str, ...]) -> None:
+    files = sorted(directory.rglob("*.py"))
+    assert files, f"expected Python sources under {directory}"
+    for path in files:
+        scan = scan_imported_modules_from_path(path, src_root=SRC_ROOT)
+        assert not scan.non_literal_dynamic_imports, (
+            f"{path.relative_to(ROOT)} uses non-literal dynamic import: "
+            f"{scan.non_literal_dynamic_imports}"
+        )
+        for name in scan.modules:
+            assert not any(
+                name == item or name.startswith(item + ".") for item in forbidden
+            ), f"{path.name} imports {name}"
 
 
 def test_kalshi_package_exposes_no_order_methods_or_endpoints() -> None:
@@ -52,27 +66,11 @@ def test_kalshi_package_exposes_no_order_methods_or_endpoints() -> None:
 
 
 def test_kalshi_does_not_import_broker() -> None:
-    for path in KALSHI_DIR.rglob("*.py"):
-        imported = _imports(path)
-        assert not any(
-            name == "jev_trading_lab.broker"
-            or name.startswith("jev_trading_lab.broker.")
-            for name in imported
-        )
+    _assert_no_forbidden_imports(KALSHI_DIR, _FORBIDDEN_BROKER)
 
 
 def test_llm_does_not_import_broker_or_kalshi_request_layer() -> None:
-    for path in LLM_DIR.rglob("*.py"):
-        imported = _imports(path)
-        forbidden = (
-            "jev_trading_lab.broker",
-            "jev_trading_lab.kalshi",
-            "jev_trading_lab.kalshi.client",
-        )
-        for name in imported:
-            assert not any(
-                name == item or name.startswith(item + ".") for item in forbidden
-            ), f"{path.name} imports {name}"
+    _assert_no_forbidden_imports(LLM_DIR, _FORBIDDEN_LLM_IMPORTS)
 
 
 def test_network_guard_blocks_sockets() -> None:

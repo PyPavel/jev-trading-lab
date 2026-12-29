@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import signal
+import traceback
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,16 @@ from jev_trading_lab.broker.http import BrokerConfigError
 
 SECRET_VALUE = "super-secret-key-do-not-leak"
 KEY_VALUE = "visible-looking-key-id-do-not-leak"
+
+
+def _assert_secret_path_not_leaked(error: BaseException, path: Path) -> None:
+    rendered = "".join(
+        traceback.format_exception(type(error), error, error.__traceback__)
+    )
+    blob = " ".join((repr(error), str(error), rendered))
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert str(path) not in blob
 
 
 def _write_secret(path: Path, value: str, mode: int = 0o600) -> Path:
@@ -128,6 +139,40 @@ def test_fifo_secret_file_fails_immediately_without_writer(tmp_path: Path) -> No
         signal.signal(signal.SIGALRM, previous)
     assert SECRET_VALUE not in str(error.value)
     assert str(fifo) not in str(error.value)
+
+
+@pytest.mark.parametrize("kind", ("symlink", "missing", "fifo"))
+def test_secret_file_errors_clear_cause_context_and_path(
+    tmp_path: Path, kind: str
+) -> None:
+    secret_file = _write_secret(tmp_path / "secret", SECRET_VALUE)
+    if kind == "symlink":
+        real = _write_secret(tmp_path / "real", KEY_VALUE)
+        bad_path = tmp_path / "link"
+        bad_path.symlink_to(real)
+    elif kind == "missing":
+        bad_path = tmp_path / "missing-secret-file"
+    else:
+        bad_path = tmp_path / "fifo"
+        os.mkfifo(bad_path, 0o600)
+
+    def _on_alarm(_signum: int, _frame: object) -> None:
+        raise TimeoutError("FIFO secret open hung")
+
+    previous = signal.signal(signal.SIGALRM, _on_alarm)
+    signal.alarm(2)
+    try:
+        with pytest.raises(BrokerConfigError, match=KEY_ID_FILE_ENV) as error:
+            load_alpaca_credentials(
+                {
+                    KEY_ID_FILE_ENV: str(bad_path),
+                    SECRET_FILE_ENV: str(secret_file),
+                }
+            )
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+    _assert_secret_path_not_leaked(error.value, bad_path)
 
 
 def test_wrong_owner_secret_file_is_rejected_when_feasible(tmp_path: Path) -> None:

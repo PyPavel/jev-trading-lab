@@ -202,10 +202,17 @@ def _read_secret(
 
 def _read_secret_file(file_path: str, *, file_var: str) -> str:
     flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    open_failed = False
+    descriptor = -1
     try:
         descriptor = os.open(file_path, flags)
     except OSError:
-        raise ValueError(f"{file_var} is missing or unreadable") from None
+        open_failed = True
+    if open_failed:
+        raise ValueError(f"{file_var} is missing or unreadable")
+    decode_failed = False
+    decoded = ""
+    raw = b""
     try:
         metadata = os.fstat(descriptor)
         if (
@@ -220,11 +227,15 @@ def _read_secret_file(file_path: str, *, file_var: str) -> str:
         raw = os.read(descriptor, _MAX_SECRET_BYTES + 1)
         if len(raw) != metadata.st_size:
             raise ValueError(f"{file_var} is missing or unreadable")
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        raise ValueError(f"{file_var} is invalid") from None
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            decode_failed = True
+        if not decode_failed:
+            return decoded
     finally:
         os.close(descriptor)
+    raise ValueError(f"{file_var} is invalid")
 
 
 def _sign(
