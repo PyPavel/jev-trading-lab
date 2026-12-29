@@ -352,7 +352,7 @@ _APPROVED_SOURCE_HASHES = {
         "63ac2370e453ee66f9f0fa17ad546c7b70f7fb5a0cfed133a32d7955bdfa0ff0"
     ),
     "src/jev_trading_lab/broker/alpaca_paper.py": (
-        "a4c969a4d16f7fb1bf1327f7c39e5b9e9ac0f3e11387fc98346e13ed1fadec67"
+        "32c6ce0c0f4e5aa482d9a5922aeb6c6ec3e88af8ac1a882e5fe2f9459917e60c"
     ),
     "src/jev_trading_lab/broker/http.py": (
         "3e4e2dfb78d03df8205db08ddbef96d7217b61b16fb9b154ac85fa652bf2ab36"
@@ -406,7 +406,7 @@ _APPROVED_SOURCE_HASHES = {
         "6ef0853f0cbd68e45fee16da715db8603365673e725e753441b901f0d1adeaf4"
     ),
     "src/jev_trading_lab/kalshi/client.py": (
-        "da7f2ba61a645a4c42f335ab71fe253cd92571b529d06c01aef48757054359d8"
+        "73462c3cdc472f67cac623b430fbb5b1aa9a92767f8d684bf7526003da3c2582"
     ),
     "src/jev_trading_lab/kalshi/collector.py": (
         "b3fa2d2a8c1259f818fb82ca30df3337cb31101ae3a75fd0502a9dc707587141"
@@ -616,10 +616,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "85519e5079fe4d3fb90544eb89de193167a4dba30af5cc8542a61e62809c39d4"
+    "748504df6d02e8f5296afb6b32dc816948923cd04de7ee565a163cf31296728d"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "db8695eae684f3208a4dbaf4c8d72df58e7dd5734ce5eff1de5c07f63b041200"
+    "1fe1b6972862de7f02cbe84e83c8e91ec9ce2bbe47ac052b8da227458d086ba8"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "cryptography>=43,<51",

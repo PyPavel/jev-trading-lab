@@ -76,6 +76,7 @@ from jev_trading_lab.trial_registry import (
     verify_event_chain,
     verify_trial_chain,
 )
+from tests._import_boundaries import scan_imported_modules_from_path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SRC_ROOT = _REPO_ROOT / "src" / "jev_trading_lab"
@@ -1085,33 +1086,6 @@ def _iter_python_files(directory: Path) -> list[Path]:
     return sorted(p for p in directory.rglob("*.py") if p.is_file())
 
 
-def _extract_imported_modules(tree: ast.AST) -> list[str]:
-    modules: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                modules.append(alias.name)
-        elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                modules.append(node.module)
-            for alias in node.names:
-                if node.module:
-                    modules.append(f"{node.module}.{alias.name}")
-                else:
-                    modules.append(alias.name)
-        elif isinstance(node, ast.Call):
-            func_name = ""
-            if isinstance(node.func, ast.Name):
-                func_name = node.func.id
-            elif isinstance(node.func, ast.Attribute):
-                func_name = node.func.attr
-            if func_name in ("import_module", "__import__") and node.args:
-                arg0 = node.args[0]
-                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
-                    modules.append(arg0.value)
-    return modules
-
-
 def _extract_called_names(tree: ast.AST) -> list[str]:
     names: list[str] = []
     for node in ast.walk(tree):
@@ -1132,8 +1106,9 @@ def test_adr2_no_broker_or_executor_imports_or_calls(subpkg: str) -> None:
     for py_file in py_files:
         source = py_file.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(py_file))
+        scan = scan_imported_modules_from_path(py_file, src_root=_SRC_ROOT.parent)
 
-        for mod in _extract_imported_modules(tree):
+        for mod in scan.modules:
             segments = {seg.lower() for seg in mod.split(".")}
             bad = segments & _FORBIDDEN_BROKER_EXECUTOR_SEGMENTS
             assert not bad, (
@@ -1154,9 +1129,8 @@ def test_adr2_llm_package_never_imports_ledger_or_network_clients() -> None:
     assert len(py_files) > 0
 
     for py_file in py_files:
-        source = py_file.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=str(py_file))
-        for mod in _extract_imported_modules(tree):
+        scan = scan_imported_modules_from_path(py_file, src_root=_SRC_ROOT.parent)
+        for mod in scan.modules:
             segments = {seg.lower() for seg in mod.split(".")}
             bad = segments & _FORBIDDEN_LLM_EXTRA_MODULES
             assert not bad, (

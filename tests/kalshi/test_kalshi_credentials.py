@@ -3,11 +3,24 @@
 from __future__ import annotations
 
 import logging
+import os
+import signal
+import traceback
 from pathlib import Path
 
 import pytest
 
 from jev_trading_lab.kalshi.client import load_credentials
+
+
+def _assert_secret_path_not_leaked(error: BaseException, path: Path) -> None:
+    rendered = "".join(
+        traceback.format_exception(type(error), error, error.__traceback__)
+    )
+    blob = " ".join((repr(error), str(error), rendered))
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert str(path) not in blob
 
 
 def test_missing_key_id_fails_closed_naming_variable(
@@ -121,3 +134,35 @@ def test_hardlink_key_file_is_rejected(
     monkeypatch.setenv("KALSHI_DEMO_PRIVATE_KEY_FILE", str(hard))
     with pytest.raises(ValueError, match="KALSHI_DEMO_PRIVATE_KEY_FILE"):
         load_credentials()
+
+
+@pytest.mark.parametrize("kind", ("symlink", "missing", "fifo"))
+def test_secret_file_errors_clear_cause_context_and_path(
+    demo_key_files: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    _key_id_path, private_path = demo_key_files
+    if kind == "symlink":
+        bad_path = tmp_path / "private_link"
+        bad_path.symlink_to(private_path)
+    elif kind == "missing":
+        bad_path = tmp_path / "missing-private-key"
+    else:
+        bad_path = tmp_path / "private_fifo"
+        os.mkfifo(bad_path, 0o600)
+    monkeypatch.setenv("KALSHI_DEMO_PRIVATE_KEY_FILE", str(bad_path))
+
+    def _on_alarm(_signum: int, _frame: object) -> None:
+        raise TimeoutError("FIFO secret open hung")
+
+    previous = signal.signal(signal.SIGALRM, _on_alarm)
+    signal.alarm(2)
+    try:
+        with pytest.raises(ValueError, match="KALSHI_DEMO_PRIVATE_KEY_FILE") as caught:
+            load_credentials()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+    _assert_secret_path_not_leaked(caught.value, bad_path)
