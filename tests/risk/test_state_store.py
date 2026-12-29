@@ -17,6 +17,7 @@ from jev_trading_lab.risk import (
     SignalSide,
 )
 from jev_trading_lab.risk.state_store import (
+    DuplicateClientOrderIdError,
     InMemoryRiskStateStore,
     PostgresRiskStateStore,
     StoredHaltEvent,
@@ -144,6 +145,36 @@ def test_store_failure_never_approves() -> None:
     assert layer.has_approved_client_order_id(verdict.client_order_id) is False
 
 
+def _race_two_workers(store: InMemoryRiskStateStore | PostgresRiskStateStore) -> None:
+    first = DeterministicRiskLayer(store=store)
+    second = DeterministicRiskLayer(store=store)
+    signal = _signal(signal_id="race-dup")
+    approved = first.evaluate(signal, _state(), _quote(), now_ts_us=NOW_US)
+    assert approved.status is RiskStatus.APPROVED
+    duplicate = second.evaluate(signal, _state(), _quote(), now_ts_us=NOW_US)
+    assert duplicate.status is RiskStatus.REJECTED
+    assert duplicate.reasons == (RiskRejectionReason.DUPLICATE_SIGNAL,)
+    later = second.evaluate(
+        _signal(signal_id="race-later"),
+        _state(),
+        _quote(),
+        now_ts_us=NOW_US,
+    )
+    assert later.status is RiskStatus.APPROVED
+
+
+def test_in_memory_duplicate_persist_race_returns_duplicate_signal() -> None:
+    store = InMemoryRiskStateStore()
+    _race_two_workers(store)
+    with pytest.raises(DuplicateClientOrderIdError):
+        store.persist_approved_order(
+            next(iter(store.load().approved_client_order_ids)),
+            approved_quantity_micros=1,
+            approved_notional_micros=1,
+            asof_ts_us=NOW_US,
+        )
+
+
 def test_store_load_failure_never_approves() -> None:
     store = InMemoryRiskStateStore()
     store.fail_load = True
@@ -237,6 +268,13 @@ def test_postgres_restart_keeps_halt_and_dedups_approved_id(database: str) -> No
 
 
 @pytest.mark.skipif(not DSN, reason="TRADER_PG_DSN is not set")
+def test_postgres_duplicate_persist_race_returns_duplicate_signal(
+    database: str,
+) -> None:
+    _race_two_workers(PostgresRiskStateStore(_target(database)))
+
+
+@pytest.mark.skipif(not DSN, reason="TRADER_PG_DSN is not set")
 @pytest.mark.parametrize("table", ("risk_halt_event", "risk_approved_order"))
 def test_postgres_append_only_guards(database: str, table: str) -> None:
     store = PostgresRiskStateStore(_target(database))
@@ -280,7 +318,7 @@ def test_postgres_duplicate_client_order_id_is_denied(database: str) -> None:
         approved_notional_micros=2,
         asof_ts_us=NOW_US,
     )
-    with pytest.raises(Exception, match="risk state store write failed"):
+    with pytest.raises(Exception, match="duplicate client_order_id"):
         store.persist_approved_order(
             "dup-order-id",
             approved_quantity_micros=2,

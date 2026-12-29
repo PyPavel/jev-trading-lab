@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from jev_trading_lab.risk import (
     QuoteSnapshot,
     RiskRejectionReason,
@@ -138,6 +140,87 @@ def test_stale_quote_still_rejects_entry_buy() -> None:
     )
     assert verdict.status is RiskStatus.REJECTED
     assert verdict.reasons == (RiskRejectionReason.STALE_QUOTE,)
+
+
+def _exit_signal(
+    *,
+    signal_id: str,
+    target_notional_micros: int | None = None,
+    quantity_micros: int | None = None,
+    target_weight_bps: int | None = None,
+) -> object:
+    return _signal(
+        side=SignalSide.SELL,
+        signal_id=signal_id,
+        target_notional_micros=target_notional_micros,
+        quantity_micros=quantity_micros,
+        target_weight_bps=target_weight_bps,
+    )
+
+
+@pytest.mark.parametrize(
+    "quote",
+    (
+        _quote(),
+        _quote(quote_ts_us=NOW_US - (60 * MICRO + 1)),
+        None,
+        _quote(quote_ts_us=NOW_US + MAX_FUTURE_SKEW_US + 1),
+    ),
+)
+@pytest.mark.parametrize(
+    ("mode", "oversell_kwargs", "exit_kwargs"),
+    (
+        (
+            "qty",
+            {"quantity_micros": HELD_QTY + 1, "target_notional_micros": None},
+            {"quantity_micros": HELD_QTY // 2, "target_notional_micros": None},
+        ),
+        (
+            "notional",
+            {"target_notional_micros": 20_000 * MICRO},
+            {"target_notional_micros": 4_000 * MICRO},
+        ),
+        (
+            "weight",
+            {"target_weight_bps": 2_000, "target_notional_micros": None},
+            {"target_weight_bps": 400, "target_notional_micros": None},
+        ),
+    ),
+)
+def test_oversell_rejected_and_valid_exit_approved_in_all_sizing_modes(
+    mode: str,
+    oversell_kwargs: dict[str, int | None],
+    exit_kwargs: dict[str, int | None],
+    quote: object,
+) -> None:
+    oversell_layer = DeterministicRiskLayer()
+    oversell = oversell_layer.evaluate(
+        _exit_signal(signal_id=f"oversell-{mode}", **oversell_kwargs),
+        _long_state(),
+        quote,
+        now_ts_us=NOW_US,
+    )
+    assert oversell.status is RiskStatus.REJECTED
+    assert oversell.approved is False
+
+    exit_layer = DeterministicRiskLayer()
+    approved = exit_layer.evaluate(
+        _exit_signal(signal_id=f"exit-{mode}", **exit_kwargs),
+        _long_state(),
+        quote,
+        now_ts_us=NOW_US,
+    )
+    assert approved.status is RiskStatus.APPROVED
+    full = DeterministicRiskLayer().evaluate(
+        _exit_signal(
+            signal_id=f"full-{mode}",
+            target_notional_micros=HELD_NOTIONAL,
+        ),
+        _long_state(),
+        quote,
+        now_ts_us=NOW_US,
+    )
+    assert full.status is RiskStatus.APPROVED
 
 
 def test_oversell_is_not_treated_as_stale_exit() -> None:

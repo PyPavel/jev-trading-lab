@@ -19,7 +19,7 @@ def test_positive_int_max_quote_age_is_accepted(raw: str, expected: int) -> None
 
 @pytest.mark.parametrize(
     "raw",
-    ("", "abc", "-1", "0", "60.0", "60.5", " 60", "+60", "00"),
+    ("", "abc", "-1", "0", "60.0", "60.5", " 60", "+60", "00", "٦٠", "²"),
 )
 def test_invalid_max_quote_age_raises_without_echoing_value(raw: str) -> None:
     with pytest.raises(ValueError, match="JEV_MAX_QUOTE_AGE_S") as caught:

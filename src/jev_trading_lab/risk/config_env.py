@@ -22,7 +22,7 @@ def read_max_quote_age_s(environ: dict[str, str] | None = None) -> int:
     raw = source[MAX_QUOTE_AGE_ENV]
     if type(raw) is not str or raw == "" or raw != raw.strip():
         raise ValueError(f"{MAX_QUOTE_AGE_ENV} is invalid")
-    if raw[0] == "+" or raw[0] == "-" or not raw.isdigit():
+    if raw[0] == "+" or raw[0] == "-" or not raw.isascii() or not raw.isdigit():
         raise ValueError(f"{MAX_QUOTE_AGE_ENV} is invalid")
     if len(raw) > 1 and raw[0] == "0":
         raise ValueError(f"{MAX_QUOTE_AGE_ENV} is invalid")

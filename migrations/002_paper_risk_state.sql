@@ -32,8 +32,8 @@ CREATE TABLE risk_approved_order (
     order_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     client_order_id text NOT NULL CHECK (client_order_id <> ''),
-    approved_quantity_micros bigint NOT NULL CHECK (approved_quantity_micros >= 0),
-    approved_notional_micros bigint NOT NULL CHECK (approved_notional_micros >= 0),
+    approved_quantity_micros bigint NOT NULL CHECK (approved_quantity_micros > 0),
+    approved_notional_micros bigint NOT NULL CHECK (approved_notional_micros > 0),
     asof_ts_us bigint NOT NULL CHECK (asof_ts_us > 0),
     CONSTRAINT risk_approved_order_client_order_id_unique UNIQUE (client_order_id)
 );

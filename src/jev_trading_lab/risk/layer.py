@@ -51,6 +51,7 @@ from jev_trading_lab.risk.contracts import (
     derive_client_order_id,
 )
 from jev_trading_lab.risk.state_store import (
+    DuplicateClientOrderIdError,
     InMemoryRiskStateStore,
     RiskStateStore,
     RiskStateStoreError,
@@ -419,13 +420,19 @@ class DeterministicRiskLayer:
         current_pos = state.position_notional_micros(signal.symbol)
         held_qty = state.position_quantity_micros(signal.symbol)
         sell_reduces_long = current_pos > 0 and signal.side is SignalSide.SELL
-        oversell_qty = (
-            sell_reduces_long
-            and signal.quantity_micros is not None
-            and held_qty > 0
-            and signal.quantity_micros > held_qty
-        )
-        stale_exit_candidate = sell_reduces_long and not oversell_qty
+        oversell = False
+        if sell_reduces_long:
+            if signal.quantity_micros is not None:
+                oversell = held_qty <= 0 or signal.quantity_micros > held_qty
+            elif signal.target_notional_micros is not None:
+                oversell = signal.target_notional_micros > current_pos
+            elif signal.target_weight_bps is not None:
+                oversell = (
+                    state.equity_micros <= 0
+                    or state.equity_micros * signal.target_weight_bps
+                    > current_pos * BPS_SCALE
+                )
+        stale_exit_candidate = sell_reduces_long and not oversell
 
         # Quote validation and order-time freshness gate (C4).
         quote_price_usable = False
@@ -458,6 +465,12 @@ class DeterministicRiskLayer:
             reasons.extend(freshness_reasons)
         elif held_qty <= 0:
             reasons.append(RiskRejectionReason.MISSING_QUOTE)
+        if (
+            oversell
+            and not self._config.allow_shorting
+            and RiskRejectionReason.SHORT_SELLING_NOT_ALLOWED not in reasons
+        ):
+            reasons.append(RiskRejectionReason.SHORT_SELLING_NOT_ALLOWED)
 
         # Exact integer sizing & post-trade exposure math.
         order_notional_micros: int | None = None
@@ -533,6 +546,7 @@ class DeterministicRiskLayer:
                 not self._config.allow_shorting
                 and post_pos_scaled < 0
                 and not is_risk_reducing
+                and RiskRejectionReason.SHORT_SELLING_NOT_ALLOWED not in reasons
             ):
                 reasons.append(RiskRejectionReason.SHORT_SELLING_NOT_ALLOWED)
 
@@ -573,6 +587,7 @@ class DeterministicRiskLayer:
                     not self._config.allow_shorting
                     and signal.side is SignalSide.SELL
                     and current_pos <= 0
+                    and RiskRejectionReason.SHORT_SELLING_NOT_ALLOWED not in reasons
                 ):
                     reasons.append(RiskRejectionReason.SHORT_SELLING_NOT_ALLOWED)
                 if self._halted:
@@ -595,6 +610,16 @@ class DeterministicRiskLayer:
                     client_order_id,
                     approved_quantity_micros=approved_quantity_micros,
                     approved_notional_micros=order_notional_micros,
+                    asof_ts_us=eval_ts_us,
+                )
+            except DuplicateClientOrderIdError:
+                self._approved_client_order_ids.add(client_order_id)
+                return RiskVerdict(
+                    status=RiskStatus.REJECTED,
+                    reasons=(RiskRejectionReason.DUPLICATE_SIGNAL,),
+                    client_order_id=client_order_id,
+                    approved_quantity_micros=0,
+                    approved_notional_micros=0,
                     asof_ts_us=eval_ts_us,
                 )
             except Exception:

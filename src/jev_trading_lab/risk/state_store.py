@@ -33,6 +33,10 @@ class RiskStateStoreError(RuntimeError):
     """Raised when risk state cannot be loaded or persisted."""
 
 
+class DuplicateClientOrderIdError(RiskStateStoreError):
+    """Raised when ``client_order_id`` was already persisted."""
+
+
 def _optional_int(value: object) -> int | None:
     if value is None:
         return None
@@ -110,7 +114,7 @@ class InMemoryRiskStateStore:
             raise RiskStateStoreError("risk state store is unavailable")
         order_id = _require_nonempty_str(client_order_id, name="client_order_id")
         if order_id in self._approved:
-            raise RiskStateStoreError("duplicate client_order_id")
+            raise DuplicateClientOrderIdError("duplicate client_order_id")
         self._approved[order_id] = (
             approved_quantity_micros,
             approved_notional_micros,
@@ -125,15 +129,9 @@ class PostgresRiskStateStore:
         self._dsn = _require_nonempty_str(dsn, name="dsn")
 
     def load(self) -> RiskPersistentState:
-        rows = self._query(
-            """
-            SELECT action, reason, ts_us, equity_micros, peak_equity_micros
-            FROM public.risk_halt_event
-            ORDER BY event_id
-            """
-        )
+        halt_rows, approved_rows = self._load_rows()
         history: list[StoredHaltEvent] = []
-        for row in rows:
+        for row in halt_rows:
             action = row[0]
             if action not in {"HALT_TRIGGERED", "HALT_RESET"}:
                 raise RiskStateStoreError("risk halt event action is invalid")
@@ -146,9 +144,6 @@ class PostgresRiskStateStore:
                     peak_equity_micros=_optional_int(row[4]),
                 )
             )
-        approved_rows = self._query(
-            "SELECT client_order_id FROM public.risk_approved_order ORDER BY order_id"
-        )
         approved = frozenset(str(row[0]) for row in approved_rows)
         halted = bool(history) and history[-1].action == "HALT_TRIGGERED"
         return RiskPersistentState(
@@ -205,13 +200,29 @@ class PostgresRiskStateStore:
             raise RiskStateStoreError("risk state store connection failed") from error
         return connection
 
-    def _query(self, sql: str) -> list[tuple[object, ...]]:
+    def _load_rows(
+        self,
+    ) -> tuple[list[tuple[object, ...]], list[tuple[object, ...]]]:
         connection = self._connect()
         try:
             with connection.cursor() as cursor:  # type: ignore[attr-defined]
                 cursor.execute("SET ROLE trader_app")
-                cursor.execute(sql)
-                rows = cursor.fetchall()
+                cursor.execute(
+                    """
+                    SELECT action, reason, ts_us, equity_micros, peak_equity_micros
+                    FROM public.risk_halt_event
+                    ORDER BY event_id
+                    """
+                )
+                halt_rows = [tuple(row) for row in cursor.fetchall()]
+                cursor.execute(
+                    """
+                    SELECT client_order_id
+                    FROM public.risk_approved_order
+                    ORDER BY order_id
+                    """
+                )
+                approved_rows = [tuple(row) for row in cursor.fetchall()]
             connection.commit()  # type: ignore[attr-defined]
         except RiskStateStoreError:
             connection.rollback()  # type: ignore[attr-defined]
@@ -221,7 +232,7 @@ class PostgresRiskStateStore:
             raise RiskStateStoreError("risk state store read failed") from error
         finally:
             connection.close()  # type: ignore[attr-defined]
-        return [tuple(row) for row in rows]
+        return halt_rows, approved_rows
 
     def _execute(self, sql: str, params: tuple[object, ...]) -> None:
         connection = self._connect()
@@ -232,6 +243,11 @@ class PostgresRiskStateStore:
             connection.commit()  # type: ignore[attr-defined]
         except Exception as error:
             connection.rollback()  # type: ignore[attr-defined]
+            pgcode = getattr(error, "pgcode", None)
+            if pgcode == "23505":
+                raise DuplicateClientOrderIdError(
+                    "duplicate client_order_id"
+                ) from error
             raise RiskStateStoreError("risk state store write failed") from error
         finally:
             connection.close()  # type: ignore[attr-defined]
