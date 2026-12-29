@@ -33,6 +33,7 @@ from jev_trading_lab.kalshi.client import (
 
 _EVENT_MARKET_BUDGET: Final = 2_000
 _SERIES_MARKET_BUDGET: Final = 20_000
+_MAX_PAGE_CAP: Final = 200
 _VENUE: Final = "kalshi"
 
 
@@ -358,7 +359,7 @@ def collect_markets(
     write_time: datetime,
     exporter: MetricsExporter | None = None,
     status: str = "open",
-    limit: int = 100,
+    limit: int = 1000,
     series_ticker: str | None = None,
     event_ticker: str | None = None,
     mve_filter: str = "exclude",
@@ -429,7 +430,7 @@ def _page_cap(
         if event_ticker and not series_ticker
         else _SERIES_MARKET_BUDGET
     )
-    return max(1, (budget + limit - 1) // limit)
+    return min(_MAX_PAGE_CAP, max(1, (budget + limit - 1) // limit))
 
 
 def _record_error(exporter: MetricsExporter | None, reason: str) -> None:

@@ -17,6 +17,7 @@ from jev_trading_lab.kalshi.client import (
 )
 from jev_trading_lab.kalshi.collector import (
     SnapshotStore,
+    _page_cap,
     collect_markets,
     read_snapshots,
 )
@@ -71,6 +72,7 @@ def test_collect_paginates_and_appends(
         write_time=WRITE_TIME,
         exporter=exporter,
         series_ticker="KXPAGE",
+        limit=100,
     )
     assert [row.ticker for row in snapshots] == ["KXPAGE-A", "KXPAGE-B"]
     stored = read_snapshots(store_path)
@@ -200,6 +202,24 @@ def test_collect_rejects_invalid_status_and_limit(
             limit=1001,
         )
     assert transport.requests == []
+
+
+def test_collect_markets_defaults_to_limit_1000(
+    tmp_path: Path, demo_key_files: tuple[Path, Path]
+) -> None:
+    transport = ScriptedTransport([(FIXTURES / "markets_empty.json").read_bytes()])
+    collect_markets(
+        _client(demo_key_files, transport),
+        store_path=tmp_path / "kalshi.jsonl",
+        write_time=WRITE_TIME,
+        series_ticker="KXTEST",
+    )
+    assert "limit=1000" in transport.requests[0].url
+
+
+def test_page_cap_has_absolute_maximum() -> None:
+    assert _page_cap(series_ticker="KXTEST", event_ticker=None, limit=1) <= 200
+    assert _page_cap(series_ticker=None, event_ticker="KXTEST-1", limit=1) <= 200
 
 
 def test_page_cap_writes_no_partial_snapshot(
