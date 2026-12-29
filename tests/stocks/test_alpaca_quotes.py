@@ -6,6 +6,7 @@ import ast
 import json
 import socket
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -71,6 +72,13 @@ def _json_response(status: int, payload: object) -> HttpResponse:
 
 def _load(name: str) -> object:
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def _load_decimal(name: str) -> object:
+    return json.loads(
+        (FIXTURES / name).read_text(encoding="utf-8"),
+        parse_float=Decimal,
+    )
 
 
 def _ok_pair() -> list[HttpResponse]:
@@ -571,18 +579,19 @@ def test_future_quote_timestamp_beyond_two_seconds_is_fail_closed_for_buy() -> N
         [_json_response(200, quote_payload), _json_response(200, trade_payload)]
     )
     from jev_trading_lab.risk.contracts import RiskRejectionReason, RiskStatus
-    from jev_trading_lab.stocks.alpaca_quotes import quote_to_snapshot
 
-    quote = _provider(transport).get_quote("AAPL", now=CLOCK)
-    snapshot = quote_to_snapshot("AAPL", quote)
+    with pytest.raises(QuoteRejected) as caught:
+        _provider(transport).get_quote("AAPL", clock=lambda: CLOCK)
+    assert "future" in caught.value.reasons
+
     verdict = DeterministicRiskLayer().evaluate(
         _buy_signal(),
         _state(),
-        snapshot,
+        None,
         now_ts_us=datetime_to_utc_us(CLOCK),
     )
     assert verdict.status is RiskStatus.REJECTED
-    assert verdict.reasons == (RiskRejectionReason.FUTURE_QUOTE,)
+    assert verdict.reasons == (RiskRejectionReason.MISSING_QUOTE,)
 
 
 def test_quote_symbol_mismatch_is_protocol_error() -> None:
@@ -705,6 +714,170 @@ def test_fetch_paper_snapshot_fails_closed_when_snapshot_conversion_errors(
 
     monkeypatch.setattr(alpaca_quotes, "quote_to_snapshot", boom)
     assert alpaca_quotes.fetch_paper_snapshot("AAPL", environ={}) is None
+
+
+def _clock() -> datetime:
+    return CLOCK
+
+
+def _future_pair(*, future_book: bool, future_trade: bool, skew_us: int):
+    quote_payload = _load("alpaca-aapl-quote-normal.json")
+    trade_payload = _load("alpaca-aapl-trade-normal.json")
+    assert isinstance(quote_payload, dict) and isinstance(trade_payload, dict)
+    future_ts = CLOCK + timedelta(microseconds=skew_us)
+    quote_payload["quote"]["t"] = _stamp(future_ts if future_book else CLOCK)
+    trade_payload["trade"]["t"] = _stamp(future_ts if future_trade else CLOCK)
+    return quote_payload, trade_payload
+
+
+@pytest.mark.parametrize("entry", ("parse", "get_quote", "fetch_paper_quote"))
+@pytest.mark.parametrize(
+    ("future_book", "future_trade"),
+    ((True, False), (False, True)),
+)
+def test_future_timestamp_is_rejected_before_min_on_every_entry_point(
+    entry: str, future_book: bool, future_trade: bool
+) -> None:
+    quote_payload, trade_payload = _future_pair(
+        future_book=future_book,
+        future_trade=future_trade,
+        skew_us=MAX_FUTURE_SKEW_US + 1,
+    )
+    from jev_trading_lab.stocks import alpaca_quotes
+
+    if entry == "parse":
+        quote_payload = json.loads(json.dumps(quote_payload), parse_float=Decimal)
+        trade_payload = json.loads(json.dumps(trade_payload), parse_float=Decimal)
+        with pytest.raises(QuoteRejected) as caught:
+            alpaca_quotes.parse_latest_quote_and_trade(
+                "AAPL", quote_payload, trade_payload, clock=_clock
+            )
+        assert "future" in caught.value.reasons
+        return
+
+    transport = ScriptedTransport(
+        [_json_response(200, quote_payload), _json_response(200, trade_payload)]
+    )
+    with pytest.raises(QuoteRejected) as caught:
+        if entry == "get_quote":
+            _provider(transport).get_quote("AAPL", clock=_clock)
+        else:
+            alpaca_quotes.fetch_paper_quote(
+                "AAPL",
+                environ={},
+                transport=transport,
+                credentials=TEST_CREDENTIALS,
+                clock=_clock,
+            )
+    assert "future" in caught.value.reasons
+
+
+@pytest.mark.parametrize("entry", ("parse", "get_quote", "fetch_paper_quote"))
+@pytest.mark.parametrize(
+    ("future_book", "future_trade"),
+    ((True, False), (False, True)),
+)
+def test_future_skew_boundary_is_exactly_two_seconds(
+    entry: str, future_book: bool, future_trade: bool
+) -> None:
+    from jev_trading_lab.stocks import alpaca_quotes
+
+    accepted_quote, accepted_trade = _future_pair(
+        future_book=future_book,
+        future_trade=future_trade,
+        skew_us=MAX_FUTURE_SKEW_US,
+    )
+    rejected_quote, rejected_trade = _future_pair(
+        future_book=future_book,
+        future_trade=future_trade,
+        skew_us=MAX_FUTURE_SKEW_US + 1,
+    )
+
+    def _run(quote_payload: object, trade_payload: object) -> Quote:
+        if entry == "parse":
+            return alpaca_quotes.parse_latest_quote_and_trade(
+                "AAPL",
+                json.loads(json.dumps(quote_payload), parse_float=Decimal),
+                json.loads(json.dumps(trade_payload), parse_float=Decimal),
+                clock=_clock,
+            )
+        transport = ScriptedTransport(
+            [_json_response(200, quote_payload), _json_response(200, trade_payload)]
+        )
+        if entry == "get_quote":
+            return _provider(transport).get_quote("AAPL", clock=_clock)
+        return alpaca_quotes.fetch_paper_quote(
+            "AAPL",
+            environ={},
+            transport=transport,
+            credentials=TEST_CREDENTIALS,
+            clock=_clock,
+        )
+
+    accepted = _run(accepted_quote, accepted_trade)
+    assert accepted.symbol == "AAPL"
+    with pytest.raises(QuoteRejected) as caught:
+        _run(rejected_quote, rejected_trade)
+    assert "future" in caught.value.reasons
+
+
+def test_naive_clock_is_rejected() -> None:
+    from jev_trading_lab.stocks.alpaca_quotes import parse_latest_quote_and_trade
+
+    quote_payload = json.loads(
+        json.dumps(_load("alpaca-aapl-quote-normal.json")), parse_float=Decimal
+    )
+    trade_payload = json.loads(
+        json.dumps(_load("alpaca-aapl-trade-normal.json")), parse_float=Decimal
+    )
+    with pytest.raises((ValueError, QuoteRejected)):
+        parse_latest_quote_and_trade(
+            "AAPL",
+            quote_payload,
+            trade_payload,
+            clock=lambda: datetime(2026, 12, 8, 16, 52, 40),
+        )
+
+
+def test_fetch_paper_snapshot_propagates_runtime_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jev_trading_lab.stocks import alpaca_quotes
+
+    def boom(*_a: object, **_k: object) -> Quote:
+        raise RuntimeError("quote provider crashed")
+
+    monkeypatch.setattr(alpaca_quotes, "fetch_paper_quote", boom)
+    with pytest.raises(RuntimeError, match="crashed"):
+        alpaca_quotes.fetch_paper_snapshot("AAPL", environ={})
+
+
+def test_fetch_paper_snapshot_propagates_missing_credentials() -> None:
+    from jev_trading_lab.stocks.alpaca_quotes import fetch_paper_snapshot
+
+    with pytest.raises(BrokerConfigError, match="FILE"):
+        fetch_paper_snapshot("AAPL", environ={})
+
+
+def test_json_prices_are_decimal_before_micros_conversion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jev_trading_lab.stocks import alpaca_quotes
+
+    seen: list[object] = []
+    original = alpaca_quotes._price_to_micros
+
+    def spy(symbol: str, value: object) -> int:
+        seen.append(value)
+        assert type(value) is not float
+        return original(symbol, value)
+
+    monkeypatch.setattr(alpaca_quotes, "_price_to_micros", spy)
+    transport = ScriptedTransport(_ok_pair())
+    quote = _provider(transport).get_quote("AAPL", clock=_clock)
+    assert quote.price == 173_060_000
+    assert seen
+    assert all(type(value) is Decimal for value in seen)
 
 
 def test_stocks_alpaca_quotes_does_not_import_llm_or_kalshi() -> None:

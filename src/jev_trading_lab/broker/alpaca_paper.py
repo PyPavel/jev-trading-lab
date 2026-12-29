@@ -243,15 +243,26 @@ def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]
     return result
 
 
-def load_broker_json(raw: bytes) -> object:
+def load_broker_json(
+    raw: bytes,
+    *,
+    parse_float: Callable[[str], object] | None = None,
+) -> object:
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as error:
         raise BrokerProtocolError("broker response is not UTF-8") from error
     try:
+        if parse_float is None:
+            return json.loads(
+                text,
+                parse_constant=_reject_json_constant,
+                object_pairs_hook=_reject_duplicate_keys,
+            )
         return json.loads(
             text,
             parse_constant=_reject_json_constant,
+            parse_float=parse_float,
             object_pairs_hook=_reject_duplicate_keys,
         )
     except BrokerProtocolError:
