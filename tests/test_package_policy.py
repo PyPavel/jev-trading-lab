@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import configparser
 import hashlib
 import importlib
@@ -12,27 +13,215 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import tomllib
 import zipfile
+import zlib
+from email.parser import Parser
 from pathlib import Path
 from typing import Any
 
 import pytest
+from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
+from packaging.utils import canonicalize_name
 from typer.testing import CliRunner
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 _REQUIRE_BUILT_ARTIFACTS = os.environ.get("JEV_REQUIRE_BUILT_ARTIFACTS") == "1"
+_BUILT_ARTIFACTS: tuple[Path, Path] | None = None
+
+
+def _dist_pair(directory: Path) -> tuple[Path, Path] | None:
+    wheels = tuple(directory.glob("*.whl"))
+    sdists = tuple(directory.glob("*.tar.gz"))
+    if len(wheels) == 1 and len(sdists) == 1:
+        return wheels[0], sdists[0]
+    return None
+
+
+def _project_name_version() -> tuple[str, str]:
+    project = _project_data()["project"]
+    name = str(project["name"]).replace("-", "_")
+    version = str(project["version"])
+    return name, version
+
+
+def _current_package_members() -> dict[str, bytes]:
+    members: dict[str, bytes] = {}
+    package_root = SRC / "jev_trading_lab"
+    for path in sorted(package_root.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix in {".pyc", ".pyo"} or "__pycache__" in path.parts:
+            continue
+        members[path.relative_to(SRC).as_posix()] = path.read_bytes()
+    return members
+
+
+def _wheel_package_members(wheel: Path) -> dict[str, bytes]:
+    members: dict[str, bytes] = {}
+    with zipfile.ZipFile(wheel) as archive:
+        for name in archive.namelist():
+            if name.endswith("/"):
+                continue
+            if any(part.endswith(".dist-info") for part in Path(name).parts):
+                continue
+            members[name] = archive.read(name)
+    return members
+
+
+def _sdist_package_members(sdist: Path) -> dict[str, bytes]:
+    members: dict[str, bytes] = {}
+    with tarfile.open(sdist) as archive:
+        for member in archive.getmembers():
+            extracted = archive.extractfile(member)
+            if extracted is None:
+                continue
+            parts = Path(member.name).parts
+            if "src" not in parts:
+                continue
+            relative = Path(*parts[parts.index("src") + 1 :]).as_posix()
+            if relative:
+                members[relative] = extracted.read()
+    return members
+
+
+def _canonical_requirement(requirement: str) -> tuple[str, frozenset[str], str | None]:
+    parsed = Requirement(requirement)
+    extras = ",".join(sorted(parsed.extras)) if parsed.extras else None
+    specs = frozenset(str(specifier) for specifier in parsed.specifier)
+    return canonicalize_name(parsed.name), specs, extras
+
+
+def _metadata_headers(text: str) -> dict[str, list[str]]:
+    message = Parser().parsestr(text)
+    headers: dict[str, list[str]] = {}
+    for key, value in message.items():
+        headers.setdefault(key, []).append(value)
+    return headers
+
+
+def _wheel_dist_info_text(wheel: Path, suffix: str) -> str:
+    with zipfile.ZipFile(wheel) as archive:
+        matches = [
+            name
+            for name in archive.namelist()
+            if name.endswith(suffix)
+            and any(part.endswith(".dist-info") for part in Path(name).parts)
+        ]
+        if len(matches) != 1:
+            raise KeyError(f"wheel must contain one {suffix}: {matches}")
+        return archive.read(matches[0]).decode("utf-8")
+
+
+def _wheel_metadata_matches_pyproject(wheel: Path) -> bool:
+    project = _project_data()["project"]
+    headers = _metadata_headers(_wheel_dist_info_text(wheel, "/METADATA"))
+    names = headers.get("Name", [])
+    versions = headers.get("Version", [])
+    requires_python = headers.get("Requires-Python", [])
+    if len(names) != 1 or canonicalize_name(names[0]) != canonicalize_name(
+        str(project["name"])
+    ):
+        return False
+    if versions != [str(project["version"])]:
+        return False
+    expected_python = project.get("requires-python")
+    if not isinstance(expected_python, str) or len(requires_python) != 1:
+        return False
+    if SpecifierSet(requires_python[0]) != SpecifierSet(expected_python):
+        return False
+    expected_deps = {
+        _canonical_requirement(requirement)
+        for requirement in project.get("dependencies", [])
+        if isinstance(requirement, str)
+    }
+    actual_deps = {
+        _canonical_requirement(requirement)
+        for requirement in headers.get("Requires-Dist", [])
+    }
+    if actual_deps != expected_deps:
+        return False
+
+    parser = configparser.ConfigParser()
+    parser.read_string(_wheel_dist_info_text(wheel, "/entry_points.txt"))
+    scripts = (
+        dict(parser["console_scripts"]) if parser.has_section("console_scripts") else {}
+    )
+    expected_scripts = project.get("scripts", {})
+    return scripts == expected_scripts
+
+
+def _artifacts_match_current_source(wheel: Path, sdist: Path) -> bool:
+    try:
+        name, version = _project_name_version()
+        expected = _current_package_members()
+        wheel_members = _wheel_package_members(wheel)
+        sdist_members = _sdist_package_members(sdist)
+        metadata_matches = _wheel_metadata_matches_pyproject(wheel)
+    except (
+        OSError,
+        EOFError,
+        zlib.error,
+        tarfile.TarError,
+        tarfile.ReadError,
+        zipfile.BadZipFile,
+        KeyError,
+        UnicodeError,
+        ValueError,
+        tomllib.TOMLDecodeError,
+        configparser.Error,
+    ):
+        return False
+    if not wheel.name.startswith(f"{name}-{version}-"):
+        return False
+    if sdist.name != f"{name}-{version}.tar.gz":
+        return False
+    return wheel_members == expected and sdist_members == expected and metadata_matches
+
+
+def _rebuild_artifacts() -> tuple[Path, Path]:
+    output = Path(tempfile.mkdtemp(prefix="jev-policy-artifacts-"))
+    atexit.register(shutil.rmtree, output, True)
+    result = subprocess.run(
+        ["uv", "build", "--no-build-isolation", "--out-dir", str(output)],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        detail = (
+            result.stderr.strip() or result.stdout.strip() or str(result.returncode)
+        )
+        pytest.fail(f"uv build failed: {detail}")
+    pair = _dist_pair(output)
+    if pair is None or not _artifacts_match_current_source(*pair):
+        pytest.fail("rebuilt wheel and sdist do not match the current source/version")
+    return pair
 
 
 def _built_artifacts() -> tuple[Path, Path]:
-    wheels = tuple((ROOT / "dist").glob("*.whl"))
-    sdists = tuple((ROOT / "dist").glob("*.tar.gz"))
-    if len(wheels) != 1 or len(sdists) != 1:
-        if _REQUIRE_BUILT_ARTIFACTS:
+    global _BUILT_ARTIFACTS
+    if _BUILT_ARTIFACTS is not None:
+        return _BUILT_ARTIFACTS
+    found = _dist_pair(ROOT / "dist")
+    if _REQUIRE_BUILT_ARTIFACTS:
+        if found is None:
             pytest.fail("exactly one wheel and one sdist are required after build")
-        pytest.skip("build artifacts are inspected after the build gate")
-    return wheels[0], sdists[0]
+        if not _artifacts_match_current_source(*found):
+            pytest.fail(
+                "built wheel or sdist is stale or does not match current source"
+            )
+        _BUILT_ARTIFACTS = found
+        return found
+    if found is not None and _artifacts_match_current_source(*found):
+        _BUILT_ARTIFACTS = found
+        return found
+    _BUILT_ARTIFACTS = _rebuild_artifacts()
+    return _BUILT_ARTIFACTS
 
 
 def test_test_process_disables_bytecode_writes() -> None:
@@ -42,17 +231,6 @@ def test_test_process_disables_bytecode_writes() -> None:
 def test_blob_module_is_packaged_in_wheel_and_sdist() -> None:
     artifact = "jev_trading_lab/persistence/blobs.py"
     wheel, sdist = _built_artifacts()
-    newest_source = max(
-        (ROOT / relative).stat().st_mtime_ns
-        for relative in (
-            "pyproject.toml",
-            "src/jev_trading_lab/persistence/blobs.py",
-        )
-    )
-    if min(wheel.stat().st_mtime_ns, sdist.stat().st_mtime_ns) < newest_source:
-        if _REQUIRE_BUILT_ARTIFACTS:
-            pytest.fail("built wheel or sdist is stale")
-        pytest.skip("stale build artifacts are replaced by the build gate")
     with zipfile.ZipFile(wheel) as archive:
         assert artifact in archive.namelist()
     with tarfile.open(sdist) as archive:
@@ -62,17 +240,6 @@ def test_blob_module_is_packaged_in_wheel_and_sdist() -> None:
 def test_calendar_schedule_artifact_is_packaged_in_wheel_and_sdist() -> None:
     artifact = "jev_trading_lab/artifacts/xnys-schedule-2020-2036.json"
     wheel, sdist = _built_artifacts()
-    newest_source = max(
-        (ROOT / relative).stat().st_mtime_ns
-        for relative in (
-            "pyproject.toml",
-            "src/jev_trading_lab/artifacts/xnys-schedule-2020-2036.json",
-        )
-    )
-    if min(wheel.stat().st_mtime_ns, sdist.stat().st_mtime_ns) < newest_source:
-        if _REQUIRE_BUILT_ARTIFACTS:
-            pytest.fail("built wheel or sdist is stale")
-        pytest.skip("stale build artifacts are replaced by the build gate")
     with zipfile.ZipFile(wheel) as archive:
         assert artifact in archive.namelist()
     with tarfile.open(sdist) as archive:
@@ -89,17 +256,6 @@ def test_calendar_schedule_artifact_is_packaged_in_wheel_and_sdist() -> None:
 )
 def test_migration_sql_is_packaged_in_wheel_and_sdist(migration: str) -> None:
     wheel, sdist = _built_artifacts()
-    newest_source = max(
-        (ROOT / relative).stat().st_mtime_ns
-        for relative in (
-            "pyproject.toml",
-            f"src/{migration}",
-        )
-    )
-    if min(wheel.stat().st_mtime_ns, sdist.stat().st_mtime_ns) < newest_source:
-        if _REQUIRE_BUILT_ARTIFACTS:
-            pytest.fail("built wheel or sdist is stale")
-        pytest.skip("stale build artifacts are replaced by the build gate")
     with zipfile.ZipFile(wheel) as archive:
         assert migration in archive.namelist()
     with tarfile.open(sdist) as archive:
@@ -124,7 +280,9 @@ def test_cli_root_describes_paper_research() -> None:
     assert "paper research" in result.output.casefold()
 
 
-def _project_data(root: Path = ROOT) -> dict[str, Any]:
+def _project_data(root: Path | None = None) -> dict[str, Any]:
+    if root is None:
+        root = ROOT
     project_file = root / "pyproject.toml"
     assert project_file.is_file(), "pyproject.toml must define the package policy"
     try:
@@ -167,6 +325,9 @@ _APPROVED_CONFIG_HASHES = {
     )
 }
 _APPROVED_OPERATIONAL_HASHES = {
+    "scripts/check_prometheus_rule_severity.py": (
+        "1f7d186afbd15f7c40ba39591d5b66ee74088118ce45bf3a77f12b213e88d31c"
+    ),
     "scripts/gitleaks_gate.sh": (
         "76582dfe657b5c1631b12346cb345ae0c3cc7a327e54c287117dd0b58fd68674"
     ),
@@ -467,10 +628,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "73eac20f763dffe52b70e02b3c1a29e50c65a1a05c4203845da88cf79b952c0a"
+    "a2d4f11c86f64e8a77a64d20a0752acdf4470aeb40da375fba93f54643748c7d"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "7b1b7ddab1bdeaa44c0df24c059077157b1b938cd6a10e620f57698b87402552"
+    "ebc432e94706a3c17daecd03ebd7f4ce1219a01ffd91cc9658b7771605c5c2cc"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "cryptography>=43,<51",
@@ -937,7 +1098,12 @@ def _initialize_approved_source_fixture(tmp_path: Path) -> Path:
     workflow.write_bytes((ROOT / ".github/workflows/ci.yml").read_bytes())
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    for name in ("policy_preflight.py", "wheel_migration_smoke.py", "gitleaks_gate.sh"):
+    for name in (
+        "policy_preflight.py",
+        "wheel_migration_smoke.py",
+        "gitleaks_gate.sh",
+        "check_prometheus_rule_severity.py",
+    ):
         (scripts / name).write_bytes((ROOT / "scripts" / name).read_bytes())
     config = tmp_path / "config/phase1.example.json"
     config.parent.mkdir()
@@ -1655,8 +1821,12 @@ def test_ci_builds_before_required_artifact_policy_and_wheel_smoke() -> None:
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     build = "run: uv build --no-build-isolation"
     artifact_policy = (
-        "run: JEV_REQUIRE_BUILT_ARTIFACTS=1 "
-        "uv run pytest tests/test_package_policy.py -q"
+        "run: >\n"
+        "          JEV_REQUIRE_BUILT_ARTIFACTS=1 uv run pytest\n"
+        "          tests/test_package_policy.py\n"
+        "          tests/persistence/test_architectural_redesign.py::"
+        "test_built_wheel_contains_helper_and_migrations\n"
+        "          -q"
     )
     smoke = "run: uv run python -B scripts/wheel_migration_smoke.py"
     assert artifact_policy in workflow
@@ -1887,3 +2057,179 @@ def test_python_subprocess_path_cannot_create_source_bytecode(tmp_path: Path) ->
 
     assert result.returncode == 0, result.stderr
     assert tuple(SRC.rglob("__pycache__")) == ()
+
+
+_PACKAGING_TEST_SELECTOR = (
+    "blob_module_is_packaged_in_wheel_and_sdist or "
+    "calendar_schedule_artifact_is_packaged_in_wheel_and_sdist or "
+    "migration_sql_is_packaged_in_wheel_and_sdist"
+)
+
+
+def _run_packaging_artifact_tests(
+    *, extra_env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    env.pop("JEV_REQUIRE_BUILT_ARTIFACTS", None)
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "pytest",
+            str(ROOT / "tests/test_package_policy.py"),
+            "-q",
+            "-k",
+            _PACKAGING_TEST_SELECTOR,
+        ],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _dist_fingerprint(directory: Path) -> tuple[tuple[str, str], ...] | None:
+    if not directory.exists():
+        return None
+    return tuple(
+        (path.name, hashlib.sha256(path.read_bytes()).hexdigest())
+        for path in sorted(directory.iterdir())
+        if path.is_file()
+    )
+
+
+def _copy_packaging_project(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for relative in ("pyproject.toml", "README.md", "THIRD_PARTY_NOTICES.md"):
+        (repo / relative).write_bytes((ROOT / relative).read_bytes())
+    shutil.copytree(ROOT / "src", repo / "src")
+    tests = repo / "tests"
+    tests.mkdir()
+    source = (ROOT / "tests/test_package_policy.py").read_text(encoding="utf-8")
+    source = source.replace(
+        "ROOT = Path(__file__).resolve().parents[1]",
+        f"ROOT = Path({str(repo)!r})",
+        1,
+    )
+    (tests / "test_package_policy.py").write_text(source, encoding="utf-8")
+    return repo
+
+
+def test_packaging_artifact_outcome_is_identical_with_stale_or_missing_dist(
+    tmp_path: Path,
+) -> None:
+    real_dist = ROOT / "dist"
+    before = _dist_fingerprint(real_dist)
+    repo = _copy_packaging_project(tmp_path)
+    dist = repo / "dist"
+
+    def run_copied() -> subprocess.CompletedProcess[str]:
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        env.pop("JEV_REQUIRE_BUILT_ARTIFACTS", None)
+        return subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "pytest",
+                str(repo / "tests/test_package_policy.py"),
+                "-q",
+                "-k",
+                _PACKAGING_TEST_SELECTOR,
+            ],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    missing = run_copied()
+    dist.mkdir()
+    (dist / "jev_trading_lab-0.0.0-py3-none-any.whl").write_bytes(b"stale-wheel")
+    (dist / "jev_trading_lab-0.0.0.tar.gz").write_bytes(b"stale-sdist")
+    stale = run_copied()
+
+    assert _dist_fingerprint(real_dist) == before
+    assert missing.returncode == 0, missing.stdout + missing.stderr
+    assert stale.returncode == 0, stale.stdout + stale.stderr
+    assert "skipped" not in missing.stdout.casefold()
+    assert "skipped" not in stale.stdout.casefold()
+    missing_passed = [line for line in missing.stdout.splitlines() if "passed" in line][
+        -1
+    ]
+    stale_passed = [line for line in stale.stdout.splitlines() if "passed" in line][-1]
+    assert missing_passed.split(" in ")[0] == stale_passed.split(" in ")[0]
+    assert missing_passed.startswith("5 passed")
+
+
+def test_changed_entry_point_marks_built_artifact_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "built"
+    subprocess.run(
+        ["uv", "build", "--no-build-isolation", "--out-dir", str(output)],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    pair = _dist_pair(output)
+    assert pair is not None
+    assert _artifacts_match_current_source(*pair)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text(
+        (ROOT / "pyproject.toml")
+        .read_text(encoding="utf-8")
+        .replace(
+            'jev-lab = "jev_trading_lab.cli:app"',
+            'jev-lab = "jev_trading_lab.cli:other"',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    shutil.copytree(ROOT / "src", repo / "src")
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", repo)
+    monkeypatch.setattr(sys.modules[__name__], "SRC", repo / "src")
+
+    assert not _artifacts_match_current_source(*pair)
+
+
+def test_truncated_sdist_is_treated_as_stale(tmp_path: Path) -> None:
+    output = tmp_path / "built"
+    subprocess.run(
+        ["uv", "build", "--no-build-isolation", "--out-dir", str(output)],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    pair = _dist_pair(output)
+    assert pair is not None
+    wheel, sdist = pair
+    truncated = tmp_path / sdist.name
+    payload = sdist.read_bytes()
+    truncated.write_bytes(payload[: max(64, len(payload) // 5)])
+
+    assert not _artifacts_match_current_source(wheel, truncated)
+
+
+def test_failed_uv_build_includes_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=["uv", "build"],
+            returncode=1,
+            stdout="",
+            stderr="hatchling exploded: missing README.md\n",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(pytest.fail.Exception, match="hatchling exploded"):
+        _rebuild_artifacts()

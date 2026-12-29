@@ -12,7 +12,14 @@ from typing import Any
 
 import pytest
 
-from jev_trading_lab.stocks.calendar import CALENDAR_LOCK_SHA256
+from jev_trading_lab.core.ids import canonical_hash
+from jev_trading_lab.stocks.calendar import (
+    CALENDAR_ARTIFACT_NAME,
+    CALENDAR_ARTIFACT_SHA256,
+    CALENDAR_LOCK_SHA256,
+    PROVIDER_CONTRACT_SHA256,
+    PROVIDER_CONTRACT_VERSION,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE = ROOT / "config/phase1.example.json"
@@ -1002,10 +1009,44 @@ def test_required_review_contract_fields_and_exact_design_literals() -> None:
     assert value == _example()
 
 
+def _nyse_provider_contract_payload() -> dict[str, object]:
+    artifact = ROOT / "src/jev_trading_lab/artifacts" / CALENDAR_ARTIFACT_NAME
+    artifact_hash = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    lock_hash = hashlib.sha256((ROOT / "uv.lock").read_bytes()).hexdigest()
+    assert artifact_hash == CALENDAR_ARTIFACT_SHA256
+    provider = _example()["providers"]["nyse_calendar"]
+    return {
+        "calendar_artifact_sha256": artifact_hash,
+        "calendar_lock_sha256": lock_hash,
+        "contract_version": PROVIDER_CONTRACT_VERSION,
+        "endpoint": provider["endpoint"],
+        "fallback_enabled": provider["fallback_enabled"],
+        "precedence": provider["precedence"],
+        "source_name": provider["source_name"],
+        "timestamp_semantics": provider["timestamp_semantics"],
+        "validation": provider["validation"],
+    }
+
+
 def test_calendar_lock_sha256_matches_repository_uv_lock() -> None:
     lock_hash = hashlib.sha256((ROOT / "uv.lock").read_bytes()).hexdigest()
     assert CALENDAR_LOCK_SHA256 == lock_hash
     assert _example()["calendar"]["lock_sha256"] == lock_hash
+
+    contract_hash = canonical_hash(
+        "provider-contract", _nyse_provider_contract_payload()
+    )
+    assert PROVIDER_CONTRACT_SHA256 == contract_hash
+    assert _example()["providers"]["nyse_calendar"]["contract_sha256"] == contract_hash
+
+
+def test_wrong_nyse_contract_sha256_fails_manifest_validation() -> None:
+    value = _example()
+    value["providers"]["nyse_calendar"]["contract_sha256"] = hashlib.sha256(
+        b"wrong-nyse-provider-contract"
+    ).hexdigest()
+    with pytest.raises(ValueError, match="provider contract hash"):
+        _parse_value(value)
 
 
 def test_nyse_provider_contract_version_is_exact_independent_of_hash() -> None:

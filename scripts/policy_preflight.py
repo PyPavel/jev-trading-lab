@@ -39,6 +39,9 @@ EXPECTED_CONFIG_HASHES = {
     )
 }
 EXPECTED_OPERATIONAL_HASHES = {
+    "scripts/check_prometheus_rule_severity.py": (
+        "1f7d186afbd15f7c40ba39591d5b66ee74088118ce45bf3a77f12b213e88d31c"
+    ),
     "scripts/gitleaks_gate.sh": (
         "76582dfe657b5c1631b12346cb345ae0c3cc7a327e54c287117dd0b58fd68674"
     ),
@@ -479,7 +482,11 @@ jobs:
           uv run pip-audit --strict --requirement audit-requirements.txt
           --no-deps --disable-pip --ignore-vuln CVE-2026-137940
       - run: uv build --no-build-isolation
-      - run: JEV_REQUIRE_BUILT_ARTIFACTS=1 uv run pytest tests/test_package_policy.py -q
+      - run: >
+          JEV_REQUIRE_BUILT_ARTIFACTS=1 uv run pytest
+          tests/test_package_policy.py
+          tests/persistence/test_architectural_redesign.py::test_built_wheel_contains_helper_and_migrations
+          -q
       - run: uv run python -B scripts/wheel_migration_smoke.py
       # Clean-wheel render smoke becomes mandatory when those resources exist.
   trial-registry:
@@ -525,6 +532,16 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Verify policy preflight
+        run: echo "{script_hash}  scripts/policy_preflight.py" | sha256sum -c -
+      - name: Run policy preflight before dependency tooling
+        run: python3 -I -B scripts/policy_preflight.py
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.11.7"
+      - run: uv python install 3.12
+      - run: uv lock --check
+      - run: uv sync --frozen --all-groups
       # Same digest-pinned image as the compose prometheus service, so promtool
       # and the running Prometheus are the same version. No downloads.
       - name: promtool check config
@@ -545,6 +562,12 @@ jobs:
           -v "$PWD/deploy/prometheus:/etc/prometheus:ro"
           prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
           test rules /etc/prometheus/tests/trial_registry_test.yml
+      - name: Prometheus rule severity labels
+        run: uv run python -B scripts/check_prometheus_rule_severity.py
+      - name: Severity gate must reject a planted bad-severity fixture
+        run: >
+          uv run python -B scripts/check_prometheus_rule_severity.py
+          --negative-control
 '''.encode()
 
 
