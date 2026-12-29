@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import inspect
 import re
 from pathlib import Path
@@ -63,6 +64,7 @@ def test_quote_rejection_reasons_and_metric_align_with_dictionary() -> None:
     assert metric_type == "counter"
     assert labels == ("venue", "reason")
     assert QUOTE_REJECTION_REASONS == yaml_reasons
+    assert _alpaca_quote_rejection_reasons() <= QUOTE_REJECTION_REASONS
 
     exporter = MetricsExporter()
     assert exporter.quote_rejections_total._labelnames == labels
@@ -106,3 +108,26 @@ def test_llm_calls_and_latency_metrics_align_with_dictionary() -> None:
         if not match.group(1).endswith("_created")
     }
     assert exported_families <= _NAMES
+
+
+def _alpaca_quote_rejection_reasons() -> frozenset[str]:
+    path = Path(__file__).parents[2] / "src/jev_trading_lab/stocks/alpaca_quotes.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    reasons: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = ""
+        if isinstance(node.func, ast.Name):
+            name = node.func.id
+        elif isinstance(node.func, ast.Attribute):
+            name = node.func.attr
+        if name != "_reject" or len(node.args) < 2:
+            continue
+        reason = node.args[1]
+        if isinstance(reason, ast.Constant) and isinstance(reason.value, str):
+            reasons.add(reason.value)
+        else:
+            raise AssertionError("quote rejection reason must be a string literal")
+    assert reasons, "expected QuoteRejected reasons in alpaca_quotes.py"
+    return frozenset(reasons)

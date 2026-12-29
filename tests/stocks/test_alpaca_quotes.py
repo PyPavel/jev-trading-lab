@@ -151,6 +151,19 @@ def test_naive_timestamp_is_rejected_with_dictionary_reason() -> None:
     assert "naive_timestamp" in caught.value.reasons
 
 
+def test_offset_timestamp_overflow_is_rejected_as_invalid() -> None:
+    quote = _load_decimal("alpaca-aapl-quote-normal.json")
+    trade = _load_decimal("alpaca-aapl-trade-normal.json")
+    assert isinstance(quote, dict) and isinstance(trade, dict)
+    quote["quote"]["t"] = "0001-01-01T00:00:00+05:00"
+    trade["trade"]["t"] = "0001-01-01T00:00:00+05:00"
+    from jev_trading_lab.stocks.alpaca_quotes import parse_latest_quote_and_trade
+
+    with pytest.raises(QuoteRejected) as caught:
+        parse_latest_quote_and_trade("AAPL", quote, trade, clock=_clock)
+    assert "invalid_timestamp" in caught.value.reasons
+
+
 def test_unparsable_timestamp_is_rejected_with_dictionary_reason() -> None:
     quote = _load("alpaca-aapl-quote-normal.json")
     trade = _load("alpaca-aapl-trade-normal.json")

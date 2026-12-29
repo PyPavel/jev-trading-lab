@@ -50,6 +50,8 @@ QUOTE_REJECTION_REASONS = frozenset(
         "missing_fetch_time",
         "sentinel_timestamp",
         "empty_quote",
+        "zero_quote",
+        "crossed_quote",
     }
 )
 P1_METRIC_NAMES = frozenset(

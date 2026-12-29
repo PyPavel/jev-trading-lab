@@ -42,7 +42,7 @@ runtime:   # Prometheus exporter, paper / shadow / live
   - {name: halt_state, type: gauge, phase: 1, def: "1 if HALT active else 0"}
   - {name: heartbeat_timestamp_seconds, type: gauge, phase: 1, def: "unix time of last successful loop"}
   - {name: order_rejects_total, type: counter, labels: [venue, reason], phase: 4}
-  - {name: quote_rejections_total, type: counter, labels: [venue, reason], phase: 0, def: "reasons stale|future|naive_timestamp|missing_timestamp|invalid_timestamp|outside_session|missing_regular_market_time|missing_fetch_time|sentinel_timestamp|empty_quote; outside session = only outside_session; missing_fetch_time alert if > 0"}
+  - {name: quote_rejections_total, type: counter, labels: [venue, reason], phase: 0, def: "reasons stale|future|naive_timestamp|missing_timestamp|invalid_timestamp|outside_session|missing_regular_market_time|missing_fetch_time|sentinel_timestamp|empty_quote|zero_quote|crossed_quote; outside session = only outside_session; missing_fetch_time alert if > 0"}
   - {name: quote_age_seconds, type: histogram, labels: [venue], buckets: [1,5,15,30,60,120,300], phase: 1, def: "fetched_at - quote ts, per symbol, all quotes incl. accepted; source JSONL quote_age_ms/1000"}
   - {name: collector_errors_total, type: counter, labels: [venue, reason], phase: 1, def: "Kalshi collector failures (timeout, http_4xx, http_5xx, rate_limited, parse)"}
   - {name: collector_last_success_timestamp_seconds, type: gauge, labels: [venue], phase: 1}

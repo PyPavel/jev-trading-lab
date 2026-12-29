@@ -128,11 +128,18 @@ def _parse_utc_timestamp(symbol: str, value: object) -> datetime:
     text = value[:-1] + "+00:00" if value.endswith("Z") else value
     try:
         parsed = datetime.fromisoformat(text)
-    except ValueError:
+    except (ValueError, OverflowError, OSError):
         _reject(symbol, "invalid_timestamp")
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
+    try:
+        offset = parsed.utcoffset()
+    except (OverflowError, OSError, ValueError):
+        _reject(symbol, "invalid_timestamp")
+    if parsed.tzinfo is None or offset is None:
         _reject(symbol, "naive_timestamp")
-    aware = parsed.astimezone(UTC)
+    try:
+        aware = parsed.astimezone(UTC)
+    except (OverflowError, OSError, ValueError):
+        _reject(symbol, "invalid_timestamp")
     if aware.utcoffset() != timedelta(0):
         _reject(symbol, "invalid_timestamp")
     if aware == _SENTINEL_TIMESTAMP:
