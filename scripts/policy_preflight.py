@@ -20,6 +20,7 @@ EXPECTED_SOURCE_DIRS = frozenset(
         "src",
         "src/jev_trading_lab",
         "src/jev_trading_lab/artifacts",
+        "src/jev_trading_lab/broker",
         "src/jev_trading_lab/core",
         "src/jev_trading_lab/eval",
         "src/jev_trading_lab/kalshi",
@@ -54,6 +55,18 @@ EXPECTED_SOURCE_HASHES = {
     ),
     "src/jev_trading_lab/cli.py": (
         "1c859064309de7a3786120013c7074d3e19f0b0ea08baa032d95b93da08ccaaf"
+    ),
+    "src/jev_trading_lab/broker/__init__.py": (
+        "f93369901b1dcfa67f087f2d3dcce4daa326d0add33677b717286cb758dbc1e1"
+    ),
+    "src/jev_trading_lab/broker/adapter.py": (
+        "63ac2370e453ee66f9f0fa17ad546c7b70f7fb5a0cfed133a32d7955bdfa0ff0"
+    ),
+    "src/jev_trading_lab/broker/alpaca_paper.py": (
+        "a4c969a4d16f7fb1bf1327f7c39e5b9e9ac0f3e11387fc98346e13ed1fadec67"
+    ),
+    "src/jev_trading_lab/broker/http.py": (
+        "3e4e2dfb78d03df8205db08ddbef96d7217b61b16fb9b154ac85fa652bf2ab36"
     ),
     "src/jev_trading_lab/core/ids.py": (
         "0e73742a406e112f269e7b8d5fd205c448eb4fbf49541cab3c669bf7b4dc0dd4"
