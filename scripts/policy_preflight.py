@@ -237,7 +237,7 @@ EXPECTED_SOURCE_HASHES = {
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
     "src/jev_trading_lab/stocks/alpaca_quotes.py": (
-        "69104d2b601f2def511eedb1c43086ccd2c5978476942bd56ef7e5786f0b3f4e"
+        "9147431b9ed9acc0a352ac6f5a0299726584f405369dc027f6971bd378f23386"
     ),
     "src/jev_trading_lab/stocks/calendar.py": (
         "dc01a8b8c493b23dbc6dce77d382872f146e884276ab2371a35184cd96d7015f"

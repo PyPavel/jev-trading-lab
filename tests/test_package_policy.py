@@ -365,7 +365,7 @@ _APPROVED_SOURCE_HASHES = {
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
     "src/jev_trading_lab/stocks/alpaca_quotes.py": (
-        "69104d2b601f2def511eedb1c43086ccd2c5978476942bd56ef7e5786f0b3f4e"
+        "9147431b9ed9acc0a352ac6f5a0299726584f405369dc027f6971bd378f23386"
     ),
     "src/jev_trading_lab/stocks/calendar.py": (
         "dc01a8b8c493b23dbc6dce77d382872f146e884276ab2371a35184cd96d7015f"
@@ -467,10 +467,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "3c05876ee1864472511d36558b13fe2a5f9cc7ca70c87d1fed5a57a081454704"
+    "73eac20f763dffe52b70e02b3c1a29e50c65a1a05c4203845da88cf79b952c0a"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "54ab7124115f919dd4c3df85718461a5244af03e0d82220732ccd46540be2bb3"
+    "7b1b7ddab1bdeaa44c0df24c059077157b1b938cd6a10e620f57698b87402552"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "cryptography>=43,<51",

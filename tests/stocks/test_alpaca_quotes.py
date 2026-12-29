@@ -151,17 +151,39 @@ def test_naive_timestamp_is_rejected_with_dictionary_reason() -> None:
     assert "naive_timestamp" in caught.value.reasons
 
 
-def test_offset_timestamp_overflow_is_rejected_as_invalid() -> None:
+@pytest.mark.parametrize(
+    "stamp",
+    (
+        "0001-01-01T00:00:00Z",
+        "0001-01-01T00:00:00+05:00",
+        "0001-01-01T00:00:00-05:00",
+    ),
+)
+def test_sentinel_timestamp_any_offset_is_rejected(stamp: str) -> None:
     quote = _load_decimal("alpaca-aapl-quote-normal.json")
     trade = _load_decimal("alpaca-aapl-trade-normal.json")
     assert isinstance(quote, dict) and isinstance(trade, dict)
-    quote["quote"]["t"] = "0001-01-01T00:00:00+05:00"
-    trade["trade"]["t"] = "0001-01-01T00:00:00+05:00"
+    quote["quote"]["t"] = stamp
+    trade["trade"]["t"] = stamp
     from jev_trading_lab.stocks.alpaca_quotes import parse_latest_quote_and_trade
 
     with pytest.raises(QuoteRejected) as caught:
         parse_latest_quote_and_trade("AAPL", quote, trade, clock=_clock)
-    assert "invalid_timestamp" in caught.value.reasons
+    assert "sentinel_timestamp" in caught.value.reasons
+    assert "invalid_timestamp" not in caught.value.reasons
+
+    quote_payload = _load("alpaca-aapl-quote-normal.json")
+    trade_payload = _load("alpaca-aapl-trade-normal.json")
+    assert isinstance(quote_payload, dict) and isinstance(trade_payload, dict)
+    quote_payload["quote"]["t"] = stamp
+    trade_payload["trade"]["t"] = stamp
+    transport = ScriptedTransport(
+        [_json_response(200, quote_payload), _json_response(200, trade_payload)]
+    )
+    with pytest.raises(QuoteRejected) as fetched:
+        _provider(transport).get_quote("AAPL", clock=_clock)
+    assert "sentinel_timestamp" in fetched.value.reasons
+    assert "invalid_timestamp" not in fetched.value.reasons
 
 
 def test_unparsable_timestamp_is_rejected_with_dictionary_reason() -> None:

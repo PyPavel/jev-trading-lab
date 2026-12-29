@@ -51,7 +51,6 @@ ALPACA_IEX_SOURCE: Final[str] = "alpaca_iex"
 IEX_FEED: Final[str] = "iex"
 _MICROS: Final[int] = 1_000_000
 _MAX_PRICE: Final[Decimal] = Decimal("1000000")
-_SENTINEL_TIMESTAMP: Final[datetime] = datetime(1, 1, 1, tzinfo=UTC)
 _FUTURE_SKEW: Final[timedelta] = timedelta(microseconds=MAX_FUTURE_SKEW_US)
 _ALLOWED_PROVIDERS: Final[frozenset[str]] = frozenset(
     {DEFAULT_QUOTE_PROVIDER, YAHOO_QUOTE_PROVIDER}
@@ -135,14 +134,12 @@ def _parse_utc_timestamp(symbol: str, value: object) -> datetime:
         _reject(symbol, "invalid_timestamp")
     if parsed.tzinfo is None or offset is None:
         _reject(symbol, "naive_timestamp")
+    if parsed.year == 1:
+        _reject(symbol, "sentinel_timestamp")
     try:
         aware = parsed.astimezone(UTC)
     except (OverflowError, OSError, ValueError):
         _reject(symbol, "invalid_timestamp")
-    if aware.utcoffset() != timedelta(0):
-        _reject(symbol, "invalid_timestamp")
-    if aware == _SENTINEL_TIMESTAMP:
-        _reject(symbol, "sentinel_timestamp")
     return aware
 
 
