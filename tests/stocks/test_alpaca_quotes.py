@@ -20,6 +20,7 @@ from jev_trading_lab.broker.alpaca_paper import (
 from jev_trading_lab.broker.http import (
     BrokerConfigError,
     BrokerHttpError,
+    BrokerProtocolError,
     HttpRequest,
     HttpResponse,
     RetryPolicy,
@@ -110,6 +111,7 @@ def test_recorded_normal_quote_uses_last_trade_price_and_utc_timestamp() -> None
     assert quote.ts_utc.tzinfo is not None
     assert quote.ts_utc.utcoffset() == timedelta(0)
     assert quote.source == "alpaca_iex"
+    assert quote.symbol == "AAPL"
     assert [call.method for call in transport.calls] == ["GET", "GET"]
     assert transport.calls[0].url == QUOTE_URL
     assert transport.calls[1].url == TRADE_URL
@@ -120,7 +122,7 @@ def test_recorded_normal_quote_uses_last_trade_price_and_utc_timestamp() -> None
 def test_missing_timestamp_is_rejected_with_dictionary_reason() -> None:
     transport = ScriptedTransport(
         [
-            _json_response(200, _load("alpaca-aapl-quote-missing-ts.json")),
+            _json_response(200, _load("alpaca-aapl-quote-normal.json")),
             _json_response(200, _load("alpaca-aapl-trade-missing-ts.json")),
         ]
     )
@@ -170,7 +172,7 @@ def test_crossed_quote_is_rejected() -> None:
 def test_zero_quote_is_rejected() -> None:
     transport = ScriptedTransport(
         [
-            _json_response(200, _load("alpaca-aapl-quote-zero.json")),
+            _json_response(200, _load("alpaca-aapl-quote-normal.json")),
             _json_response(200, _load("alpaca-aapl-trade-zero.json")),
         ]
     )
@@ -461,6 +463,248 @@ def test_missing_quote_is_fail_closed_for_buy() -> None:
     )
     assert verdict.status is RiskStatus.REJECTED
     assert verdict.reasons == (RiskRejectionReason.MISSING_QUOTE,)
+
+
+def _stamp(moment: datetime) -> str:
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _long_state():
+    from jev_trading_lab.risk.contracts import PortfolioRiskState
+
+    equity = 100_000_000_000
+    held_qty = 80_000_000
+    held_notional = 8_000_000_000
+    return PortfolioRiskState(
+        equity_micros=equity,
+        peak_equity_micros=equity,
+        day_start_equity_micros=equity,
+        positions_notional_micros={"AAPL": held_notional},
+        positions_quantity_micros={"AAPL": held_qty},
+    )
+
+
+def _sell_signal():
+    from jev_trading_lab.risk.contracts import Signal, SignalSide
+
+    return Signal(
+        symbol="AAPL",
+        side=SignalSide.SELL,
+        asof_ts_us=datetime_to_utc_us(CLOCK),
+        strategy_id="paper",
+        signal_id="sell-1",
+        target_notional_micros=1_000_000_000,
+    )
+
+
+def test_stale_book_with_fresh_trade_rejects_buy_and_allows_reducing_sell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("JEV_MAX_QUOTE_AGE_S", raising=False)
+    quote_payload = _load("alpaca-aapl-quote-normal.json")
+    trade_payload = _load("alpaca-aapl-trade-normal.json")
+    assert isinstance(quote_payload, dict) and isinstance(trade_payload, dict)
+    stale_book = CLOCK - timedelta(seconds=61)
+    quote_payload["quote"]["t"] = _stamp(stale_book)
+    trade_payload["trade"]["t"] = _stamp(CLOCK)
+    transport = ScriptedTransport(
+        [_json_response(200, quote_payload), _json_response(200, trade_payload)]
+    )
+    from jev_trading_lab.risk.contracts import RiskRejectionReason, RiskStatus
+    from jev_trading_lab.stocks.alpaca_quotes import quote_to_snapshot
+
+    quote = _provider(transport).get_quote("AAPL")
+    assert quote.ts_utc == stale_book
+    snapshot = quote_to_snapshot("AAPL", quote)
+    buy = DeterministicRiskLayer().evaluate(
+        _buy_signal(),
+        _state(),
+        snapshot,
+        now_ts_us=datetime_to_utc_us(CLOCK),
+    )
+    assert buy.status is RiskStatus.REJECTED
+    assert buy.reasons == (RiskRejectionReason.STALE_QUOTE,)
+    sell = DeterministicRiskLayer().evaluate(
+        _sell_signal(),
+        _long_state(),
+        snapshot,
+        now_ts_us=datetime_to_utc_us(CLOCK),
+    )
+    assert sell.status is RiskStatus.APPROVED
+
+
+def test_sentinel_timestamp_is_rejected_with_dictionary_reason() -> None:
+    quote_payload = _load("alpaca-aapl-quote-normal.json")
+    trade_payload = _load("alpaca-aapl-trade-normal.json")
+    assert isinstance(quote_payload, dict) and isinstance(trade_payload, dict)
+    quote_payload["quote"]["t"] = "0001-01-01T00:00:00Z"
+    transport = ScriptedTransport(
+        [_json_response(200, quote_payload), _json_response(200, trade_payload)]
+    )
+    with pytest.raises(QuoteRejected) as caught:
+        _provider(transport).get_quote("AAPL")
+    assert "sentinel_timestamp" in caught.value.reasons
+
+
+def test_empty_quote_is_rejected_with_dictionary_reason() -> None:
+    quote_payload = _load("alpaca-aapl-quote-normal.json")
+    trade_payload = _load("alpaca-aapl-trade-normal.json")
+    assert isinstance(quote_payload, dict) and isinstance(trade_payload, dict)
+    quote_payload["quote"]["bp"] = 0
+    quote_payload["quote"]["ap"] = 0
+    transport = ScriptedTransport(
+        [_json_response(200, quote_payload), _json_response(200, trade_payload)]
+    )
+    with pytest.raises(QuoteRejected) as caught:
+        _provider(transport).get_quote("AAPL")
+    assert "empty_quote" in caught.value.reasons
+
+
+def test_future_quote_timestamp_beyond_two_seconds_is_fail_closed_for_buy() -> None:
+    future_ts = CLOCK + timedelta(microseconds=MAX_FUTURE_SKEW_US + 1)
+    quote_payload = _load("alpaca-aapl-quote-normal.json")
+    trade_payload = _load("alpaca-aapl-trade-normal.json")
+    assert isinstance(quote_payload, dict) and isinstance(trade_payload, dict)
+    quote_payload["quote"]["t"] = _stamp(future_ts)
+    trade_payload["trade"]["t"] = _stamp(CLOCK)
+    transport = ScriptedTransport(
+        [_json_response(200, quote_payload), _json_response(200, trade_payload)]
+    )
+    from jev_trading_lab.risk.contracts import RiskRejectionReason, RiskStatus
+    from jev_trading_lab.stocks.alpaca_quotes import quote_to_snapshot
+
+    quote = _provider(transport).get_quote("AAPL", now=CLOCK)
+    snapshot = quote_to_snapshot("AAPL", quote)
+    verdict = DeterministicRiskLayer().evaluate(
+        _buy_signal(),
+        _state(),
+        snapshot,
+        now_ts_us=datetime_to_utc_us(CLOCK),
+    )
+    assert verdict.status is RiskStatus.REJECTED
+    assert verdict.reasons == (RiskRejectionReason.FUTURE_QUOTE,)
+
+
+def test_quote_symbol_mismatch_is_protocol_error() -> None:
+    quote_payload = _load("alpaca-aapl-quote-normal.json")
+    trade_payload = _load("alpaca-aapl-trade-normal.json")
+    assert isinstance(quote_payload, dict)
+    quote_payload["symbol"] = "MSFT"
+    transport = ScriptedTransport(
+        [_json_response(200, quote_payload), _json_response(200, trade_payload)]
+    )
+    with pytest.raises(BrokerProtocolError):
+        _provider(transport).get_quote("AAPL")
+
+
+def test_trade_symbol_mismatch_is_protocol_error() -> None:
+    quote_payload = _load("alpaca-aapl-quote-normal.json")
+    trade_payload = _load("alpaca-aapl-trade-normal.json")
+    assert isinstance(trade_payload, dict)
+    trade_payload["symbol"] = "MSFT"
+    transport = ScriptedTransport(
+        [_json_response(200, quote_payload), _json_response(200, trade_payload)]
+    )
+    with pytest.raises(BrokerProtocolError):
+        _provider(transport).get_quote("AAPL")
+
+
+def test_missing_response_symbol_is_protocol_error() -> None:
+    quote_payload = _load("alpaca-aapl-quote-normal.json")
+    trade_payload = _load("alpaca-aapl-trade-normal.json")
+    assert isinstance(quote_payload, dict) and isinstance(trade_payload, dict)
+    del quote_payload["symbol"]
+    transport = ScriptedTransport(
+        [_json_response(200, quote_payload), _json_response(200, trade_payload)]
+    )
+    with pytest.raises(BrokerProtocolError):
+        _provider(transport).get_quote("AAPL")
+
+    quote_payload = _load("alpaca-aapl-quote-normal.json")
+    trade_payload = _load("alpaca-aapl-trade-normal.json")
+    assert isinstance(trade_payload, dict)
+    del trade_payload["symbol"]
+    transport = ScriptedTransport(
+        [_json_response(200, quote_payload), _json_response(200, trade_payload)]
+    )
+    with pytest.raises(BrokerProtocolError):
+        _provider(transport).get_quote("AAPL")
+
+
+def test_quote_to_snapshot_rejects_symbol_mismatch() -> None:
+    from jev_trading_lab.stocks.alpaca_quotes import quote_to_snapshot
+
+    quote = Quote(
+        price=173_060_000,
+        ts_utc=TRADE_TS,
+        source="alpaca_iex",
+        symbol="MSFT",
+    )
+    with pytest.raises((QuoteRejected, BrokerProtocolError, ValueError)):
+        quote_to_snapshot("AAPL", quote)
+
+
+def test_duplicate_json_keys_are_rejected() -> None:
+    quote_body = (
+        b'{"symbol":"AAPL","symbol":"MSFT","quote":{"t":"2026-12-08T16:52:39.123456789Z",'
+        b'"ap":173.24,"bp":173.21}}'
+    )
+    trade_payload = _load("alpaca-aapl-trade-normal.json")
+    transport = ScriptedTransport(
+        [
+            HttpResponse(
+                status_code=200,
+                headers={"content-type": "application/json"},
+                body=quote_body,
+            ),
+            _json_response(200, trade_payload),
+        ]
+    )
+    with pytest.raises(BrokerProtocolError, match="duplicate"):
+        _provider(transport).get_quote("AAPL")
+
+
+def test_nan_json_constant_is_rejected() -> None:
+    quote_body = (
+        b'{"symbol":"AAPL","quote":{"t":"2026-12-08T16:52:39.123456789Z",'
+        b'"ap":NaN,"bp":173.21}}'
+    )
+    trade_payload = _load("alpaca-aapl-trade-normal.json")
+    transport = ScriptedTransport(
+        [
+            HttpResponse(
+                status_code=200,
+                headers={"content-type": "application/json"},
+                body=quote_body,
+            ),
+            _json_response(200, trade_payload),
+        ]
+    )
+    with pytest.raises(BrokerProtocolError, match="constant"):
+        _provider(transport).get_quote("AAPL")
+
+
+def test_fetch_paper_snapshot_fails_closed_when_snapshot_conversion_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jev_trading_lab.stocks import alpaca_quotes
+
+    monkeypatch.setattr(
+        alpaca_quotes,
+        "fetch_paper_quote",
+        lambda *_a, **_k: Quote(
+            price=173_060_000,
+            ts_utc=TRADE_TS,
+            source="alpaca_iex",
+            symbol="AAPL",
+        ),
+    )
+
+    def boom(*_a: object, **_k: object) -> object:
+        raise BrokerProtocolError("snapshot conversion failed")
+
+    monkeypatch.setattr(alpaca_quotes, "quote_to_snapshot", boom)
+    assert alpaca_quotes.fetch_paper_snapshot("AAPL", environ={}) is None
 
 
 def test_stocks_alpaca_quotes_does_not_import_llm_or_kalshi() -> None:

@@ -6,7 +6,6 @@ are unreachable from this module. Yahoo remains an explicit fallback.
 
 from __future__ import annotations
 
-import json
 import os
 import time
 from collections.abc import Callable, Mapping
@@ -42,8 +41,7 @@ from jev_trading_lab.broker.http import (
     validate_broker_request_path,
     validate_data_base_url,
 )
-from jev_trading_lab.core.time import datetime_to_utc_us
-from jev_trading_lab.risk.contracts import QuoteSnapshot
+from jev_trading_lab.risk.contracts import MAX_FUTURE_SKEW_US, QuoteSnapshot
 from jev_trading_lab.stocks.slice import Quote, QuoteRejected
 
 QUOTE_PROVIDER_ENV: Final[str] = "JEV_QUOTE_PROVIDER"
@@ -53,6 +51,8 @@ ALPACA_IEX_SOURCE: Final[str] = "alpaca_iex"
 IEX_FEED: Final[str] = "iex"
 _MICROS: Final[int] = 1_000_000
 _MAX_PRICE: Final[Decimal] = Decimal("1000000")
+_SENTINEL_TIMESTAMP: Final[datetime] = datetime(1, 1, 1, tzinfo=UTC)
+_FUTURE_SKEW: Final[timedelta] = timedelta(microseconds=MAX_FUTURE_SKEW_US)
 _ALLOWED_PROVIDERS: Final[frozenset[str]] = frozenset(
     {DEFAULT_QUOTE_PROVIDER, YAHOO_QUOTE_PROVIDER}
 )
@@ -128,7 +128,19 @@ def _parse_utc_timestamp(symbol: str, value: object) -> datetime:
     aware = parsed.astimezone(UTC)
     if aware.utcoffset() != timedelta(0):
         _reject(symbol, "invalid_timestamp")
+    if aware == _SENTINEL_TIMESTAMP:
+        _reject(symbol, "sentinel_timestamp")
     return aware
+
+
+def _is_empty_book_price(value: object) -> bool:
+    if value is None or value == "":
+        return True
+    try:
+        parsed = _price_decimal(value)
+    except ValueError:
+        return True
+    return parsed <= 0
 
 
 def _price_decimal(value: object) -> Decimal:
@@ -173,33 +185,83 @@ def _require_mapping(value: object, *, label: str) -> Mapping[str, object]:
     return value
 
 
+def _response_symbol(payload: Mapping[str, object], *, label: str) -> str:
+    raw = payload.get("symbol")
+    if type(raw) is not str or raw == "":
+        raise BrokerProtocolError(f"{label} symbol is missing")
+    try:
+        return normalize_symbol(raw)
+    except (TypeError, ValueError) as error:
+        raise BrokerProtocolError(f"{label} symbol is invalid") from error
+
+
+def _effective_quote_ts(
+    quote_ts: datetime,
+    trade_ts: datetime,
+    *,
+    now: datetime | None,
+) -> datetime:
+    oldest = min(quote_ts, trade_ts)
+    newest = max(quote_ts, trade_ts)
+    if now is not None and newest > now.astimezone(UTC) + _FUTURE_SKEW:
+        return newest
+    return oldest
+
+
 def parse_latest_quote_and_trade(
-    symbol: str, quote_payload: object, trade_payload: object
+    symbol: str,
+    quote_payload: object,
+    trade_payload: object,
+    *,
+    now: datetime | None = None,
 ) -> Quote:
     """Build a last-trade ``Quote`` after validating the IEX book and timestamps."""
     checked = _checked_symbol(symbol)
     quote_root = _require_mapping(quote_payload, label="quote")
     trade_root = _require_mapping(trade_payload, label="trade")
+    quote_symbol = _response_symbol(quote_root, label="quote")
+    trade_symbol = _response_symbol(trade_root, label="trade")
+    if quote_symbol != checked or trade_symbol != checked:
+        raise BrokerProtocolError("quote symbol does not match request")
     quote_body = quote_root.get("quote")
     trade_body = trade_root.get("trade")
     if not isinstance(quote_body, Mapping) or not isinstance(trade_body, Mapping):
-        _reject(checked, "missing_timestamp")
-    _parse_utc_timestamp(checked, quote_body.get("t"))
+        _reject(checked, "empty_quote")
+    quote_ts_raw = quote_body.get("t")
+    if (
+        quote_ts_raw is None
+        or quote_ts_raw == ""
+        or _is_empty_book_price(quote_body.get("bp"))
+        or _is_empty_book_price(quote_body.get("ap"))
+    ):
+        _reject(checked, "empty_quote")
+    quote_ts = _parse_utc_timestamp(checked, quote_ts_raw)
     trade_ts = _parse_utc_timestamp(checked, trade_body.get("t"))
     bid = _price_to_micros(checked, quote_body.get("bp"))
     ask = _price_to_micros(checked, quote_body.get("ap"))
     if bid > ask:
         _reject(checked, "crossed_quote")
     price = _price_to_micros(checked, trade_body.get("p"))
-    return Quote(price=price, ts_utc=trade_ts, source=ALPACA_IEX_SOURCE)
+    ts_utc = _effective_quote_ts(quote_ts, trade_ts, now=now)
+    return Quote(
+        price=price,
+        ts_utc=ts_utc,
+        source=ALPACA_IEX_SOURCE,
+        symbol=checked,
+    )
 
 
 def quote_to_snapshot(symbol: str, quote: Quote) -> QuoteSnapshot:
     """Convert a provider quote into the risk-layer snapshot contract."""
     if not isinstance(quote, Quote):
         raise TypeError("quote must be a Quote")
+    checked = _checked_symbol(symbol)
+    if type(quote.symbol) is not str or quote.symbol == "":
+        raise BrokerProtocolError("quote symbol is missing")
+    if _checked_symbol(quote.symbol) != checked:
+        raise BrokerProtocolError("quote symbol does not match request")
     return QuoteSnapshot.from_datetime(
-        symbol=symbol,
+        symbol=checked,
         price_micros=quote.price,
         quote_ts_utc=quote.ts_utc,
         source=quote.source,
@@ -216,17 +278,6 @@ def _checked_symbol(symbol: object) -> str:
     if not checked.replace(".", "").isalnum():
         raise BrokerConfigError("broker request path is invalid")
     return checked
-
-
-def _load_quote_json(raw: bytes) -> object:
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise BrokerProtocolError("broker response is not UTF-8") from error
-    try:
-        return json.loads(text, parse_float=Decimal, parse_int=int)
-    except json.JSONDecodeError:
-        return load_broker_json(raw)
 
 
 class AlpacaQuoteProvider:
@@ -265,7 +316,7 @@ class AlpacaQuoteProvider:
     def __repr__(self) -> str:
         return "AlpacaQuoteProvider(feed=iex, paper=True)"
 
-    def get_quote(self, symbol: str) -> Quote:
+    def get_quote(self, symbol: str, *, now: datetime | None = None) -> Quote:
         checked = _checked_symbol(symbol)
         quote_payload = self._get_json(
             f"/v2/stocks/{quote(checked, safe='')}/quotes/latest"
@@ -273,7 +324,9 @@ class AlpacaQuoteProvider:
         trade_payload = self._get_json(
             f"/v2/stocks/{quote(checked, safe='')}/trades/latest"
         )
-        return parse_latest_quote_and_trade(checked, quote_payload, trade_payload)
+        return parse_latest_quote_and_trade(
+            checked, quote_payload, trade_payload, now=now
+        )
 
     def _get_json(self, path: str) -> object:
         query = urlencode({"feed": IEX_FEED})
@@ -302,7 +355,7 @@ class AlpacaQuoteProvider:
         if 200 <= response.status_code < 300:
             if not response.body:
                 raise BrokerProtocolError("broker response body is empty")
-            return _load_quote_json(response.body)
+            return load_broker_json(response.body)
         if response.status_code == 401:
             raise BrokerAuthError("broker authentication failed")
         raise BrokerHttpError("alpaca market data request failed")
@@ -314,13 +367,14 @@ def _fetch_alpaca_quote(
     environ: Mapping[str, str] | None = None,
     transport: HttpTransport | None = None,
     credentials: AlpacaCredentials | None = None,
+    now: datetime | None = None,
 ) -> Quote:
     provider = AlpacaQuoteProvider(
         transport=transport,
         credentials=credentials,
         environ=environ,
     )
-    return provider.get_quote(symbol)
+    return provider.get_quote(symbol, now=now)
 
 
 def _fetch_yahoo_quote(symbol: str) -> Quote:
@@ -333,6 +387,7 @@ def _fetch_yahoo_quote(symbol: str) -> Quote:
         price=snapshot["price_micros"],
         ts_utc=parsed.astimezone(UTC),
         source="yahoo_chart_v8.regularMarket",
+        symbol=_checked_symbol(symbol),
     )
 
 
@@ -343,6 +398,7 @@ def fetch_paper_quote(
     provider: str | None = None,
     transport: HttpTransport | None = None,
     credentials: AlpacaCredentials | None = None,
+    now: datetime | None = None,
 ) -> Quote:
     """Fetch one paper-loop quote. Alpaca is default; Yahoo requires explicit config."""
     selected = resolve_quote_provider(environ, explicit=provider)
@@ -353,6 +409,7 @@ def fetch_paper_quote(
         environ=environ,
         transport=transport,
         credentials=credentials,
+        now=now,
     )
 
 
@@ -364,10 +421,8 @@ def fetch_paper_snapshot(
 ) -> QuoteSnapshot | None:
     """Return a risk snapshot, or ``None`` when the quote is missing."""
     try:
-        quote = fetch_paper_quote(symbol, environ=environ)
-    except (QuoteRejected, BrokerHttpError, BrokerConfigError, ValueError):
+        clock = datetime.now(UTC) if now is None else now
+        quote = fetch_paper_quote(symbol, environ=environ, now=clock)
+        return quote_to_snapshot(symbol, quote)
+    except Exception:
         return None
-    snapshot = quote_to_snapshot(symbol, quote)
-    if now is not None:
-        datetime_to_utc_us(now)
-    return snapshot

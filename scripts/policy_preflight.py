@@ -228,7 +228,7 @@ EXPECTED_SOURCE_HASHES = {
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
     "src/jev_trading_lab/stocks/alpaca_quotes.py": (
-        "4a6daac2fcc55be15758ed747e3debfd709dbc1cea739490bf8ca8dc6b1fc1d1"
+        "c17e4173beb865bd20a0cd29954e911e5fdf9ac62b25f8f5062f7dcd18675361"
     ),
     "src/jev_trading_lab/stocks/calendar.py": (
         "dc01a8b8c493b23dbc6dce77d382872f146e884276ab2371a35184cd96d7015f"
@@ -249,7 +249,7 @@ EXPECTED_SOURCE_HASHES = {
         "9da5b7958988b100e12f1d97a1048088d1d258e149f21c45f95b9117176c24e1"
     ),
     "src/jev_trading_lab/stocks/slice.py": (
-        "075a8b408d8bafcf5c532c6a771973bcf71002200af13707202483bb0a75cefa"
+        "122a2305ac2b890ca2766a4ad1a23d148b79733430b0c93bac3b617f705f092a"
     ),
     "src/jev_trading_lab/trial_registry.py": (
         "30d79c07ca65454e85c80c5da493fd143e956f2573640c6dcf2737449a543ada"

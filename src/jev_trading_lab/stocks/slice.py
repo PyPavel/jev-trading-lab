@@ -50,6 +50,7 @@ class Quote:
     price: int
     ts_utc: datetime
     source: str
+    symbol: str = ""
 
 
 class QuoteRejected(ValueError):
