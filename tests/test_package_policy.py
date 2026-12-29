@@ -191,10 +191,10 @@ _APPROVED_SOURCE_HASHES = {
         "63ac2370e453ee66f9f0fa17ad546c7b70f7fb5a0cfed133a32d7955bdfa0ff0"
     ),
     "src/jev_trading_lab/broker/alpaca_paper.py": (
-        "32c6ce0c0f4e5aa482d9a5922aeb6c6ec3e88af8ac1a882e5fe2f9459917e60c"
+        "383983284dbc5709362a74f8f39aa69b4b2f974aa443a0dc70f5becaac3fe97a"
     ),
     "src/jev_trading_lab/broker/http.py": (
-        "3e4e2dfb78d03df8205db08ddbef96d7217b61b16fb9b154ac85fa652bf2ab36"
+        "06e70f561ed198b9f3dbeb2a1afc61f5e226f7b6be251e36da2ec11693fd5edd"
     ),
     "src/jev_trading_lab/core/ids.py": (
         "0e73742a406e112f269e7b8d5fd205c448eb4fbf49541cab3c669bf7b4dc0dd4"
@@ -355,6 +355,9 @@ _APPROVED_SOURCE_HASHES = {
     "src/jev_trading_lab/stocks/__init__.py": (
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
+    "src/jev_trading_lab/stocks/alpaca_quotes.py": (
+        "9dce76c58a49d5f169c50763dd13387e7e8aa9514861eaffab42ccd834d7f5be"
+    ),
     "src/jev_trading_lab/stocks/calendar.py": (
         "dc01a8b8c493b23dbc6dce77d382872f146e884276ab2371a35184cd96d7015f"
     ),
@@ -374,7 +377,7 @@ _APPROVED_SOURCE_HASHES = {
         "9da5b7958988b100e12f1d97a1048088d1d258e149f21c45f95b9117176c24e1"
     ),
     "src/jev_trading_lab/stocks/slice.py": (
-        "075a8b408d8bafcf5c532c6a771973bcf71002200af13707202483bb0a75cefa"
+        "122a2305ac2b890ca2766a4ad1a23d148b79733430b0c93bac3b617f705f092a"
     ),
     "src/jev_trading_lab/trial_registry.py": (
         "30d79c07ca65454e85c80c5da493fd143e956f2573640c6dcf2737449a543ada"
@@ -386,7 +389,7 @@ _APPROVED_SOURCE_HASHES = {
         "702f10e8735182b8354304ab9ed2133e465436b238d00737f57ded1f02fbcc9c"
     ),
     "src/jev_trading_lab/exporter.py": (
-        "cdde98b989e16bc8704d8334506f5ff1159ffa6de3475c8fb5ae80e9025f3609"
+        "ac849e574207bd595c023039f2fbbaf1efdf44e15d398cf8920c8dc9388f3aa9"
     ),
     "src/jev_trading_lab/gate_report.py": (
         "fb319939d222fb1059b9729daad011c32adcde5280df3d69f25699990db1e9c7"
@@ -455,10 +458,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "39f3a6ff324480e93838c8c958537c9af31e99b4152d0f3e710105df22074b3e"
+    "9b9a0114fca44836021bbffdde88a0b654bd06aebefc63fd6cb5ce8256578f31"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "b2bb6528607dfd01f25b431493d8480553b2463844e9151617f155e6b9d56458"
+    "d1a0af2bf501a341f6754d40e0db11757ee93a3a452638cc69936e09e0969639"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "cryptography>=43,<51",
@@ -908,6 +911,7 @@ def _initialize_approved_source_fixture(tmp_path: Path) -> Path:
         "persistence/schema/002_core_entities.sql",
         "persistence/schema/003_append_only_guards.sql",
         "stocks/__init__.py",
+        "stocks/alpaca_quotes.py",
         "stocks/calendar.py",
         "stocks/control.py",
         "stocks/execution.py",
@@ -1833,6 +1837,7 @@ def test_built_artifacts_exclude_repository_and_host_junk(tmp_path: Path) -> Non
         "jev_trading_lab/risk/layer.py",
         "jev_trading_lab/risk/state_store.py",
         "jev_trading_lab/stocks/__init__.py",
+        "jev_trading_lab/stocks/alpaca_quotes.py",
         "jev_trading_lab/stocks/calendar.py",
         "jev_trading_lab/stocks/control.py",
         "jev_trading_lab/stocks/execution.py",

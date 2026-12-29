@@ -19,7 +19,12 @@ from urllib.parse import unquote, urlsplit
 
 PAPER_BASE_URL: Final[str] = "https://paper-api.alpaca.markets"
 PAPER_HOST: Final[str] = "paper-api.alpaca.markets"
+DATA_BASE_URL: Final[str] = "https://data.alpaca.markets"
+DATA_HOST: Final[str] = "data.alpaca.markets"
 LIVE_HOST: Final[str] = "api.alpaca.markets"
+PAPER_ALLOWED_HOSTS: Final[frozenset[str]] = frozenset({PAPER_HOST})
+DATA_ALLOWED_HOSTS: Final[frozenset[str]] = frozenset({DATA_HOST})
+ALLOWED_ALPACA_HOSTS: Final[frozenset[str]] = PAPER_ALLOWED_HOSTS | DATA_ALLOWED_HOSTS
 MAX_RESPONSE_BYTES: Final[int] = 2 * 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS: Final[float] = 10.0
 DEFAULT_MAX_ATTEMPTS: Final[int] = 4
@@ -138,8 +143,43 @@ def validate_broker_request_path(path: str, query: str = "") -> None:
         raise BrokerConfigError("broker request path is invalid")
 
 
+def validate_data_base_url(url: object) -> str:
+    """Accept only the exact Alpaca market-data origin. Refuse live trading hosts."""
+
+    if type(url) is not str:
+        raise BrokerConfigError("data base URL is invalid")
+    if url != url.strip() or not url:
+        raise BrokerConfigError("data base URL is invalid")
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    if (
+        parsed.scheme != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port not in {None, 443}
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in {"", "/"}
+        or host != DATA_HOST
+        or "@" in parsed.netloc
+    ):
+        raise BrokerConfigError("Alpaca market data host is pinned")
+    return DATA_BASE_URL
+
+
+def _normalize_allowed_hosts(allowed_hosts: frozenset[str] | None) -> frozenset[str]:
+    hosts = PAPER_ALLOWED_HOSTS if allowed_hosts is None else allowed_hosts
+    if type(hosts) is not frozenset or not hosts:
+        raise BrokerConfigError("Alpaca host allowlist is invalid")
+    if LIVE_HOST in hosts:
+        raise BrokerConfigError("live Alpaca trading host is forbidden")
+    if not hosts <= ALLOWED_ALPACA_HOSTS:
+        raise BrokerConfigError("Alpaca host allowlist is invalid")
+    return hosts
+
+
 class SecureHttpTransport:
-    """One-attempt HTTPS transport pinned to the paper host, with no redirects."""
+    """One-attempt HTTPS transport pinned to an explicit Alpaca host allowlist."""
 
     def __init__(
         self,
@@ -147,12 +187,14 @@ class SecureHttpTransport:
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         max_bytes: int = MAX_RESPONSE_BYTES,
         connection_factory: Callable[..., http.client.HTTPSConnection] | None = None,
+        allowed_hosts: frozenset[str] | None = None,
     ) -> None:
         if timeout_seconds <= 0 or max_bytes <= 0:
             raise BrokerConfigError("transport bounds must be positive")
         self.timeout_seconds = timeout_seconds
         self.max_bytes = max_bytes
         self._connection_factory = connection_factory
+        self._allowed_hosts = _normalize_allowed_hosts(allowed_hosts)
 
     def __call__(self, request: HttpRequest) -> HttpResponse:
         parsed = urlsplit(request.url)
@@ -163,10 +205,13 @@ class SecureHttpTransport:
             or parsed.password is not None
             or parsed.port not in {None, 443}
             or parsed.fragment
-            or host != PAPER_HOST
+            or host not in self._allowed_hosts
+            or host == LIVE_HOST
             or "@" in parsed.netloc
         ):
             raise BrokerConfigError("Alpaca adapter is paper-only")
+        if host == DATA_HOST and request.method != "GET":
+            raise BrokerConfigError("Alpaca market data transport is GET-only")
         if request.method not in {"GET", "POST", "DELETE"}:
             raise BrokerConfigError("broker transport method is not allowed")
         path = parsed.path or "/"
@@ -174,7 +219,7 @@ class SecureHttpTransport:
         target = path
         if parsed.query:
             target = f"{path}?{parsed.query}"
-        connection = self._open_connection()
+        connection = self._open_connection(host)
         header_rejected = False
         try:
             try:
@@ -212,12 +257,14 @@ class SecureHttpTransport:
         finally:
             connection.close()
 
-    def _open_connection(self) -> http.client.HTTPSConnection:
+    def _open_connection(self, host: str) -> http.client.HTTPSConnection:
+        if host not in self._allowed_hosts or host == LIVE_HOST:
+            raise BrokerConfigError("Alpaca adapter is paper-only")
         if self._connection_factory is not None:
-            return self._connection_factory(PAPER_HOST, timeout=self.timeout_seconds)
+            return self._connection_factory(host, timeout=self.timeout_seconds)
         context = ssl.create_default_context()
         return http.client.HTTPSConnection(
-            PAPER_HOST,
+            host,
             port=443,
             timeout=self.timeout_seconds,
             context=context,
