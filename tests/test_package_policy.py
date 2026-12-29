@@ -194,7 +194,7 @@ _APPROVED_SOURCE_HASHES = {
         "a4c969a4d16f7fb1bf1327f7c39e5b9e9ac0f3e11387fc98346e13ed1fadec67"
     ),
     "src/jev_trading_lab/broker/http.py": (
-        "3e4e2dfb78d03df8205db08ddbef96d7217b61b16fb9b154ac85fa652bf2ab36"
+        "06e70f561ed198b9f3dbeb2a1afc61f5e226f7b6be251e36da2ec11693fd5edd"
     ),
     "src/jev_trading_lab/core/ids.py": (
         "0e73742a406e112f269e7b8d5fd205c448eb4fbf49541cab3c669bf7b4dc0dd4"
@@ -355,6 +355,9 @@ _APPROVED_SOURCE_HASHES = {
     "src/jev_trading_lab/stocks/__init__.py": (
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
+    "src/jev_trading_lab/stocks/alpaca_quotes.py": (
+        "4a6daac2fcc55be15758ed747e3debfd709dbc1cea739490bf8ca8dc6b1fc1d1"
+    ),
     "src/jev_trading_lab/stocks/calendar.py": (
         "dc01a8b8c493b23dbc6dce77d382872f146e884276ab2371a35184cd96d7015f"
     ),
@@ -455,10 +458,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "dfec8d32f2d0cd0e7e64e8215ab73bc903512e56393dfe3568b6c249ff00bef0"
+    "621e3f6ab81a65ef89c1dfad1817e658c5bb9b6e275dee26e2fdecb2b4d38171"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "2d3f5cbd3408ead9f9290d0b09360fb85c75eb933b41cecf19fd087581da81e4"
+    "80e01b8824731a869c7fddc020ce688c6e2c84aafb6ab1b36cdacfc59981387a"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "cryptography>=43,<51",
@@ -908,6 +911,7 @@ def _initialize_approved_source_fixture(tmp_path: Path) -> Path:
         "persistence/schema/002_core_entities.sql",
         "persistence/schema/003_append_only_guards.sql",
         "stocks/__init__.py",
+        "stocks/alpaca_quotes.py",
         "stocks/calendar.py",
         "stocks/control.py",
         "stocks/execution.py",
@@ -1833,6 +1837,7 @@ def test_built_artifacts_exclude_repository_and_host_junk(tmp_path: Path) -> Non
         "jev_trading_lab/risk/layer.py",
         "jev_trading_lab/risk/state_store.py",
         "jev_trading_lab/stocks/__init__.py",
+        "jev_trading_lab/stocks/alpaca_quotes.py",
         "jev_trading_lab/stocks/calendar.py",
         "jev_trading_lab/stocks/control.py",
         "jev_trading_lab/stocks/execution.py",

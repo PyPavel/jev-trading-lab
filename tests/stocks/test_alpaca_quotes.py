@@ -1,0 +1,478 @@
+"""Offline Alpaca IEX quote provider tests. No sockets, no live hosts."""
+
+from __future__ import annotations
+
+import ast
+import json
+import socket
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from jev_trading_lab.broker.alpaca_paper import (
+    KEY_ID_ENV,
+    KEY_ID_FILE_ENV,
+    SECRET_ENV,
+    SECRET_FILE_ENV,
+    AlpacaCredentials,
+)
+from jev_trading_lab.broker.http import (
+    BrokerConfigError,
+    BrokerHttpError,
+    HttpRequest,
+    HttpResponse,
+    RetryPolicy,
+    SecureHttpTransport,
+)
+from jev_trading_lab.core.time import datetime_to_utc_us
+from jev_trading_lab.exporter import MetricsExporter
+from jev_trading_lab.risk.contracts import MAX_FUTURE_SKEW_US
+from jev_trading_lab.risk.layer import DeterministicRiskLayer
+from jev_trading_lab.stocks.slice import Quote, QuoteRejected
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURES = ROOT / "tests/fixtures/stocks"
+SRC = ROOT / "src/jev_trading_lab"
+CLOCK = datetime(2026, 12, 8, 16, 52, 40, tzinfo=UTC)
+TRADE_TS = datetime(2026, 12, 8, 16, 52, 39, 111055, tzinfo=UTC)
+TEST_CREDENTIALS = AlpacaCredentials(
+    key_id="test-key-id-value",
+    secret_key="test-secret-key-value",
+)
+QUOTE_URL = "https://data.alpaca.markets/v2/stocks/AAPL/quotes/latest?feed=iex"
+TRADE_URL = "https://data.alpaca.markets/v2/stocks/AAPL/trades/latest?feed=iex"
+
+
+class ScriptedTransport:
+    def __init__(self, responses: list[HttpResponse | Exception]) -> None:
+        self._responses = list(responses)
+        self.calls: list[HttpRequest] = []
+
+    def __call__(self, request: HttpRequest) -> HttpResponse:
+        self.calls.append(request)
+        if not self._responses:
+            raise AssertionError("scripted transport has no remaining responses")
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def _json_response(status: int, payload: object) -> HttpResponse:
+    body = b"" if payload is None else json.dumps(payload).encode("utf-8")
+    return HttpResponse(
+        status_code=status,
+        headers={"content-type": "application/json"},
+        body=body,
+    )
+
+
+def _load(name: str) -> object:
+    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def _ok_pair() -> list[HttpResponse]:
+    return [
+        _json_response(200, _load("alpaca-aapl-quote-normal.json")),
+        _json_response(200, _load("alpaca-aapl-trade-normal.json")),
+    ]
+
+
+def _provider(transport: ScriptedTransport, **kwargs: object):
+    from jev_trading_lab.stocks.alpaca_quotes import AlpacaQuoteProvider
+
+    return AlpacaQuoteProvider(
+        transport=transport,
+        credentials=TEST_CREDENTIALS,
+        retry_policy=RetryPolicy(max_attempts=3),
+        sleep_fn=lambda _s: None,
+        **kwargs,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_network(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("alpaca quote tests attempted network access")
+
+    monkeypatch.setattr(socket, "socket", no_network)
+    monkeypatch.setattr(socket, "create_connection", no_network)
+
+
+def test_recorded_normal_quote_uses_last_trade_price_and_utc_timestamp() -> None:
+    transport = ScriptedTransport(_ok_pair())
+    quote = _provider(transport).get_quote("AAPL")
+
+    assert isinstance(quote, Quote)
+    assert quote.price == 173_060_000
+    assert quote.ts_utc == TRADE_TS
+    assert quote.ts_utc.tzinfo is not None
+    assert quote.ts_utc.utcoffset() == timedelta(0)
+    assert quote.source == "alpaca_iex"
+    assert [call.method for call in transport.calls] == ["GET", "GET"]
+    assert transport.calls[0].url == QUOTE_URL
+    assert transport.calls[1].url == TRADE_URL
+    assert "APCA-API-KEY-ID" in transport.calls[0].headers
+    assert "APCA-API-SECRET-KEY" in transport.calls[0].headers
+
+
+def test_missing_timestamp_is_rejected_with_dictionary_reason() -> None:
+    transport = ScriptedTransport(
+        [
+            _json_response(200, _load("alpaca-aapl-quote-missing-ts.json")),
+            _json_response(200, _load("alpaca-aapl-trade-missing-ts.json")),
+        ]
+    )
+    with pytest.raises(QuoteRejected) as caught:
+        _provider(transport).get_quote("AAPL")
+    assert "missing_timestamp" in caught.value.reasons
+
+
+def test_naive_timestamp_is_rejected_with_dictionary_reason() -> None:
+    transport = ScriptedTransport(
+        [
+            _json_response(200, _load("alpaca-aapl-quote-naive-ts.json")),
+            _json_response(200, _load("alpaca-aapl-trade-naive-ts.json")),
+        ]
+    )
+    with pytest.raises(QuoteRejected) as caught:
+        _provider(transport).get_quote("AAPL")
+    assert "naive_timestamp" in caught.value.reasons
+
+
+def test_unparsable_timestamp_is_rejected_with_dictionary_reason() -> None:
+    quote = _load("alpaca-aapl-quote-normal.json")
+    trade = _load("alpaca-aapl-trade-normal.json")
+    assert isinstance(quote, dict) and isinstance(trade, dict)
+    quote["quote"]["t"] = "not-a-timestamp"
+    trade["trade"]["t"] = "not-a-timestamp"
+    transport = ScriptedTransport(
+        [_json_response(200, quote), _json_response(200, trade)]
+    )
+    with pytest.raises(QuoteRejected) as caught:
+        _provider(transport).get_quote("AAPL")
+    assert "invalid_timestamp" in caught.value.reasons
+
+
+def test_crossed_quote_is_rejected() -> None:
+    transport = ScriptedTransport(
+        [
+            _json_response(200, _load("alpaca-aapl-quote-crossed.json")),
+            _json_response(200, _load("alpaca-aapl-trade-normal.json")),
+        ]
+    )
+    with pytest.raises(QuoteRejected) as caught:
+        _provider(transport).get_quote("AAPL")
+    assert "crossed_quote" in caught.value.reasons
+
+
+def test_zero_quote_is_rejected() -> None:
+    transport = ScriptedTransport(
+        [
+            _json_response(200, _load("alpaca-aapl-quote-zero.json")),
+            _json_response(200, _load("alpaca-aapl-trade-zero.json")),
+        ]
+    )
+    with pytest.raises(QuoteRejected) as caught:
+        _provider(transport).get_quote("AAPL")
+    assert "zero_quote" in caught.value.reasons
+
+
+def test_sub_micro_price_uses_round_half_even() -> None:
+    quote = _load("alpaca-aapl-quote-normal.json")
+    trade = _load("alpaca-aapl-trade-normal.json")
+    assert isinstance(trade, dict)
+    trade["trade"]["p"] = "173.0600005"
+    transport = ScriptedTransport(
+        [_json_response(200, quote), _json_response(200, trade)]
+    )
+    parsed = _provider(transport).get_quote("AAPL")
+    # 173.0600005 * 1e6 = 173060000.5; 173060000 is even.
+    assert parsed.price == 173_060_000
+
+
+def test_429_then_success_retries_get() -> None:
+    sleeps: list[float] = []
+    transport = ScriptedTransport(
+        [
+            _json_response(429, {"message": "rate"}),
+            *_ok_pair(),
+        ]
+    )
+    from jev_trading_lab.stocks.alpaca_quotes import AlpacaQuoteProvider
+
+    provider = AlpacaQuoteProvider(
+        transport=transport,
+        credentials=TEST_CREDENTIALS,
+        retry_policy=RetryPolicy(max_attempts=3),
+        sleep_fn=sleeps.append,
+    )
+    quote = provider.get_quote("AAPL")
+    assert quote.price == 173_060_000
+    assert len(transport.calls) == 3
+    assert sleeps
+
+
+def test_5xx_retries_then_gives_up() -> None:
+    transport = ScriptedTransport(
+        [
+            _json_response(503, {"message": "down"}),
+            _json_response(503, {"message": "down"}),
+            _json_response(503, {"message": "down"}),
+        ]
+    )
+    with pytest.raises(BrokerHttpError, match="retries"):
+        _provider(transport).get_quote("AAPL")
+    assert len(transport.calls) == 3
+    assert all(call.method == "GET" for call in transport.calls)
+
+
+@pytest.mark.parametrize(
+    "url",
+    (
+        "https://api.alpaca.markets",
+        "https://paper-api.alpaca.markets",
+        "https://data.alpaca.markets.evil.test",
+        "http://data.alpaca.markets",
+    ),
+)
+def test_live_or_other_host_is_refused(url: str) -> None:
+    from jev_trading_lab.stocks.alpaca_quotes import AlpacaQuoteProvider
+
+    transport = ScriptedTransport([])
+    with pytest.raises(BrokerConfigError, match="paper-only|invalid|data"):
+        AlpacaQuoteProvider(
+            base_url=url,
+            transport=transport,
+            credentials=TEST_CREDENTIALS,
+        )
+    assert transport.calls == []
+
+
+def test_secure_transport_refuses_live_and_unlisted_hosts() -> None:
+    transport = SecureHttpTransport(
+        allowed_hosts=frozenset({"data.alpaca.markets"}),
+        connection_factory=lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("must not connect")
+        ),
+    )
+    with pytest.raises(BrokerConfigError):
+        transport(HttpRequest("GET", "https://api.alpaca.markets/v2/account"))
+    with pytest.raises(BrokerConfigError):
+        transport(HttpRequest("GET", "https://paper-api.alpaca.markets/v2/account"))
+    with pytest.raises(BrokerConfigError, match="live"):
+        SecureHttpTransport(allowed_hosts=frozenset({"api.alpaca.markets"}))
+
+
+def test_default_secure_transport_still_refuses_data_host() -> None:
+    transport = SecureHttpTransport(
+        connection_factory=lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("must not connect")
+        )
+    )
+    with pytest.raises(BrokerConfigError, match="paper-only"):
+        transport(HttpRequest("GET", QUOTE_URL))
+
+
+def test_provider_never_posts() -> None:
+    transport = ScriptedTransport(_ok_pair())
+    _provider(transport).get_quote("AAPL")
+    assert transport.calls
+    assert all(call.method == "GET" for call in transport.calls)
+    source = (SRC / "stocks/alpaca_quotes.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and node.value == "POST":
+            raise AssertionError("alpaca_quotes.py contains HTTP POST")
+    lowered = source.casefold()
+    for marker in ("/v2/orders", "/v2/account", "/v2/positions"):
+        assert marker not in lowered
+
+
+@pytest.mark.parametrize(
+    "symbol",
+    ("../AAPL", "AAPL/../../v2/account", "AAPL%2e%2e", "..", "AAPL/../MSFT"),
+)
+def test_path_traversal_symbol_is_rejected(symbol: str) -> None:
+    transport = ScriptedTransport([])
+    with pytest.raises((BrokerConfigError, ValueError, QuoteRejected)):
+        _provider(transport).get_quote(symbol)
+    assert transport.calls == []
+
+
+def test_credentials_come_from_files_only(tmp_path: Path) -> None:
+    from jev_trading_lab.stocks.alpaca_quotes import load_quote_credentials
+
+    key_file = tmp_path / "key"
+    secret_file = tmp_path / "secret"
+    key_file.write_text("file-key-id\n", encoding="utf-8")
+    secret_file.write_text("file-secret\n", encoding="utf-8")
+    key_file.chmod(0o600)
+    secret_file.chmod(0o600)
+    creds = load_quote_credentials(
+        {
+            KEY_ID_FILE_ENV: str(key_file),
+            SECRET_FILE_ENV: str(secret_file),
+            KEY_ID_ENV: "env-key-should-not-win",
+            SECRET_ENV: "env-secret-should-not-win",
+        }
+    )
+    assert creds.key_id == "file-key-id"
+    assert creds.secret_key == "file-secret"
+
+    with pytest.raises(BrokerConfigError, match="FILE"):
+        load_quote_credentials(
+            {
+                KEY_ID_ENV: "env-only-key",
+                SECRET_ENV: "env-only-secret",
+            }
+        )
+
+
+def test_paper_loop_defaults_to_alpaca_and_yahoo_requires_explicit_config() -> None:
+    from jev_trading_lab.stocks.alpaca_quotes import resolve_quote_provider
+
+    assert resolve_quote_provider({}) == "alpaca"
+    assert resolve_quote_provider({"JEV_QUOTE_PROVIDER": "alpaca"}) == "alpaca"
+    assert resolve_quote_provider({"JEV_QUOTE_PROVIDER": "yahoo"}) == "yahoo"
+    with pytest.raises(ValueError, match="JEV_QUOTE_PROVIDER"):
+        resolve_quote_provider({"JEV_QUOTE_PROVIDER": "polygon"})
+
+
+def test_alpaca_failure_does_not_silently_fall_back_to_yahoo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jev_trading_lab.stocks import alpaca_quotes
+
+    called = {"yahoo": False}
+
+    def boom(*_a: object, **_k: object) -> Quote:
+        raise BrokerHttpError("alpaca down")
+
+    def yahoo(_symbol: str) -> Quote:
+        called["yahoo"] = True
+        return Quote(price=1, ts_utc=CLOCK, source="yahoo_chart_v8.regularMarket")
+
+    monkeypatch.setattr(alpaca_quotes, "_fetch_alpaca_quote", boom)
+    monkeypatch.setattr(alpaca_quotes, "_fetch_yahoo_quote", yahoo)
+    with pytest.raises(BrokerHttpError, match="alpaca down"):
+        alpaca_quotes.fetch_paper_quote("AAPL", environ={})
+    assert called["yahoo"] is False
+
+
+def _buy_signal():
+    from jev_trading_lab.risk.contracts import Signal, SignalSide
+
+    return Signal(
+        symbol="AAPL",
+        side=SignalSide.BUY,
+        asof_ts_us=datetime_to_utc_us(CLOCK),
+        strategy_id="paper",
+        signal_id="buy-1",
+        target_notional_micros=5_000_000_000,
+    )
+
+
+def _state():
+    from jev_trading_lab.risk.contracts import PortfolioRiskState
+
+    equity = 100_000_000_000
+    return PortfolioRiskState(
+        equity_micros=equity,
+        peak_equity_micros=equity,
+        day_start_equity_micros=equity,
+    )
+
+
+def test_stale_quote_is_fail_closed_for_buy_with_stale_quote(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("JEV_MAX_QUOTE_AGE_S", raising=False)
+    stale_ts = CLOCK - timedelta(seconds=61)
+    quote_payload = _load("alpaca-aapl-quote-normal.json")
+    trade_payload = _load("alpaca-aapl-trade-normal.json")
+    assert isinstance(quote_payload, dict) and isinstance(trade_payload, dict)
+    stamp = stale_ts.isoformat().replace("+00:00", "Z")
+    quote_payload["quote"]["t"] = stamp
+    trade_payload["trade"]["t"] = stamp
+    transport = ScriptedTransport(
+        [_json_response(200, quote_payload), _json_response(200, trade_payload)]
+    )
+    from jev_trading_lab.stocks.alpaca_quotes import quote_to_snapshot
+
+    quote = _provider(transport).get_quote("AAPL")
+    snapshot = quote_to_snapshot("AAPL", quote)
+    exporter = MetricsExporter()
+    age_s = (CLOCK - quote.ts_utc).total_seconds()
+    exporter.observe_quote_age("stocks", age_s)
+    verdict = DeterministicRiskLayer().evaluate(
+        _buy_signal(),
+        _state(),
+        snapshot,
+        now_ts_us=datetime_to_utc_us(CLOCK),
+    )
+    from jev_trading_lab.risk.contracts import RiskRejectionReason, RiskStatus
+
+    assert verdict.status is RiskStatus.REJECTED
+    assert verdict.reasons == (RiskRejectionReason.STALE_QUOTE,)
+    assert (
+        exporter.registry.get_sample_value(
+            "trader_quote_age_seconds_count", {"venue": "stocks"}
+        )
+        == 1.0
+    )
+
+
+def test_future_quote_beyond_two_seconds_is_fail_closed_for_buy() -> None:
+    future_ts = CLOCK + timedelta(microseconds=MAX_FUTURE_SKEW_US + 1)
+    quote_payload = _load("alpaca-aapl-quote-normal.json")
+    trade_payload = _load("alpaca-aapl-trade-normal.json")
+    assert isinstance(quote_payload, dict) and isinstance(trade_payload, dict)
+    stamp = future_ts.isoformat().replace("+00:00", "Z")
+    quote_payload["quote"]["t"] = stamp
+    trade_payload["trade"]["t"] = stamp
+    transport = ScriptedTransport(
+        [_json_response(200, quote_payload), _json_response(200, trade_payload)]
+    )
+    from jev_trading_lab.risk.contracts import RiskRejectionReason, RiskStatus
+    from jev_trading_lab.stocks.alpaca_quotes import quote_to_snapshot
+
+    quote = _provider(transport).get_quote("AAPL")
+    snapshot = quote_to_snapshot("AAPL", quote)
+    verdict = DeterministicRiskLayer().evaluate(
+        _buy_signal(),
+        _state(),
+        snapshot,
+        now_ts_us=datetime_to_utc_us(CLOCK),
+    )
+    assert verdict.status is RiskStatus.REJECTED
+    assert verdict.reasons == (RiskRejectionReason.FUTURE_QUOTE,)
+
+
+def test_missing_quote_is_fail_closed_for_buy() -> None:
+    from jev_trading_lab.risk.contracts import RiskRejectionReason, RiskStatus
+
+    verdict = DeterministicRiskLayer().evaluate(
+        _buy_signal(),
+        _state(),
+        None,
+        now_ts_us=datetime_to_utc_us(CLOCK),
+    )
+    assert verdict.status is RiskStatus.REJECTED
+    assert verdict.reasons == (RiskRejectionReason.MISSING_QUOTE,)
+
+
+def test_stocks_alpaca_quotes_does_not_import_llm_or_kalshi() -> None:
+    path = SRC / "stocks/alpaca_quotes.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for node in ast.walk(tree):
+        names: list[str] = []
+        if isinstance(node, ast.Import):
+            names.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names.append(node.module)
+        for name in names:
+            segments = name.split(".")
+            assert "llm" not in segments
+            assert "kalshi" not in segments
