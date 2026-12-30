@@ -1492,6 +1492,8 @@ class PortfolioLedger:
         self._unmodelled_corporate_actions: list[UnmodelledCorporateAction] = []
         self._delisting_exits: list[_DelistingExitRecord] = []
         self._scheduled_actions: list[CorporateAction] = []
+        self._broker_fill_cum: dict[str, int] = {}
+        self._broker_fills: dict[tuple[str, int], Fill] = {}
 
         if corporate_actions:
             self.schedule_corporate_actions(corporate_actions)
@@ -1666,6 +1668,192 @@ class PortfolioLedger:
             cost_basis_micros=0,
             gross_cost_basis_micros=0,
         )
+
+    def apply_broker_fill(
+        self,
+        *,
+        client_order_id: str,
+        instrument_id: str,
+        side: Side,
+        qty_units: int,
+        px_micros: int,
+        asof_ts: int,
+        partial: bool = False,
+        cum_filled_units: int | None = None,
+    ) -> Fill:
+        """Apply one paper-broker fill at the reported price with zero extra fees."""
+        checked_id = _require_nonempty_str(client_order_id, name="client_order_id")
+        checked_instrument = _require_nonempty_str(instrument_id, name="instrument_id")
+        _require_choice(side, name="side", allowed=_VALID_SIDES)
+        fill_qty = _require_int(qty_units, name="qty_units", minimum=1)
+        price = _require_int(px_micros, name="px_micros", minimum=1)
+        ts = _require_ts(asof_ts, name="asof_ts")
+        _require_bool(partial, name="partial")
+        if cum_filled_units is not None:
+            cum = _require_int(cum_filled_units, name="cum_filled_units", minimum=1)
+            previous = self._broker_fill_cum.get(checked_id, 0)
+            if cum <= previous:
+                replayed = self._broker_fills.get((checked_id, previous))
+                if replayed is None:
+                    raise ValueError("broker fill replay is missing the original fill")
+                return replayed
+            if cum - previous != fill_qty:
+                raise ValueError("qty_units must equal the cumulative fill delta")
+        if self._asof_ts is not None and ts < self._asof_ts:
+            raise ValueError(
+                "broker fill asof_ts cannot move backwards relative to ledger asof_ts"
+            )
+        notional_micros = _notional_micros(fill_qty, price)
+        if side == "BUY":
+            total_debit = notional_micros
+            if total_debit > self._cash_micros:
+                raise ValueError("insufficient_cash")
+            existing = self.get_position(checked_instrument)
+            new_qty = _require_int(
+                existing.qty_units + fill_qty, name="qty_units", minimum=1
+            )
+            new_basis = _require_int(
+                existing.cost_basis_micros + total_debit,
+                name="cost_basis_micros",
+                minimum=0,
+            )
+            new_gross_basis = _require_int(
+                existing.gross_cost_basis_micros + notional_micros,
+                name="gross_cost_basis_micros",
+                minimum=0,
+            )
+            self._cash_micros = _require_int(
+                self._cash_micros - total_debit, name="cash_micros", minimum=0
+            )
+            self._positions[checked_instrument] = Position(
+                instrument_id=checked_instrument,
+                qty_units=new_qty,
+                cost_basis_micros=new_basis,
+                gross_cost_basis_micros=new_gross_basis,
+                stop_micros=existing.stop_micros,
+                horizon_bars=existing.horizon_bars,
+            )
+            existing_meta = self._position_meta.get(checked_instrument)
+            if existing_meta is None:
+                self._position_meta[checked_instrument] = _PositionLifecycle(
+                    entry_ts=ts,
+                    stop_set_asof_ts=None,
+                    bars_held=0,
+                    entry_qty_units=fill_qty,
+                    entry_cost_micros=total_debit,
+                    entry_gross_cost_micros=notional_micros,
+                    entry_fees_micros=0,
+                )
+            else:
+                existing_meta.entry_qty_units = _require_int(
+                    existing_meta.entry_qty_units + fill_qty,
+                    name="entry_qty_units",
+                    minimum=1,
+                )
+                existing_meta.entry_cost_micros = _require_int(
+                    existing_meta.entry_cost_micros + total_debit,
+                    name="entry_cost_micros",
+                    minimum=0,
+                )
+                existing_meta.entry_gross_cost_micros = _require_int(
+                    existing_meta.entry_gross_cost_micros + notional_micros,
+                    name="entry_gross_cost_micros",
+                    minimum=0,
+                )
+            exit_reason: ExitReason | None = None
+        else:
+            existing = self.get_position(checked_instrument)
+            if fill_qty > existing.qty_units:
+                raise ValueError("insufficient_position")
+            if fill_qty == existing.qty_units:
+                removed_basis = existing.cost_basis_micros
+                removed_gross_basis = existing.gross_cost_basis_micros
+                remaining_qty = 0
+                remaining_basis = 0
+                remaining_gross_basis = 0
+            else:
+                removed_basis = round_half_to_even(
+                    existing.cost_basis_micros * fill_qty,
+                    existing.qty_units,
+                )
+                removed_gross_basis = round_half_to_even(
+                    existing.gross_cost_basis_micros * fill_qty,
+                    existing.qty_units,
+                )
+                remaining_qty = existing.qty_units - fill_qty
+                remaining_basis = existing.cost_basis_micros - removed_basis
+                remaining_gross_basis = (
+                    existing.gross_cost_basis_micros - removed_gross_basis
+                )
+            self._cash_micros = _require_int(
+                self._cash_micros + notional_micros, name="cash_micros"
+            )
+            self._realized_pnl_micros = _require_int(
+                self._realized_pnl_micros + (notional_micros - removed_basis),
+                name="realized_pnl_micros",
+            )
+            self._gross_realized_pnl_micros = _require_int(
+                self._gross_realized_pnl_micros
+                + (notional_micros - removed_gross_basis),
+                name="gross_realized_pnl_micros",
+            )
+            if remaining_qty == 0:
+                self._positions.pop(checked_instrument, None)
+                self._position_meta.pop(checked_instrument, None)
+            else:
+                self._positions[checked_instrument] = Position(
+                    instrument_id=checked_instrument,
+                    qty_units=remaining_qty,
+                    cost_basis_micros=remaining_basis,
+                    gross_cost_basis_micros=remaining_gross_basis,
+                    stop_micros=existing.stop_micros,
+                    horizon_bars=existing.horizon_bars,
+                )
+            exit_reason = "signal"
+        self._last_mark_micros[checked_instrument] = price
+        self._asof_ts = ts
+        next_seq = self._event_seq + 1
+        fill_digest = canonical_hash(
+            "ledger_fill",
+            {
+                "bar_ts": ts,
+                "client_order_id": checked_id,
+                "event_seq": next_seq,
+                "exit_reason": exit_reason,
+                "instrument_id": checked_instrument,
+                "px_micros": price,
+                "qty_units": fill_qty,
+                "side": side,
+            },
+        )
+        fill = Fill(
+            fill_id=f"fill-{fill_digest[:16]}",
+            client_order_id=checked_id,
+            instrument_id=checked_instrument,
+            side=side,
+            bar_ts=ts,
+            qty_units=fill_qty,
+            ref_px_micros=price,
+            px_micros=price,
+            notional_micros=notional_micros,
+            commission_micros=0,
+            reg_fee_micros=0,
+            slippage_micros=0,
+            partial=partial,
+            liquidity="taker",
+            exit_reason=exit_reason,
+        )
+        self._fills.append(fill)
+        if cum_filled_units is not None:
+            self._broker_fill_cum[checked_id] = cum_filled_units
+            self._broker_fills[(checked_id, cum_filled_units)] = fill
+        self._append_event(
+            event_type="FILL",
+            asof_ts=ts,
+            instrument_id=checked_instrument,
+            payload=fill.to_canonical(),
+        )
+        return fill
 
     def position_bars_held(self, instrument_id: str) -> int:
         """Return completed bars held since entry fill for an open position (or 0)."""

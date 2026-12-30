@@ -167,6 +167,49 @@ services:
       retries: 6
       start_period: 10s
 
+  paper-trader:
+    <<: *hardening
+    profiles: ["paper"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        TRADER_IMAGE_TAG: ${TRADER_IMAGE_TAG:?set TRADER_IMAGE_TAG to the git SHA}
+    image: jev-trading-lab/trader:${TRADER_IMAGE_TAG:?set TRADER_IMAGE_TAG to the git SHA}
+    command:
+      - jev-lab
+      - paper
+      - run
+      - --strategy
+      - baseline
+      - --mlflow-run-id
+      - ${JEV_MLFLOW_RUN_ID:?set JEV_MLFLOW_RUN_ID}
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /run/jev-secrets
+    environment:
+      TRADER_PG_HOST: postgres
+      TRADER_PG_PORT: "5432"
+      TRADER_PG_DATABASE: trader
+      TRADER_APP_PASSWORD_FILE: /run/secrets/trader_app_password
+      ALPACA_API_KEY_ID_FILE: /run/secrets/alpaca_api_key_id
+      ALPACA_API_SECRET_KEY_FILE: /run/secrets/alpaca_api_secret_key
+      JEV_QUOTE_PROVIDER: alpaca
+      JEV_PAPER_HALT_FILE: /var/lib/jev-trading-lab/PAPER_HALT
+      JEV_PAPER_HEARTBEAT_FILE: /var/lib/jev-trading-lab/paper-heartbeat.json
+      JEV_PAPER_STRATEGY_ID: paper-swing
+      JEV_MLFLOW_RUN_ID: ${JEV_MLFLOW_RUN_ID:?set JEV_MLFLOW_RUN_ID}
+    secrets:
+      - trader_app_password
+    volumes:
+      - paper-state:/var/lib/jev-trading-lab
+      - ${SECRETS_DIR:-./secrets}/alpaca_api_key_id:/run/secrets/alpaca_api_key_id:ro
+      - ${SECRETS_DIR:-./secrets}/alpaca_api_secret_key:/run/secrets/alpaca_api_secret_key:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   prometheus:
     <<: *hardening
     image: prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
@@ -242,3 +285,4 @@ volumes:
   mlflow-artifacts:
   prometheus-data:
   grafana-data:
+  paper-state:

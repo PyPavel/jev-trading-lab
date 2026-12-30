@@ -39,6 +39,8 @@ kalshi = typer.Typer(
     help="Read-only Kalshi demo market collector.", no_args_is_help=True
 )
 app.add_typer(kalshi, name="kalshi")
+paper = typer.Typer(help="Paper execution loop controls.", no_args_is_help=True)
+app.add_typer(paper, name="paper")
 
 
 @app.callback()
@@ -494,6 +496,249 @@ def kalshi_collect(
             separators=(",", ":"),
         )
     )
+
+
+def _resolve_paper_pg_dsn() -> str:
+    from urllib.parse import quote
+
+    dsn = os.environ.get("TRADER_PG_DSN", "").strip()
+    if dsn:
+        return dsn
+    password_file = os.environ.get(
+        "TRADER_APP_PASSWORD_FILE", "/run/secrets/trader_app_password"
+    )
+    try:
+        password = Path(password_file).read_text(encoding="utf-8").strip()
+    except OSError:
+        password = ""
+    if not password:
+        return ""
+    host = os.environ.get("TRADER_PG_HOST", "postgres")
+    port = os.environ.get("TRADER_PG_PORT", "5432")
+    database = os.environ.get("TRADER_PG_DATABASE", "trader")
+    return (
+        f"postgresql://{quote('trader_app', safe='')}:"
+        f"{quote(password, safe='')}@{host}:{port}/{database}"
+    )
+
+
+def _paper_halt_controller() -> object:
+    from jev_trading_lab.paper.halt import (
+        InMemoryHaltStore,
+        PaperHaltController,
+        PostgresHaltStore,
+    )
+
+    halt_file = os.environ.get("JEV_PAPER_HALT_FILE")
+    dsn = _resolve_paper_pg_dsn()
+    if dsn:
+        return PaperHaltController(PostgresHaltStore(dsn), halt_file=halt_file)
+    return PaperHaltController(InMemoryHaltStore(), halt_file=halt_file)
+
+
+@paper.command("halt")
+def paper_halt(
+    reason: Annotated[str, typer.Option("--reason", help="Operator halt reason.")],
+) -> None:
+    """Latch operator HALT. Takes effect on the next loop poll."""
+    controller = _paper_halt_controller()
+    controller.halt(reason, source="operator")  # type: ignore[attr-defined]
+    typer.echo(json.dumps({"halted": True}, sort_keys=True, separators=(",", ":")))
+
+
+@paper.command("resume")
+def paper_resume(
+    reason: Annotated[str, typer.Option("--reason", help="Operator resume reason.")],
+    ack_reconcile: Annotated[
+        bool,
+        typer.Option(
+            "--ack-reconcile",
+            help="Acknowledge a reconcile HALT before clearing the latch.",
+        ),
+    ] = False,
+) -> None:
+    """Clear the operator HALT latch."""
+    from jev_trading_lab.paper.halt import HaltResumeError, HaltStoreError
+
+    controller = _paper_halt_controller()
+    try:
+        stored = controller.resume(  # type: ignore[attr-defined]
+            reason, source="operator", ack_reconcile=ack_reconcile
+        )
+    except (HaltResumeError, HaltStoreError) as error:
+        typer.echo(f"paper resume failed: {error}", err=True)
+        raise typer.Exit(code=1) from None
+    if stored is None:
+        typer.echo("paper resume: no active HALT")
+        return
+    typer.echo(json.dumps({"halted": False}, sort_keys=True, separators=(",", ":")))
+
+
+@paper.command("status")
+def paper_status() -> None:
+    """Print halt state and the latest heartbeat if present."""
+    from jev_trading_lab.paper.loop import read_heartbeat
+
+    controller = _paper_halt_controller()
+    payload: dict[str, object] = {
+        "halted": controller.is_halted(),  # type: ignore[attr-defined]
+    }
+    heartbeat = os.environ.get("JEV_PAPER_HEARTBEAT_FILE")
+    if heartbeat:
+        try:
+            payload["heartbeat"] = dict(read_heartbeat(heartbeat))
+        except OSError:
+            payload["heartbeat"] = None
+    typer.echo(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+
+
+@paper.command("run")
+def paper_run(
+    symbol: Annotated[
+        list[str] | None,
+        typer.Option("--symbol", help="Symbols to trade. Repeatable."),
+    ] = None,
+    strategy: Annotated[
+        str,
+        typer.Option("--strategy", help="baseline or llm."),
+    ] = "llm",
+    live_llm: Annotated[
+        bool,
+        typer.Option("--live-llm", help="Allow a live LLM call. Off by default."),
+    ] = False,
+    cycles: Annotated[
+        int | None,
+        typer.Option("--cycles", min=1, help="Optional finite poll count."),
+    ] = None,
+    mlflow_run_id: Annotated[
+        str,
+        typer.Option("--mlflow-run-id", help="Strategy MLflow run id."),
+    ] = "",
+) -> None:
+    """Run the paper loop. LLM defaults to mock/replay; live calls need --live-llm."""
+    from datetime import UTC, datetime
+
+    from jev_trading_lab.broker.alpaca_paper import AlpacaPaperAdapter
+    from jev_trading_lab.paper.equity import PostgresEquityStore
+    from jev_trading_lab.paper.halt import PaperHaltController, PostgresHaltStore
+    from jev_trading_lab.paper.journal import PostgresPaperJournal
+    from jev_trading_lab.paper.lock import PaperLoopLock, PaperLoopLockError
+    from jev_trading_lab.paper.loop import (
+        BaselineSignalProvider,
+        PaperLoop,
+        PaperLoopConfig,
+        PaperLoopError,
+        QuoteProvider,
+    )
+    from jev_trading_lab.risk.contracts import QuoteSnapshot, Signal
+    from jev_trading_lab.risk.layer import DeterministicRiskLayer
+    from jev_trading_lab.risk.state_store import PostgresRiskStateStore
+    from jev_trading_lab.stocks.alpaca_quotes import fetch_paper_snapshot
+
+    if live_llm:
+        typer.echo("paper run failed: live LLM is not configured", err=True)
+        raise typer.Exit(code=1)
+    run_id = mlflow_run_id or os.environ.get("JEV_MLFLOW_RUN_ID", "")
+    if not run_id:
+        typer.echo("paper run failed: mlflow_run_id is required", err=True)
+        raise typer.Exit(code=1)
+    dsn = _resolve_paper_pg_dsn()
+    if not dsn:
+        typer.echo("paper run failed: database secret file is required", err=True)
+        raise typer.Exit(code=1)
+    from jev_trading_lab.paper.schema import PaperSchemaError, require_paper_schema
+
+    try:
+        require_paper_schema(dsn)
+    except PaperSchemaError as error:
+        typer.echo(f"paper run failed: {error}", err=True)
+        raise typer.Exit(code=1) from None
+    symbols = tuple(symbol) if symbol else ("AAPL",)
+    strategy_id = os.environ.get("JEV_PAPER_STRATEGY_ID", "paper-swing")
+
+    def clock() -> datetime:
+        return datetime.now(UTC)
+
+    class _SharedClockQuotes:
+        def get_snapshot(self, requested: str) -> QuoteSnapshot | None:
+            return fetch_paper_snapshot(requested, clock=clock)
+
+    class _LlmSignals:
+        def __init__(self) -> None:
+            from jev_trading_lab.llm.client import LLMRequest, LLMSignalClient
+
+            self._client = LLMSignalClient()
+            self._request_cls = LLMRequest
+
+        def generate(
+            self,
+            *,
+            symbol: str,
+            asof_ts_us: int,
+            quote: QuoteSnapshot | None,
+        ) -> Signal | None:
+            if quote is None:
+                return None
+            request = self._request_cls(
+                model="offline-mock",
+                model_version="v1",
+                prompt="Emit one strict JSON paper signal.",
+                input_payload={
+                    "asof_ts_us": asof_ts_us,
+                    "strategy_id": strategy_id,
+                    "symbol": symbol,
+                },
+                asof_ts_us=asof_ts_us,
+            )
+            result = self._client.generate_signal(request)
+            return result.signal
+
+    quotes: QuoteProvider = _SharedClockQuotes()
+    if strategy == "baseline":
+        signals: object = BaselineSignalProvider(strategy_id=strategy_id)
+    elif strategy == "llm":
+        signals = _LlmSignals()
+    else:
+        typer.echo("paper run failed: strategy must be baseline or llm", err=True)
+        raise typer.Exit(code=1)
+
+    halt_file = os.environ.get("JEV_PAPER_HALT_FILE")
+    heartbeat = os.environ.get(
+        "JEV_PAPER_HEARTBEAT_FILE", "/var/lib/jev-trading-lab/paper-heartbeat.json"
+    )
+    lock = PaperLoopLock(dsn)
+    try:
+        lock.acquire()
+    except PaperLoopLockError as error:
+        typer.echo(f"paper run failed: {error}", err=True)
+        raise typer.Exit(code=1) from None
+    try:
+        loop = PaperLoop(
+            config=PaperLoopConfig(
+                symbols=symbols,
+                strategy_id=strategy_id,
+                mlflow_run_id=run_id,
+                heartbeat_path=heartbeat,
+                poll_interval_s=int(os.environ.get("JEV_PAPER_POLL_INTERVAL_S", "1")),
+                reconcile_interval_s=int(
+                    os.environ.get("JEV_PAPER_RECONCILE_INTERVAL_S", "300")
+                ),
+            ),
+            clock=clock,
+            quotes=quotes,
+            signals=signals,  # type: ignore[arg-type]
+            broker=AlpacaPaperAdapter(),
+            journal=PostgresPaperJournal(dsn),
+            halt=PaperHaltController(PostgresHaltStore(dsn), halt_file=halt_file),
+            risk=DeterministicRiskLayer(store=PostgresRiskStateStore(dsn)),
+            equity_store=PostgresEquityStore(dsn),
+        )
+        loop.run_forever(cycles=cycles)
+    except PaperLoopError as error:
+        typer.echo(f"paper run failed: {error}", err=True)
+        raise typer.Exit(code=1) from None
+    finally:
+        lock.release()
 
 
 def main() -> None:
