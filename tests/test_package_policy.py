@@ -315,6 +315,7 @@ _APPROVED_SOURCE_DIRS = frozenset(
         "src/jev_trading_lab/persistence/schema",
         "src/jev_trading_lab/polymarket",
         "src/jev_trading_lab/risk",
+        "src/jev_trading_lab/paper",
         "src/jev_trading_lab/stocks",
     }
 )
@@ -419,6 +420,18 @@ _APPROVED_SOURCE_HASHES = {
     ),
     "src/jev_trading_lab/kalshi/collector.py": (
         "b3fa2d2a8c1259f818fb82ca30df3337cb31101ae3a75fd0502a9dc707587141"
+    ),
+    "src/jev_trading_lab/paper/__init__.py": (
+        "dbc80f215df0a409ccc9dfd1a386d0e0172f30bd3d4f723c43ef6cee4794296c"
+    ),
+    "src/jev_trading_lab/paper/halt.py": (
+        "a14fb0b7976a63bde1c83ef1ee47469295aea6b69469214f81e0fdb7e301b7cc"
+    ),
+    "src/jev_trading_lab/paper/journal.py": (
+        "5374dc8318308010dd8fe52754c27fe81726ed8ef855d63e9411c78ce481a4f7"
+    ),
+    "src/jev_trading_lab/paper/reconcile.py": (
+        "bfd2ab4c26ab172e6eeb9ed4e6aec6ce3b2e6bcce05cc9cae9b2572ddc380af0"
     ),
     "src/jev_trading_lab/llm/__init__.py": (
         "8e9d86b683efdf6546d38e45a4aa74ec73f5df50087816f863d7f52114351d4b"
@@ -526,7 +539,7 @@ _APPROVED_SOURCE_HASHES = {
         "47549384d0ac5349e974d9c72796b1a48c439b574630a4b1001d6b48b17d0156"
     ),
     "src/jev_trading_lab/stocks/alpaca_quotes.py": (
-        "9147431b9ed9acc0a352ac6f5a0299726584f405369dc027f6971bd378f23386"
+        "f49630c1cef8900c5ffec071ad22a665760116a184e27b470db74993190836ff"
     ),
     "src/jev_trading_lab/stocks/calendar.py": (
         "93e6c1c5ba09a14eeed7187a776fa09dd030dbd28328c5adc1bd9ad04e4a0436"
@@ -547,7 +560,7 @@ _APPROVED_SOURCE_HASHES = {
         "9da5b7958988b100e12f1d97a1048088d1d258e149f21c45f95b9117176c24e1"
     ),
     "src/jev_trading_lab/stocks/slice.py": (
-        "0caf9f4e0c00c0a79847ffcefb499c4ff35b3e06557fc918ca1ef23925ba8986"
+        "53955722580f2228ec24fba12c639aec1da54963e202598e076f4cab185cd7c2"
     ),
     "src/jev_trading_lab/trial_registry.py": (
         "30d79c07ca65454e85c80c5da493fd143e956f2573640c6dcf2737449a543ada"
@@ -628,10 +641,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "b86b1458bcc3e9945fa222144898c8cf7c9581a31b32d4e600c928d3cf785214"
+    "7b12f04f52c7751f3e1dfab8d44de67b5bd4562b2a5f48aad0df52321cd1649e"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "885e6ba6a7cbe7076871043fdbbcb2ebf58d1e68394d061f20570a8eb2f96197"
+    "426ed1118309eb64b4f826f072e9a1f7fc1f14b32a30c774555cc44ab9e59173"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "cryptography>=43,<51",
@@ -1984,6 +1997,10 @@ def test_built_artifacts_exclude_repository_and_host_junk(tmp_path: Path) -> Non
         "jev_trading_lab/kalshi/__init__.py",
         "jev_trading_lab/kalshi/client.py",
         "jev_trading_lab/kalshi/collector.py",
+        "jev_trading_lab/paper/__init__.py",
+        "jev_trading_lab/paper/halt.py",
+        "jev_trading_lab/paper/journal.py",
+        "jev_trading_lab/paper/reconcile.py",
         "jev_trading_lab/llm/__init__.py",
         "jev_trading_lab/llm/budget.py",
         "jev_trading_lab/llm/cache.py",

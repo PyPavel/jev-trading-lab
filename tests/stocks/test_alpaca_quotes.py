@@ -157,6 +157,7 @@ def test_naive_timestamp_is_rejected_with_dictionary_reason() -> None:
         "0001-01-01T00:00:00Z",
         "0001-01-01T00:00:00+05:00",
         "0001-01-01T00:00:00-05:00",
+        "0002-01-01T02:00:00+05:00",
     ),
 )
 def test_sentinel_timestamp_any_offset_is_rejected(stamp: str) -> None:
@@ -856,6 +857,34 @@ def test_future_skew_boundary_is_exactly_two_seconds(
     assert "future" in caught.value.reasons
 
 
+def test_non_utc_clock_is_rejected() -> None:
+    from datetime import timedelta, timezone
+
+    from jev_trading_lab.stocks.alpaca_quotes import parse_latest_quote_and_trade
+
+    quote_payload = json.loads(
+        json.dumps(_load("alpaca-aapl-quote-normal.json")), parse_float=Decimal
+    )
+    trade_payload = json.loads(
+        json.dumps(_load("alpaca-aapl-trade-normal.json")), parse_float=Decimal
+    )
+    eastern = timezone(timedelta(hours=-5))
+    with pytest.raises(ValueError, match="UTC"):
+        parse_latest_quote_and_trade(
+            "AAPL",
+            quote_payload,
+            trade_payload,
+            clock=lambda: datetime(2026, 12, 8, 11, 52, 40, tzinfo=eastern),
+        )
+    transport = ScriptedTransport(_ok_pair())
+    with pytest.raises(ValueError, match="UTC"):
+        _provider(transport).get_quote(
+            "AAPL",
+            clock=lambda: datetime(2026, 12, 8, 11, 52, 40, tzinfo=eastern),
+        )
+    assert transport.calls == []
+
+
 def test_naive_clock_is_rejected() -> None:
     from jev_trading_lab.stocks.alpaca_quotes import parse_latest_quote_and_trade
 
@@ -1006,6 +1035,54 @@ def test_yahoo_naive_clock_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
             provider="yahoo",
             clock=lambda: datetime(2026, 12, 8, 16, 52, 40),
         )
+
+
+def test_yahoo_non_utc_clock_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import timedelta, timezone
+
+    from jev_trading_lab.stocks import alpaca_quotes
+    from jev_trading_lab.stocks import slice as stock_slice
+
+    called = {"urlopen": False}
+
+    def boom(*_a: object, **_k: object) -> object:
+        called["urlopen"] = True
+        raise AssertionError("Yahoo request must not run for a non-UTC clock")
+
+    monkeypatch.setattr(stock_slice.urllib.request, "urlopen", boom)
+    eastern = timezone(timedelta(hours=-5))
+    with pytest.raises(ValueError, match="UTC"):
+        alpaca_quotes.fetch_paper_quote(
+            "AAPL",
+            provider="yahoo",
+            clock=lambda: datetime(2026, 12, 8, 11, 52, 40, tzinfo=eastern),
+        )
+    with pytest.raises(ValueError, match="UTC"):
+        stock_slice._fetch_quote(
+            "AAPL",
+            clock=lambda: datetime(2026, 12, 8, 11, 52, 40, tzinfo=eastern),
+        )
+    assert called["urlopen"] is False
+
+
+def test_yahoo_invalid_clock_is_rejected_before_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jev_trading_lab.stocks import slice as stock_slice
+
+    called = {"urlopen": False}
+
+    def boom(*_a: object, **_k: object) -> object:
+        called["urlopen"] = True
+        raise AssertionError("Yahoo request must not run for an invalid clock")
+
+    monkeypatch.setattr(stock_slice.urllib.request, "urlopen", boom)
+    with pytest.raises(ValueError, match="clock"):
+        stock_slice._fetch_quote(
+            "AAPL",
+            clock=lambda: datetime(2026, 12, 8, 16, 52, 40),
+        )
+    assert called["urlopen"] is False
 
 
 def test_stocks_alpaca_quotes_does_not_import_llm_or_kalshi() -> None:

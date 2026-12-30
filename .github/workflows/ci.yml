@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "885e6ba6a7cbe7076871043fdbbcb2ebf58d1e68394d061f20570a8eb2f96197  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "426ed1118309eb64b4f826f072e9a1f7fc1f14b32a30c774555cc44ab9e59173  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
@@ -86,7 +86,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "885e6ba6a7cbe7076871043fdbbcb2ebf58d1e68394d061f20570a8eb2f96197  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "426ed1118309eb64b4f826f072e9a1f7fc1f14b32a30c774555cc44ab9e59173  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
@@ -101,7 +101,9 @@ jobs:
           TRADER_PG_DSN=postgresql://postgres@127.0.0.1:5432/postgres
           uv run pytest tests/trial_registry/test_postgres_guards.py
           tests/metrics/test_smoke_backtest.py
-          tests/risk/test_state_store.py -q
+          tests/risk/test_state_store.py
+          tests/paper/test_postgres_journal.py
+          tests/paper/test_lifecycle_guard.py -q
   prometheus-rules:
     runs-on: ubuntu-latest
     steps:
@@ -109,7 +111,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "885e6ba6a7cbe7076871043fdbbcb2ebf58d1e68394d061f20570a8eb2f96197  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "426ed1118309eb64b4f826f072e9a1f7fc1f14b32a30c774555cc44ab9e59173  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
