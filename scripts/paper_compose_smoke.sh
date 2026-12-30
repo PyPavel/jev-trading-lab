@@ -46,13 +46,27 @@ for _ in $(seq 1 40); do
   sleep 2
 done
 
+pg_psql() {
+  # Read the Compose secret inside the container and pass it via PGPASSFILE.
+  # Do not put the password in the host environment or on the psql argv.
+  docker compose exec -T postgres sh -c '
+    set -eu
+    umask 077
+    pgpass=/tmp/jev-paper-smoke.pgpass
+    pass=$(tr -d "\r\n" < /run/pg-secrets/postgres_password)
+    printf "127.0.0.1:5432:*:postgres:%s\n" "$pass" > "$pgpass"
+    PGPASSFILE="$pgpass" psql -h 127.0.0.1 -U postgres -d trader -v ON_ERROR_STOP=1
+    rm -f "$pgpass"
+  '
+}
+
 for sql in \
   migrations/001_trial_registry.sql \
   migrations/002_paper_risk_state.sql \
   migrations/003_paper_journal.sql \
   migrations/004_paper_equity_state.sql
 do
-  docker compose exec -T postgres psql -U postgres -d trader -v ON_ERROR_STOP=1 < "$sql"
+  pg_psql < "$sql"
 done
 
 set +e

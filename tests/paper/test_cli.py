@@ -32,6 +32,9 @@ def test_paper_halt_resume_status_use_halt_file(
     resumed = runner.invoke(app, ["paper", "resume", "--reason", "clear"])
     assert resumed.exit_code == 0
     assert halt_file.exists() is False
+    noop = runner.invoke(app, ["paper", "resume", "--reason", "again"])
+    assert noop.exit_code == 0
+    assert "no active HALT" in noop.output
 
 
 def test_paper_run_rejects_password_env_fallback(
@@ -137,10 +140,33 @@ def test_paper_status_and_resume_see_postgres_halt(
     status = runner.invoke(app, ["paper", "status"])
     assert status.exit_code == 0
     assert '"halted":true' in status.output.replace(" ", "")
-    resumed = runner.invoke(app, ["paper", "resume", "--reason", "clear"])
+    refused = runner.invoke(app, ["paper", "resume", "--reason", "clear"])
+    assert refused.exit_code == 1
+    still_halted = runner.invoke(app, ["paper", "status"])
+    assert '"halted":true' in still_halted.output.replace(" ", "")
+    resumed = runner.invoke(
+        app, ["paper", "resume", "--reason", "clear", "--ack-reconcile"]
+    )
     assert resumed.exit_code == 0
     cleared = runner.invoke(app, ["paper", "status"])
     assert '"halted":false' in cleared.output.replace(" ", "")
+    noop = runner.invoke(app, ["paper", "resume", "--reason", "again"])
+    assert noop.exit_code == 0
+    assert "no active HALT" in noop.output
+    commands = subprocess.run(
+        [
+            "psql",
+            target,
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-tAc",
+            "SELECT count(*) FROM public.paper_halt_command",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert commands.stdout.strip() == "2"
     subprocess.run(
         [
             "psql",

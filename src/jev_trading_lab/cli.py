@@ -549,10 +549,28 @@ def paper_halt(
 @paper.command("resume")
 def paper_resume(
     reason: Annotated[str, typer.Option("--reason", help="Operator resume reason.")],
+    ack_reconcile: Annotated[
+        bool,
+        typer.Option(
+            "--ack-reconcile",
+            help="Acknowledge a reconcile HALT before clearing the latch.",
+        ),
+    ] = False,
 ) -> None:
     """Clear the operator HALT latch."""
+    from jev_trading_lab.paper.halt import HaltResumeError, HaltStoreError
+
     controller = _paper_halt_controller()
-    controller.resume(reason, source="operator")  # type: ignore[attr-defined]
+    try:
+        stored = controller.resume(  # type: ignore[attr-defined]
+            reason, source="operator", ack_reconcile=ack_reconcile
+        )
+    except (HaltResumeError, HaltStoreError) as error:
+        typer.echo(f"paper resume failed: {error}", err=True)
+        raise typer.Exit(code=1) from None
+    if stored is None:
+        typer.echo("paper resume: no active HALT")
+        return
     typer.echo(json.dumps({"halted": False}, sort_keys=True, separators=(",", ":")))
 
 

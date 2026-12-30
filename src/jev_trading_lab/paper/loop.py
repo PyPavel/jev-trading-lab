@@ -223,6 +223,7 @@ class PaperLoop:
         self._alert_hook = alert_hook
         self._halt_processed_sessions: set[str] = set()
         self._fill_avg_micros: dict[str, int] = {}
+        self._resume_reconcile_pending = False
 
     @property
     def ledger(self) -> PortfolioLedger:
@@ -259,6 +260,7 @@ class PaperLoop:
         if not result.matched:
             raise PaperLoopError("reconciliation failed")
         self._started = True
+        self._resume_reconcile_pending = self._halt.is_halted()
         self._persist_equity(now_us)
         self._write_heartbeat(now_us)
 
@@ -267,7 +269,17 @@ class PaperLoop:
         if not self._started:
             self.start()
         now_us = self.now_us()
-        self._maybe_reconcile(now_us)
+        if self._halt.is_halted():
+            self._resume_reconcile_pending = True
+            self._maybe_reconcile(now_us)
+        elif self._resume_reconcile_pending:
+            result = self._reconcile(now_us)
+            self._resume_reconcile_pending = False
+            if not result.matched:
+                self._resume_reconcile_pending = True
+                raise PaperLoopError("reconciliation failed")
+        else:
+            self._maybe_reconcile(now_us)
         self._recover_unresolved(now_us)
         self._poll_open_orders(now_us)
         self._maybe_signal(now_us)

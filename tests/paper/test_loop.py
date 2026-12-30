@@ -50,6 +50,7 @@ def _loop(
     halt: PaperHaltController | None = None,
     crash_at: str | None = None,
     risk: DeterministicRiskLayer | None = None,
+    reconcile_interval_s: int = 300,
 ) -> tuple[PaperLoop, FakeBroker, InMemoryPaperJournal, PaperHaltController]:
     resolved_broker = broker if broker is not None else FakeBroker()
     resolved_journal = journal if journal is not None else InMemoryPaperJournal()
@@ -72,6 +73,7 @@ def _loop(
             heartbeat_path=tmp_path / "heartbeat.json",
             crash_at=crash_at,  # type: ignore[arg-type]
             poll_interval_s=0,
+            reconcile_interval_s=reconcile_interval_s,
         ),
         clock=clock,
         quotes=resolved_quotes,
@@ -300,3 +302,53 @@ def test_operator_halt_blocks_entries_within_one_poll(tmp_path: Path) -> None:
     halt.resume("resume")
     loop.run_once()
     assert journal.load()[0].event_type == "ORDER_INTENT"
+
+
+def test_resume_reconciles_before_first_entry(tmp_path: Path) -> None:
+    clock = MutableClock(AFTER_CLOSE)
+    loop, broker, journal, halt = _loop(
+        tmp_path, clock=clock, reconcile_interval_s=3600
+    )
+    loop.start()
+    halt.halt("operator", source="operator")
+    loop.run_once()
+    halt.resume("resume")
+    broker.positions["AAPL"] = QTY
+    with pytest.raises(PaperLoopError, match="reconciliation"):
+        loop.run_once()
+    assert halt.is_halted() is True
+    assert journal.load() == ()
+    assert broker.submit_ids == []
+
+
+def test_loop_treats_identical_journal_append_as_success(tmp_path: Path) -> None:
+    from jev_trading_lab.paper.journal import PaperOrderEvent
+
+    class IdempotentJournal(InMemoryPaperJournal):
+        def append(self, event: PaperOrderEvent) -> PaperOrderEvent:
+            loaded = self.load()
+            if loaded:
+                last = loaded[-1]
+                if (
+                    last.event_type == event.event_type
+                    and last.client_order_id == event.client_order_id
+                    and last.filled_quantity_micros == event.filled_quantity_micros
+                    and last.quantity_micros == event.quantity_micros
+                    and last.symbol == event.symbol
+                    and last.side == event.side
+                ):
+                    return last
+            return super().append(event)
+
+    clock = MutableClock(AFTER_CLOSE)
+    journal = IdempotentJournal()
+    loop, broker, _journal, _halt = _loop(tmp_path, clock=clock, journal=journal)
+    loop.start()
+    loop.run_once()
+    clock.now = AT_OPEN
+    loop.run_once()
+    filled = journal.load()
+    assert any(event.event_type == "FILL" for event in filled)
+    assert broker.submit_ids
+    loop.run_once()
+    assert fold_journal(journal.load()).orders
