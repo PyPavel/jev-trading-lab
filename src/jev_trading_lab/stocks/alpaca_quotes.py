@@ -16,17 +16,15 @@ from typing import Final, NoReturn
 from urllib.parse import quote, urlencode
 
 from jev_trading_lab.broker.adapter import normalize_symbol
-from jev_trading_lab.broker.alpaca_paper import (
+from jev_trading_lab.broker.credentials import (
     DEFAULT_KEY_ID_FILE,
     DEFAULT_SECRET_FILE,
     KEY_ID_FILE_ENV,
     SECRET_FILE_ENV,
     AlpacaCredentials,
     load_alpaca_credentials,
-    load_broker_json,
 )
-from jev_trading_lab.broker.http import (
-    DATA_ALLOWED_HOSTS,
+from jev_trading_lab.broker.data_transport import (
     DATA_BASE_URL,
     BrokerAuthError,
     BrokerConfigError,
@@ -38,10 +36,11 @@ from jev_trading_lab.broker.http import (
     HttpTransport,
     RetryingHttpClient,
     RetryPolicy,
-    SecureHttpTransport,
+    make_data_transport,
     validate_broker_request_path,
     validate_data_base_url,
 )
+from jev_trading_lab.broker.jsonio import load_broker_json
 from jev_trading_lab.risk.contracts import MAX_FUTURE_SKEW_US, QuoteSnapshot
 from jev_trading_lab.stocks.slice import Quote, QuoteRejected
 
@@ -52,7 +51,6 @@ ALPACA_IEX_SOURCE: Final[str] = "alpaca_iex"
 IEX_FEED: Final[str] = "iex"
 _MICROS: Final[int] = 1_000_000
 _MAX_PRICE: Final[Decimal] = Decimal("1000000")
-_SENTINEL_TIMESTAMP: Final[datetime] = datetime(1, 1, 1, tzinfo=UTC)
 _FUTURE_SKEW: Final[timedelta] = timedelta(microseconds=MAX_FUTURE_SKEW_US)
 _ALLOWED_PROVIDERS: Final[frozenset[str]] = frozenset(
     {DEFAULT_QUOTE_PROVIDER, YAHOO_QUOTE_PROVIDER}
@@ -136,14 +134,12 @@ def _parse_utc_timestamp(symbol: str, value: object) -> datetime:
         _reject(symbol, "invalid_timestamp")
     if parsed.tzinfo is None or offset is None:
         _reject(symbol, "naive_timestamp")
+    if parsed.year == 1:
+        _reject(symbol, "sentinel_timestamp")
     try:
         aware = parsed.astimezone(UTC)
     except (OverflowError, OSError, ValueError):
         _reject(symbol, "invalid_timestamp")
-    if aware.utcoffset() != timedelta(0):
-        _reject(symbol, "invalid_timestamp")
-    if aware == _SENTINEL_TIMESTAMP:
-        _reject(symbol, "sentinel_timestamp")
     return aware
 
 
@@ -328,10 +324,7 @@ class AlpacaQuoteProvider:
         inner = (
             transport
             if transport is not None
-            else SecureHttpTransport(
-                timeout_seconds=timeout_seconds,
-                allowed_hosts=DATA_ALLOWED_HOSTS,
-            )
+            else make_data_transport(timeout_seconds=timeout_seconds)
         )
         sleeper = time.sleep if sleep_fn is None else sleep_fn
         self._client = RetryingHttpClient(
@@ -402,10 +395,11 @@ def _fetch_alpaca_quote(
     return provider.get_quote(symbol, clock=clock)
 
 
-def _fetch_yahoo_quote(symbol: str) -> Quote:
+def _fetch_yahoo_quote(symbol: str, *, clock: Clock = _utc_now) -> Quote:
     from jev_trading_lab.stocks.slice import _fetch_quote
 
-    snapshot = _fetch_quote(symbol)
+    _clock_now(clock)
+    snapshot = _fetch_quote(symbol, clock=clock)
     stamp = snapshot["timestamp"]
     parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
     return Quote(
@@ -428,7 +422,7 @@ def fetch_paper_quote(
     """Fetch one paper-loop quote. Alpaca is default; Yahoo requires explicit config."""
     selected = resolve_quote_provider(environ, explicit=provider)
     if selected == YAHOO_QUOTE_PROVIDER:
-        return _fetch_yahoo_quote(symbol)
+        return _fetch_yahoo_quote(symbol, clock=clock)
     return _fetch_alpaca_quote(
         symbol,
         environ=environ,

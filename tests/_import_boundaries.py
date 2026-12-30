@@ -8,9 +8,19 @@ from pathlib import Path
 
 
 @dataclass(frozen=True, slots=True)
+class ImportRecord:
+    kind: str
+    module: str | None
+    names: tuple[str, ...]
+    star: bool
+    raw: str
+
+
+@dataclass(frozen=True, slots=True)
 class ImportScan:
     modules: tuple[str, ...]
     non_literal_dynamic_imports: tuple[str, ...]
+    records: tuple[ImportRecord, ...] = ()
 
 
 def package_name_for_path(path: Path, *, src_root: Path) -> str:
@@ -46,15 +56,31 @@ def imported_modules_from_source(source: str, *, package: str) -> tuple[str, ...
     return scan_imported_modules(ast.parse(source), package=package).modules
 
 
+def scan_imported_modules_from_source(source: str, *, package: str) -> ImportScan:
+    return scan_imported_modules(ast.parse(source), package=package)
+
+
 def scan_imported_modules(tree: ast.AST, *, package: str | None = None) -> ImportScan:
     modules: list[str] = []
     non_literal: list[str] = []
+    records: list[ImportRecord] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 modules.append(alias.name)
+                records.append(
+                    ImportRecord(
+                        kind="import",
+                        module=alias.name,
+                        names=(alias.name,),
+                        star=False,
+                        raw=f"import {alias.name}",
+                    )
+                )
         elif isinstance(node, ast.ImportFrom):
             resolved = _resolve_from(node, package=package)
+            names = tuple(alias.name for alias in node.names)
+            star = any(alias.name == "*" for alias in node.names)
             if resolved:
                 modules.append(resolved)
             for alias in node.names:
@@ -64,15 +90,44 @@ def scan_imported_modules(tree: ast.AST, *, package: str | None = None) -> Impor
                     modules.append(f"{resolved}.{alias.name}")
                 else:
                     modules.append(alias.name)
+            records.append(
+                ImportRecord(
+                    kind="from",
+                    module=resolved,
+                    names=names,
+                    star=star,
+                    raw=ast.unparse(node),
+                )
+            )
         elif isinstance(node, ast.Call) and _is_dynamic_import_call(node):
             literal = _string_literal_arg(node)
             if literal is None:
                 non_literal.append(ast.unparse(node))
+                records.append(
+                    ImportRecord(
+                        kind="dynamic",
+                        module=None,
+                        names=(),
+                        star=False,
+                        raw=ast.unparse(node),
+                    )
+                )
                 continue
-            modules.append(_resolve_dynamic_name(literal, package=package))
+            resolved_dynamic = _resolve_dynamic_name(literal, package=package)
+            modules.append(resolved_dynamic)
+            records.append(
+                ImportRecord(
+                    kind="dynamic",
+                    module=resolved_dynamic,
+                    names=(resolved_dynamic,),
+                    star=False,
+                    raw=ast.unparse(node),
+                )
+            )
     return ImportScan(
         modules=tuple(modules),
         non_literal_dynamic_imports=tuple(non_literal),
+        records=tuple(records),
     )
 
 
