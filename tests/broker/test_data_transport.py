@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import traceback
 
 import pytest
@@ -159,3 +160,64 @@ def test_make_data_transport_header_error_does_not_leak_secret() -> None:
     assert secret not in rendered
     assert error.value.__cause__ is None
     assert error.value.__context__ is None
+
+
+def test_make_data_transport_hides_inner_transport() -> None:
+    fake = _FakeHttpsConnection(
+        _FakeHttpsResponse(200, [("Content-Type", "application/json")], b"{}")
+    )
+    transport = make_data_transport(connection_factory=lambda *_a, **_k: fake)
+    with pytest.raises(AttributeError):
+        transport._inner  # type: ignore[attr-defined]
+    assert not hasattr(transport, "_inner")
+    assert not hasattr(transport, "__dict__")
+    with pytest.raises(TypeError):
+        vars(transport)
+
+    reachable: list[object] = [transport]
+    for name in dir(transport):
+        try:
+            value = getattr(transport, name)
+        except Exception:
+            continue
+        reachable.append(value)
+        nested_dict = getattr(value, "__dict__", None)
+        if isinstance(nested_dict, dict):
+            reachable.extend(nested_dict.values())
+        if name == "__dict__":
+            raise AssertionError("transport exposed __dict__")
+        assert name != "_inner"
+
+    from jev_trading_lab.broker.http import SecureHttpTransport
+
+    post = HttpRequest("POST", "https://paper-api.alpaca.markets/v2/orders")
+    data_post = HttpRequest(
+        "POST", "https://data.alpaca.markets/v2/stocks/AAPL/quotes/latest"
+    )
+    for value in reachable:
+        assert not isinstance(value, SecureHttpTransport)
+        if value is transport or value == transport.__call__:
+            for request in (post, data_post):
+                with pytest.raises(BrokerConfigError, match="GET-only"):
+                    value(request)
+            continue
+        if not callable(value):
+            continue
+        for request in (post, data_post):
+            try:
+                value(request)
+            except Exception:
+                continue
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize(
+    "timeout_seconds",
+    (math.nan, math.inf, -math.inf, 0, 0.0, -1, -0.5, True, False),
+)
+def test_make_data_transport_rejects_invalid_timeout(timeout_seconds: object) -> None:
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        make_data_transport(
+            timeout_seconds=timeout_seconds,  # type: ignore[arg-type]
+            connection_factory=_refuse_connect,
+        )

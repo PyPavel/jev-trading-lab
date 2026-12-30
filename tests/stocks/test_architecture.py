@@ -11,7 +11,6 @@ from tests._import_boundaries import (
     ImportRecord,
     scan_imported_modules_from_path,
     scan_imported_modules_from_source,
-    stocks_boundary_violations,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -58,7 +57,8 @@ _MODULE_ALLOWLIST: dict[str, frozenset[str]] = {
     _ADAPTER: frozenset({"normalize_symbol"}),
 }
 
-_ALLOWED_IMPORTLIB = frozenset({"importlib.metadata", "importlib.resources"})
+_ALLOWED_IMPORTLIB = frozenset({"importlib.resources"})
+_FORBIDDEN_ATTRS = frozenset({"__globals__", "__dict__", "__subclasses__", "_inner"})
 _FORBIDDEN_ORDER_NAMES = frozenset(
     {
         "AlpacaPaperAdapter",
@@ -96,6 +96,8 @@ def _record_violations(record: ImportRecord) -> list[str]:
         violations.append(f"star import {record.raw}")
     if record.kind == "import":
         for name in names:
+            if name == "jev_trading_lab" or name.startswith("jev_trading_lab."):
+                violations.append(f"bare module import {name}")
             if name.startswith("jev_trading_lab.broker"):
                 violations.append(f"bare module import {name}")
     if record.kind == "from" and module in {
@@ -121,6 +123,15 @@ def _record_violations(record: ImportRecord) -> list[str]:
             qualified = f"{module}.{name}" if module else name
             if module == "importlib" and f"importlib.{name}" not in _ALLOWED_IMPORTLIB:
                 violations.append(f"importlib import {qualified}")
+            if name == "metadata" or qualified.startswith("importlib.metadata"):
+                violations.append(f"importlib.metadata import {qualified}")
+    if module == "pkgutil" or module.startswith("pkgutil."):
+        if "resolve_name" in names or module == "pkgutil.resolve_name":
+            violations.append(f"pkgutil.resolve_name import {record.raw}")
+    if module == "importlib.metadata" or (
+        module is not None and module.startswith("importlib.metadata.")
+    ):
+        violations.append(f"importlib.metadata import {record.raw}")
     if "sys" in segments or module == "sys" or "sys" in names:
         violations.append(f"sys import {record.raw}")
     return violations
@@ -146,12 +157,27 @@ def _dynamic_violations(tree: ast.AST) -> list[str]:
         elif isinstance(node, ast.Attribute) and node.attr == "modules":
             if isinstance(node.value, ast.Name) and node.value.id == "sys":
                 violations.append("sys.modules")
+        elif isinstance(node, ast.Attribute) and node.attr in _FORBIDDEN_ATTRS:
+            violations.append(node.attr)
+        elif isinstance(node, ast.Attribute) and node.attr == "metadata":
+            if isinstance(node.value, ast.Name) and node.value.id == "importlib":
+                violations.append("importlib.metadata")
+        elif isinstance(node, ast.Attribute) and node.attr == "resolve_name":
+            if isinstance(node.value, ast.Name) and node.value.id == "pkgutil":
+                violations.append("pkgutil.resolve_name")
         elif isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name) and func.id == "getattr" and node.args:
                 target = node.args[0]
                 if isinstance(target, ast.Name) and target.id in imported_modules:
                     violations.append(f"getattr on imported module {target.id}")
+                if len(node.args) >= 2:
+                    attr = node.args[1]
+                    if (
+                        isinstance(attr, ast.Constant)
+                        and attr.value in _FORBIDDEN_ATTRS
+                    ):
+                        violations.append(f"getattr {attr.value}")
             if isinstance(func, ast.Name) and func.id in {
                 "__import__",
                 "import_module",
@@ -181,7 +207,6 @@ def stocks_source_violations(
         violations.extend(_record_violations(record))
     tree = ast.parse(source)
     violations.extend(_dynamic_violations(tree))
-    violations.extend(stocks_boundary_violations(scan))
     return violations
 
 
@@ -281,6 +306,41 @@ _MUTATIONS: tuple[tuple[str, str], ...] = (
     (
         "relative http SecureHttpTransport",
         "from ..broker.http import RetryingHttpClient\n",
+    ),
+    ("import jev_trading_lab", "import jev_trading_lab\n"),
+    ("import jev_trading_lab as alias", "import jev_trading_lab as pkg\n"),
+    (
+        "import jev_trading_lab submodule",
+        "import jev_trading_lab.broker.http\n",
+    ),
+    (
+        "import jev_trading_lab submodule as alias",
+        "import jev_trading_lab.stocks.slice as sl\n",
+    ),
+    ("importlib.metadata module", "import importlib.metadata\n"),
+    (
+        "from importlib.metadata import",
+        "from importlib.metadata import version\n",
+    ),
+    ("from importlib import metadata", "from importlib import metadata\n"),
+    (
+        "pkgutil.resolve_name",
+        "import pkgutil\npkgutil.resolve_name('jev_trading_lab.broker.http')\n",
+    ),
+    (
+        "from pkgutil import resolve_name",
+        "from pkgutil import resolve_name\n",
+    ),
+    ("__globals__ attribute", "make_data_transport.__globals__\n"),
+    ("__dict__ attribute", "make_data_transport.__dict__\n"),
+    ("__subclasses__ attribute", "QuoteRejected.__subclasses__()\n"),
+    ("_inner attribute", "transport._inner\n"),
+    ("getattr __dict__", 'getattr(make_data_transport, "__dict__")\n'),
+    ("getattr _inner", 'getattr(transport, "_inner")\n'),
+    ("getattr __globals__", 'getattr(make_data_transport, "__globals__")\n'),
+    (
+        "getattr __subclasses__",
+        'getattr(QuoteRejected, "__subclasses__")\n',
     ),
 )
 

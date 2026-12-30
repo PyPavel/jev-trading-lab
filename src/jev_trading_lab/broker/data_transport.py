@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import math
 from collections.abc import Callable
 from urllib.parse import urlsplit
 
@@ -43,13 +44,19 @@ __all__ = [
 ]
 
 
-class _GetOnlyDataTransport:
-    """Refuse non-GET methods and non-data hosts before any socket I/O."""
+def _require_timeout_seconds(timeout_seconds: object) -> float:
+    if type(timeout_seconds) is bool or type(timeout_seconds) not in {int, float}:
+        raise ValueError("timeout_seconds must be a positive finite number")
+    value = float(timeout_seconds)  # type: ignore[arg-type]
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("timeout_seconds must be a positive finite number")
+    return value
 
-    def __init__(self, inner: SecureHttpTransport) -> None:
-        self._inner = inner
 
-    def __call__(self, request: HttpRequest) -> HttpResponse:
+def _get_only(
+    inner: SecureHttpTransport,
+) -> Callable[[HttpRequest], HttpResponse]:
+    def get_only(request: HttpRequest) -> HttpResponse:
         if request.method != "GET":
             raise BrokerConfigError("Alpaca market data transport is GET-only")
         parsed = urlsplit(request.url)
@@ -64,7 +71,23 @@ class _GetOnlyDataTransport:
             or "@" in parsed.netloc
         ):
             raise BrokerConfigError("Alpaca market data host is pinned")
-        return self._inner(request)
+        return inner(request)
+
+    return get_only
+
+
+def _bind_get_only(
+    get_only: Callable[[HttpRequest], HttpResponse],
+) -> HttpTransport:
+    class _GetOnlyDataTransport:
+        """GET-only callable. The inner transport is closed over, not stored."""
+
+        __slots__ = ()
+
+        def __call__(self, request: HttpRequest) -> HttpResponse:
+            return get_only(request)
+
+    return _GetOnlyDataTransport()
 
 
 def make_data_transport(
@@ -75,17 +98,18 @@ def make_data_transport(
 ) -> HttpTransport:
     """Return a GET-only transport pinned to ``data.alpaca.markets``."""
 
+    timeout = _require_timeout_seconds(timeout_seconds)
     if max_bytes is None:
         inner = SecureHttpTransport(
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=timeout,
             connection_factory=connection_factory,
             allowed_hosts=DATA_ALLOWED_HOSTS,
         )
     else:
         inner = SecureHttpTransport(
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=timeout,
             max_bytes=max_bytes,
             connection_factory=connection_factory,
             allowed_hosts=DATA_ALLOWED_HOSTS,
         )
-    return _GetOnlyDataTransport(inner)
+    return _bind_get_only(_get_only(inner))

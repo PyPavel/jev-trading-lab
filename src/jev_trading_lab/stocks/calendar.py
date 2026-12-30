@@ -6,10 +6,10 @@ import hashlib
 import json
 from bisect import bisect_left
 from datetime import UTC, date
-from importlib.metadata import PackageNotFoundError, version
 from importlib.resources import files
 from typing import Final
 
+import exchange_calendars  # type: ignore[import-untyped]
 from exchange_calendars.exchange_calendar_xnys import (  # type: ignore[import-untyped]
     XNYSExchangeCalendar,
 )
@@ -59,11 +59,17 @@ PROVIDER_CONTRACT_SHA256: Final = canonical_hash(
 )
 
 
+def version(distribution_name: str) -> str:
+    if distribution_name != CALENDAR_PACKAGE_NAME:
+        raise RuntimeError("exchange-calendars package is not installed")
+    installed = exchange_calendars.__version__
+    if type(installed) is not str or installed == "":
+        raise RuntimeError("exchange-calendars package is not installed")
+    return installed
+
+
 def _installed_version() -> str:
-    try:
-        installed = version(CALENDAR_PACKAGE_NAME)
-    except PackageNotFoundError as error:
-        raise RuntimeError("exchange-calendars package is not installed") from error
+    installed = version(CALENDAR_PACKAGE_NAME)
     if installed != CALENDAR_PACKAGE_VERSION:
         raise RuntimeError(
             "exchange-calendars package version mismatch: "

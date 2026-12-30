@@ -131,11 +131,6 @@ def scan_imported_modules(tree: ast.AST, *, package: str | None = None) -> Impor
     )
 
 
-def stocks_boundary_violations(scan: ImportScan) -> list[str]:
-    """Compatibility hook used by stocks architecture tests."""
-    return []
-
-
 def _resolve_from(node: ast.ImportFrom, *, package: str | None) -> str | None:
     if node.level == 0:
         return node.module
