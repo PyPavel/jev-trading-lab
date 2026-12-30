@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "2db8be9051af71c1646fe97311aa6f98bea5b24261129be557da9be9677f7223  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "803dda2756f9e631a13bedf2aa8cfe57e83cdbe72aa085288f5eaf2884856538  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
@@ -86,7 +86,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "2db8be9051af71c1646fe97311aa6f98bea5b24261129be557da9be9677f7223  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "803dda2756f9e631a13bedf2aa8cfe57e83cdbe72aa085288f5eaf2884856538  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
@@ -102,7 +102,9 @@ jobs:
           uv run pytest tests/trial_registry/test_postgres_guards.py
           tests/metrics/test_smoke_backtest.py
           tests/risk/test_state_store.py
-          tests/paper/test_postgres_journal.py -q
+          tests/paper/test_postgres_journal.py
+          tests/paper/test_postgres_e2e.py
+          tests/paper/test_postgres_schema.py -q
   prometheus-rules:
     runs-on: ubuntu-latest
     steps:
@@ -110,7 +112,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "2db8be9051af71c1646fe97311aa6f98bea5b24261129be557da9be9677f7223  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "803dda2756f9e631a13bedf2aa8cfe57e83cdbe72aa085288f5eaf2884856538  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6

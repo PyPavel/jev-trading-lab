@@ -619,6 +619,13 @@ def paper_run(
             f"postgresql://{quote('trader_app', safe='')}:"
             f"{quote(password, safe='')}@{host}:{port}/{database}"
         )
+    from jev_trading_lab.paper.schema import PaperSchemaError, require_paper_schema
+
+    try:
+        require_paper_schema(dsn)
+    except PaperSchemaError as error:
+        typer.echo(f"paper run failed: {error}", err=True)
+        raise typer.Exit(code=1) from None
     symbols = tuple(symbol) if symbol else ("AAPL",)
     strategy_id = os.environ.get("JEV_PAPER_STRATEGY_ID", "paper-swing")
 
