@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from jev_trading_lab.broker.adapter import Position
 from jev_trading_lab.paper.halt import InMemoryHaltStore, PaperHaltController
 from jev_trading_lab.paper.journal import PaperOrderEvent, fold_journal
@@ -84,3 +86,8 @@ def test_mismatch_persists_and_latches_halt(tmp_path: Path) -> None:
     assert "reconcile_mismatch" in commands[-1].reason
     restarted = PaperHaltController(store, halt_file=tmp_path / "HALT")
     assert restarted.is_halted() is True
+    with pytest.raises(Exception, match="ack-reconcile"):
+        restarted.resume("clear")
+    assert restarted.is_halted() is True
+    restarted.resume("clear", ack_reconcile=True)
+    assert restarted.is_halted() is False

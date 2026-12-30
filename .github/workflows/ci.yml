@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "5a13e917517bdc2b5ee3c93197d29a380eabfa8b54d8470a334773136ede59b0  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "426ed1118309eb64b4f826f072e9a1f7fc1f14b32a30c774555cc44ab9e59173  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
@@ -87,7 +87,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "5a13e917517bdc2b5ee3c93197d29a380eabfa8b54d8470a334773136ede59b0  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "426ed1118309eb64b4f826f072e9a1f7fc1f14b32a30c774555cc44ab9e59173  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
@@ -106,7 +106,8 @@ jobs:
           tests/paper/test_postgres_journal.py
           tests/paper/test_postgres_e2e.py
           tests/paper/test_postgres_schema.py
-          tests/paper/test_postgres_lock.py -q
+          tests/paper/test_postgres_lock.py
+          tests/paper/test_lifecycle_guard.py -q
   prometheus-rules:
     runs-on: ubuntu-latest
     steps:
@@ -114,7 +115,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "5a13e917517bdc2b5ee3c93197d29a380eabfa8b54d8470a334773136ede59b0  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "426ed1118309eb64b4f826f072e9a1f7fc1f14b32a30c774555cc44ab9e59173  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6

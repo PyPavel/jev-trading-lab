@@ -428,10 +428,10 @@ _APPROVED_SOURCE_HASHES = {
         "12879089aba57af3f3c75e62ecb02bd29f40ffc5022da9674ca050e90562fa1f"
     ),
     "src/jev_trading_lab/paper/halt.py": (
-        "fa8d322927cdf55171de4416d4011a3c06b42883e569b33ca3793eee34c502e8"
+        "a14fb0b7976a63bde1c83ef1ee47469295aea6b69469214f81e0fdb7e301b7cc"
     ),
     "src/jev_trading_lab/paper/journal.py": (
-        "439af280bc93f24be77353ffe06320d9305e4250503793759aacd5b57f3e72a6"
+        "5374dc8318308010dd8fe52754c27fe81726ed8ef855d63e9411c78ce481a4f7"
     ),
     "src/jev_trading_lab/paper/reconcile.py": (
         "bfd2ab4c26ab172e6eeb9ed4e6aec6ce3b2e6bcce05cc9cae9b2572ddc380af0"
@@ -656,10 +656,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "364554ee11778a8d9a75e149fb7dcf6045cf5a691c3f6b60f798c15006b59ba3"
+    "7b12f04f52c7751f3e1dfab8d44de67b5bd4562b2a5f48aad0df52321cd1649e"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "5a13e917517bdc2b5ee3c93197d29a380eabfa8b54d8470a334773136ede59b0"
+    "426ed1118309eb64b4f826f072e9a1f7fc1f14b32a30c774555cc44ab9e59173"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "cryptography>=43,<51",

@@ -142,10 +142,10 @@ EXPECTED_SOURCE_HASHES = {
         "12879089aba57af3f3c75e62ecb02bd29f40ffc5022da9674ca050e90562fa1f"
     ),
     "src/jev_trading_lab/paper/halt.py": (
-        "fa8d322927cdf55171de4416d4011a3c06b42883e569b33ca3793eee34c502e8"
+        "a14fb0b7976a63bde1c83ef1ee47469295aea6b69469214f81e0fdb7e301b7cc"
     ),
     "src/jev_trading_lab/paper/journal.py": (
-        "439af280bc93f24be77353ffe06320d9305e4250503793759aacd5b57f3e72a6"
+        "5374dc8318308010dd8fe52754c27fe81726ed8ef855d63e9411c78ce481a4f7"
     ),
     "src/jev_trading_lab/paper/reconcile.py": (
         "bfd2ab4c26ab172e6eeb9ed4e6aec6ce3b2e6bcce05cc9cae9b2572ddc380af0"
@@ -558,7 +558,8 @@ jobs:
           tests/paper/test_postgres_journal.py
           tests/paper/test_postgres_e2e.py
           tests/paper/test_postgres_schema.py
-          tests/paper/test_postgres_lock.py -q
+          tests/paper/test_postgres_lock.py
+          tests/paper/test_lifecycle_guard.py -q
   prometheus-rules:
     runs-on: ubuntu-latest
     steps:
