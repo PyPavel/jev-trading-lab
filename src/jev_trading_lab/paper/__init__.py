@@ -20,6 +20,12 @@ from jev_trading_lab.paper.journal import (
     replay_hash,
     sellable_quantity_micros,
 )
+from jev_trading_lab.paper.loop import (
+    BaselineSignalProvider,
+    PaperLoop,
+    PaperLoopConfig,
+    PaperLoopError,
+)
 from jev_trading_lab.paper.reconcile import (
     PositionMismatch,
     ReconcileResult,
@@ -32,8 +38,12 @@ __all__ = [
     "InMemoryHaltStore",
     "InMemoryPaperJournal",
     "JournalState",
+    "BaselineSignalProvider",
     "PaperHaltController",
     "PaperJournalError",
+    "PaperLoop",
+    "PaperLoopConfig",
+    "PaperLoopError",
     "PaperOrderEvent",
     "PositionMismatch",
     "PostgresHaltStore",

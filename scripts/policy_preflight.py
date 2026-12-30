@@ -58,7 +58,7 @@ EXPECTED_SOURCE_HASHES = {
         "583ff05fc923ac30ef5cd0e9c44271e53746a65e312f53f112ec1b49e827647b"
     ),
     "src/jev_trading_lab/cli.py": (
-        "1c859064309de7a3786120013c7074d3e19f0b0ea08baa032d95b93da08ccaaf"
+        "c8df6c64639195ede027c6c4408e24ac855acea456259cd3adcc06947b408bef"
     ),
     "src/jev_trading_lab/broker/__init__.py": (
         "f93369901b1dcfa67f087f2d3dcce4daa326d0add33677b717286cb758dbc1e1"
@@ -136,7 +136,7 @@ EXPECTED_SOURCE_HASHES = {
         "b3fa2d2a8c1259f818fb82ca30df3337cb31101ae3a75fd0502a9dc707587141"
     ),
     "src/jev_trading_lab/paper/__init__.py": (
-        "dbc80f215df0a409ccc9dfd1a386d0e0172f30bd3d4f723c43ef6cee4794296c"
+        "12879089aba57af3f3c75e62ecb02bd29f40ffc5022da9674ca050e90562fa1f"
     ),
     "src/jev_trading_lab/paper/halt.py": (
         "fa8d322927cdf55171de4416d4011a3c06b42883e569b33ca3793eee34c502e8"
@@ -146,6 +146,9 @@ EXPECTED_SOURCE_HASHES = {
     ),
     "src/jev_trading_lab/paper/reconcile.py": (
         "bfd2ab4c26ab172e6eeb9ed4e6aec6ce3b2e6bcce05cc9cae9b2572ddc380af0"
+    ),
+    "src/jev_trading_lab/paper/loop.py": (
+        "1b56547ef9db39c35f15efc831fa00201714e52079aff33d00673d7facddb8dd"
     ),
     "src/jev_trading_lab/llm/__init__.py": (
         "8e9d86b683efdf6546d38e45a4aa74ec73f5df50087816f863d7f52114351d4b"
@@ -295,7 +298,7 @@ EXPECTED_SOURCE_HASHES = {
         "7761e84bdbf581be0bd014316bb3fad7def8755985cd1b2afad6659d0b939d38"
     ),
     "src/jev_trading_lab/ledger.py": (
-        "bbaad02f7f0e6805f4d8fe25b64cf2d173ddc7f800da4142129a112d48607780"
+        "de8fd95d65e949cfed8b2de1252262fe11d4e00b9451a6b914dd6c9f01872c87"
     ),
 }
 EXPECTED_PROJECT = {
