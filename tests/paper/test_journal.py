@@ -134,10 +134,36 @@ def test_duplicate_intent_is_rejected() -> None:
     journal = InMemoryPaperJournal()
     journal.append(_event("ORDER_INTENT"))
     try:
-        journal.append(_event("ORDER_INTENT"))
+        journal.append(_event("ORDER_INTENT", signal_id="sig-other"))
     except DuplicateIntentError:
         return
     raise AssertionError("duplicate ORDER_INTENT must fail")
+
+
+def test_fold_identical_repeat_of_last_event_is_noop() -> None:
+    intent = _event("ORDER_INTENT")
+    fill = _event("FILL", filled_quantity_micros=QTY, price_micros=100_000_000)
+    once = fold_journal((intent, fill))
+    repeated = fold_journal((intent, fill, fill))
+    assert repeated.positions_quantity_micros == once.positions_quantity_micros
+    assert repeated.orders["cid-1"].filled_quantity_micros == QTY
+    assert repeated.orders["cid-1"].status == "FILLED"
+
+
+def test_fold_repeat_with_different_payload_is_not_noop() -> None:
+    intent = _event("ORDER_INTENT")
+    fill = _event("FILL", filled_quantity_micros=QTY, price_micros=100_000_000)
+    changed = _event(
+        "FILL",
+        filled_quantity_micros=QTY,
+        price_micros=101_000_000,
+        asof_ts_us=NOW_US + 1,
+    )
+    try:
+        fold_journal((intent, fill, changed))
+    except Exception:
+        return
+    raise AssertionError("a FILL repeat with a different price must not fold")
 
 
 def test_client_order_id_is_deterministic_from_signal() -> None:

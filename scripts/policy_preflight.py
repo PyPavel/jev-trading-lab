@@ -142,7 +142,7 @@ EXPECTED_SOURCE_HASHES = {
         "a14fb0b7976a63bde1c83ef1ee47469295aea6b69469214f81e0fdb7e301b7cc"
     ),
     "src/jev_trading_lab/paper/journal.py": (
-        "439af280bc93f24be77353ffe06320d9305e4250503793759aacd5b57f3e72a6"
+        "5374dc8318308010dd8fe52754c27fe81726ed8ef855d63e9411c78ce481a4f7"
     ),
     "src/jev_trading_lab/paper/reconcile.py": (
         "bfd2ab4c26ab172e6eeb9ed4e6aec6ce3b2e6bcce05cc9cae9b2572ddc380af0"

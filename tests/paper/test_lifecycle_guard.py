@@ -237,6 +237,53 @@ def test_fill_qty_above_intent_is_rejected(database: str) -> None:
 
 
 @pytest.mark.skipif(not DSN, reason="TRADER_PG_DSN is not set")
+def test_mismatched_quantity_is_rejected(database: str) -> None:
+    journal = _journal(database)
+    journal.append(_event("ORDER_INTENT", "life-qty"))
+    with pytest.raises(PaperJournalError):
+        journal.append(
+            _event(
+                "ORDER_ACK",
+                "life-qty",
+                quantity_micros=2 * QTY,
+                asof_ts_us=NOW_US + 1,
+            )
+        )
+    _assert_fold(journal)
+
+
+@pytest.mark.skipif(not DSN, reason="TRADER_PG_DSN is not set")
+def test_repeat_with_different_mlflow_run_is_not_noop(database: str) -> None:
+    journal = _journal(database)
+    journal.append(_event("ORDER_INTENT", "life-mlflow"))
+    fill = _event(
+        "FILL",
+        "life-mlflow",
+        filled_quantity_micros=QTY,
+        price_micros=PRICE,
+        asof_ts_us=NOW_US + 1,
+    )
+    journal.append(fill)
+    changed = PaperOrderEvent(
+        event_type="FILL",
+        client_order_id="life-mlflow",
+        symbol="AAPL",
+        side="BUY",
+        quantity_micros=QTY,
+        filled_quantity_micros=QTY,
+        mlflow_run_id="run-other",
+        strategy_id="strat-1",
+        signal_id="sig-life-mlflow",
+        asof_ts_us=NOW_US + 1,
+        price_micros=PRICE,
+        broker_order_id="brk-life",
+    )
+    with pytest.raises(PaperJournalError):
+        journal.append(changed)
+    _assert_fold(journal)
+
+
+@pytest.mark.skipif(not DSN, reason="TRADER_PG_DSN is not set")
 def test_mismatched_symbol_is_rejected(database: str) -> None:
     journal = _journal(database)
     journal.append(_event("ORDER_INTENT", "life-symbol"))

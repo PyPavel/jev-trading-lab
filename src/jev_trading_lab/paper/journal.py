@@ -198,9 +198,16 @@ def fold_journal(events: Sequence[PaperOrderEvent]) -> JournalState:
     orders: dict[str, FoldedOrder] = {}
     positions: dict[str, int] = {}
     seen_intents: set[str] = set()
+    last_events: dict[str, PaperOrderEvent] = {}
+    applied = 0
     for event in events:
         if not isinstance(event, PaperOrderEvent):
             raise TypeError("events must contain PaperOrderEvent values")
+        previous_event = last_events.get(event.client_order_id)
+        if previous_event is not None and _same_event_payload(previous_event, event):
+            continue
+        applied += 1
+        last_events[event.client_order_id] = event
         current = orders.get(event.client_order_id)
         if event.event_type == "ORDER_INTENT":
             if event.client_order_id in seen_intents:
@@ -271,7 +278,26 @@ def fold_journal(events: Sequence[PaperOrderEvent]) -> JournalState:
     return JournalState(
         orders=MappingProxyType(ordered_orders),
         positions_quantity_micros=MappingProxyType(ordered_positions),
-        event_count=len(events),
+        event_count=applied,
+    )
+
+
+def _same_event_payload(left: PaperOrderEvent, right: PaperOrderEvent) -> bool:
+    """Return whether two events match on every column except event_id."""
+    return (
+        left.event_type == right.event_type
+        and left.client_order_id == right.client_order_id
+        and left.symbol == right.symbol
+        and left.side == right.side
+        and left.quantity_micros == right.quantity_micros
+        and left.filled_quantity_micros == right.filled_quantity_micros
+        and left.price_micros == right.price_micros
+        and left.broker_order_id == right.broker_order_id
+        and left.mlflow_run_id == right.mlflow_run_id
+        and left.strategy_id == right.strategy_id
+        and left.signal_id == right.signal_id
+        and left.asof_ts_us == right.asof_ts_us
+        and left.reason == right.reason
     )
 
 
