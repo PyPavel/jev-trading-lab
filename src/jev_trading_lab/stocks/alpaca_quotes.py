@@ -140,6 +140,8 @@ def _parse_utc_timestamp(symbol: str, value: object) -> datetime:
         aware = parsed.astimezone(UTC)
     except (OverflowError, OSError, ValueError):
         _reject(symbol, "invalid_timestamp")
+    if aware.year == 1:
+        _reject(symbol, "sentinel_timestamp")
     return aware
 
 
@@ -209,12 +211,12 @@ def _clock_now(clock: Clock) -> datetime:
     now = clock()
     if type(now) is not datetime:
         raise ValueError("clock must return a datetime")
-    if now.tzinfo is None or now.utcoffset() is None:
+    offset = now.utcoffset()
+    if now.tzinfo is None or offset is None:
         raise ValueError("clock must return a timezone-aware datetime")
-    aware = now.astimezone(UTC)
-    if aware.utcoffset() != timedelta(0):
+    if offset != timedelta(0):
         raise ValueError("clock must return a UTC datetime")
-    return aware
+    return now.astimezone(UTC)
 
 
 def _reject_future_timestamp(symbol: str, stamp: datetime, now: datetime) -> None:
@@ -336,6 +338,7 @@ class AlpacaQuoteProvider:
 
     def get_quote(self, symbol: str, *, clock: Clock = _utc_now) -> Quote:
         checked = _checked_symbol(symbol)
+        _clock_now(clock)
         quote_payload = self._get_json(
             f"/v2/stocks/{quote(checked, safe='')}/quotes/latest"
         )
@@ -421,6 +424,7 @@ def fetch_paper_quote(
 ) -> Quote:
     """Fetch one paper-loop quote. Alpaca is default; Yahoo requires explicit config."""
     selected = resolve_quote_provider(environ, explicit=provider)
+    _clock_now(clock)
     if selected == YAHOO_QUOTE_PROVIDER:
         return _fetch_yahoo_quote(symbol, clock=clock)
     return _fetch_alpaca_quote(
