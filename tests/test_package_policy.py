@@ -335,6 +335,9 @@ _APPROVED_OPERATIONAL_HASHES = {
     "scripts/wheel_migration_smoke.py": (
         "cc9789a277c503e229973cd2eca8662031a451cf3787a2e02143837366bfe68b"
     ),
+    "scripts/paper_compose_smoke.sh": (
+        "270440eabab03e0de4caffd8bb528c48fc04d11ef6ba0c4568b2dc5f3192ec2c"
+    ),
 }
 _APPROVED_SOURCE_HASHES = {
     "src/jev_trading_lab/artifacts/xnys-schedule-2020-2036.json": (
@@ -344,7 +347,7 @@ _APPROVED_SOURCE_HASHES = {
         "583ff05fc923ac30ef5cd0e9c44271e53746a65e312f53f112ec1b49e827647b"
     ),
     "src/jev_trading_lab/cli.py": (
-        "d689915968c9e34c0e4559b240374a2fbd7b1ccf80f39cc5acafe8d23758de80"
+        "1d68ed758b5e19dc20259dd48c6a9ad24a61fe3c7d5eab83e9ffa0495ae852f5"
     ),
     "src/jev_trading_lab/broker/__init__.py": (
         "f93369901b1dcfa67f087f2d3dcce4daa326d0add33677b717286cb758dbc1e1"
@@ -434,10 +437,16 @@ _APPROVED_SOURCE_HASHES = {
         "bfd2ab4c26ab172e6eeb9ed4e6aec6ce3b2e6bcce05cc9cae9b2572ddc380af0"
     ),
     "src/jev_trading_lab/paper/schema.py": (
-        "2e022e24ad511d9352e06dad63eae38261b701c777e13ccaae13335dfe92b4d3"
+        "68e895078b5b9821ece72ab3ec99be23d552cc936ab4da541be27342fe8cdd9c"
+    ),
+    "src/jev_trading_lab/paper/lock.py": (
+        "7ff0c4a050898ec52340310de135c70e95ef8d971f4a4b9da9e6ca7632301387"
+    ),
+    "src/jev_trading_lab/paper/equity.py": (
+        "cf109fe7ba6fb375285d0691e900f81ad18c25b81397c74d230799b3766777ec"
     ),
     "src/jev_trading_lab/paper/loop.py": (
-        "1b56547ef9db39c35f15efc831fa00201714e52079aff33d00673d7facddb8dd"
+        "d9ecd21cc904cb33c7029b84e4e9e4d552c862af4487f1835530914f4880bbde"
     ),
     "src/jev_trading_lab/llm/__init__.py": (
         "8e9d86b683efdf6546d38e45a4aa74ec73f5df50087816f863d7f52114351d4b"
@@ -587,7 +596,7 @@ _APPROVED_SOURCE_HASHES = {
         "7761e84bdbf581be0bd014316bb3fad7def8755985cd1b2afad6659d0b939d38"
     ),
     "src/jev_trading_lab/ledger.py": (
-        "de8fd95d65e949cfed8b2de1252262fe11d4e00b9451a6b914dd6c9f01872c87"
+        "f4580715cfb21dda0e5cb21fa90b5bbb013b58a0f3dcb971788d2c4b6b461beb"
     ),
 }
 _ALLOWED_TOOL_CONFIG = {
@@ -647,10 +656,10 @@ _ALLOWED_BUILD_SYSTEM = {
     "build-backend": "hatchling.build",
 }
 _APPROVED_WORKFLOW_HASH = (
-    "affc4bd3c6f5e755e102e3aee3622d76e96b4c2ea5213c9594b12f38031236d8"
+    "364554ee11778a8d9a75e149fb7dcf6045cf5a691c3f6b60f798c15006b59ba3"
 )
 _APPROVED_PREFLIGHT_HASH = (
-    "803dda2756f9e631a13bedf2aa8cfe57e83cdbe72aa085288f5eaf2884856538"
+    "5a13e917517bdc2b5ee3c93197d29a380eabfa8b54d8470a334773136ede59b0"
 )
 _ALLOWED_RUNTIME_REQUIREMENTS = [
     "cryptography>=43,<51",
@@ -1120,6 +1129,7 @@ def _initialize_approved_source_fixture(tmp_path: Path) -> Path:
     for name in (
         "policy_preflight.py",
         "wheel_migration_smoke.py",
+        "paper_compose_smoke.sh",
         "gitleaks_gate.sh",
         "check_prometheus_rule_severity.py",
     ):
@@ -2004,8 +2014,10 @@ def test_built_artifacts_exclude_repository_and_host_junk(tmp_path: Path) -> Non
         "jev_trading_lab/kalshi/client.py",
         "jev_trading_lab/kalshi/collector.py",
         "jev_trading_lab/paper/__init__.py",
+        "jev_trading_lab/paper/equity.py",
         "jev_trading_lab/paper/halt.py",
         "jev_trading_lab/paper/journal.py",
+        "jev_trading_lab/paper/lock.py",
         "jev_trading_lab/paper/loop.py",
         "jev_trading_lab/paper/reconcile.py",
         "jev_trading_lab/paper/schema.py",

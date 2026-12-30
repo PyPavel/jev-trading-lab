@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+import tempfile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from decimal import ROUND_HALF_EVEN, Decimal
 from pathlib import Path
 from typing import Final, Literal, Protocol
 
@@ -18,8 +22,17 @@ from jev_trading_lab.broker.adapter import (
     OrderRequest,
     OrderSide,
 )
+from jev_trading_lab.broker.alpaca_paper import (
+    BrokerOrderAbsentError,
+    BrokerRejectError,
+)
 from jev_trading_lab.core.time import datetime_to_utc_us, utc_us_to_datetime
 from jev_trading_lab.ledger import PortfolioLedger
+from jev_trading_lab.paper.equity import (
+    EquitySnapshot,
+    EquityStore,
+    InMemoryEquityStore,
+)
 from jev_trading_lab.paper.halt import PaperHaltController
 from jev_trading_lab.paper.journal import (
     FoldedOrder,
@@ -48,6 +61,7 @@ CrashPoint = Literal[
 ]
 DEFAULT_POLL_INTERVAL_S: Final[int] = 1
 DEFAULT_RECONCILE_INTERVAL_S: Final[int] = 300
+_LOG = logging.getLogger("jev_trading_lab.paper.loop")
 
 
 class PaperLoopError(RuntimeError):
@@ -177,6 +191,8 @@ class PaperLoop:
         ledger: PortfolioLedger | None = None,
         calendar: XnysCalendar | None = None,
         sleeper: Callable[[float], None] | None = None,
+        equity_store: EquityStore | None = None,
+        alert_hook: Callable[[str], None] | None = None,
     ) -> None:
         self._config = config
         self._clock = clock
@@ -200,6 +216,13 @@ class PaperLoop:
         self._signaled_sessions: set[str] = set()
         self._peak_equity_micros = config.initial_cash_micros
         self._day_start_equity_micros = config.initial_cash_micros
+        self._equity_session: str | None = None
+        self._equity_store = (
+            equity_store if equity_store is not None else InMemoryEquityStore()
+        )
+        self._alert_hook = alert_hook
+        self._halt_processed_sessions: set[str] = set()
+        self._fill_avg_micros: dict[str, int] = {}
 
     @property
     def ledger(self) -> PortfolioLedger:
@@ -208,6 +231,14 @@ class PaperLoop:
     @property
     def heartbeat_seq(self) -> int:
         return self._heartbeat_seq
+
+    @property
+    def peak_equity_micros(self) -> int:
+        return self._peak_equity_micros
+
+    @property
+    def day_start_equity_micros(self) -> int:
+        return self._day_start_equity_micros
 
     def now_us(self) -> int:
         return datetime_to_utc_us(require_utc_clock(self._clock))
@@ -222,11 +253,13 @@ class PaperLoop:
             raise PaperLoopError("broker is unreachable") from error
         self._rebuild_ledger_from_journal()
         self._restore_signaled_sessions()
+        self._restore_equity()
         self._recover_unresolved(now_us)
         result = self._reconcile(now_us)
         if not result.matched:
             raise PaperLoopError("reconciliation failed")
         self._started = True
+        self._persist_equity(now_us)
         self._write_heartbeat(now_us)
 
     def run_once(self) -> None:
@@ -240,6 +273,7 @@ class PaperLoop:
         self._maybe_signal(now_us)
         self._submit_ready_intents(now_us)
         self._poll_open_orders(now_us)
+        self._persist_equity(now_us)
         self._write_heartbeat(now_us)
 
     def run_forever(self, *, cycles: int | None = None) -> None:
@@ -269,6 +303,7 @@ class PaperLoop:
     def _rebuild_ledger_from_journal(self) -> None:
         self._ledger = PortfolioLedger(self._config.initial_cash_micros)
         self._applied_fills = {}
+        self._fill_avg_micros = {}
         for event in self._journal.load():
             if event.event_type != "FILL":
                 continue
@@ -286,8 +321,14 @@ class PaperLoop:
                 px_micros=event.price_micros,
                 asof_ts=event.asof_ts_us,
                 partial=event.filled_quantity_micros < event.quantity_micros,
+                cum_filled_units=event.filled_quantity_micros,
             )
-            self._applied_fills[event.client_order_id] = event.filled_quantity_micros
+            previous_avg = self._fill_avg_micros.get(event.client_order_id, 0)
+            previous_filled = self._applied_fills.get(event.client_order_id, 0)
+            filled = event.filled_quantity_micros
+            notional = previous_avg * previous_filled + event.price_micros * delta
+            self._fill_avg_micros[event.client_order_id] = notional // filled
+            self._applied_fills[event.client_order_id] = filled
 
     def _restore_signaled_sessions(self) -> None:
         for event in self._journal.load():
@@ -302,6 +343,8 @@ class PaperLoop:
             looked_up = self._lookup(order.client_order_id)
             if order.unresolved:
                 if looked_up is None:
+                    if self._halt.entries_blocked() and order.side == "BUY":
+                        continue
                     if self._ready_to_submit(order.last_asof_ts_us, now_us):
                         self._submit_intent(order.client_order_id, now_us)
                     continue
@@ -337,8 +380,11 @@ class PaperLoop:
         if session is None or session in self._signaled_sessions:
             return
         if self._halt.entries_blocked():
+            if session in self._halt_processed_sessions:
+                return
             # Still allow risk-reducing exits after the close.
             self._emit_session_signals(session, now_us, exits_only=True)
+            self._halt_processed_sessions.add(session)
             return
         self._emit_session_signals(session, now_us, exits_only=False)
         self._signaled_sessions.add(session)
@@ -411,8 +457,6 @@ class PaperLoop:
                 continue
             if not self._ready_to_submit(order.last_asof_ts_us, now_us):
                 continue
-            if self._halt.entries_blocked() and order.side == "BUY":
-                continue
             self._submit_intent(order.client_order_id, now_us)
 
     def _submit_intent(self, client_order_id: str, now_us: int) -> None:
@@ -424,6 +468,8 @@ class PaperLoop:
             self._maybe_crash("after_ack")
             self._apply_broker_progress(client_order_id, existing, now_us)
             return
+        if self._halt.entries_blocked() and order.side == "BUY":
+            return
         request = OrderRequest(
             client_order_id=client_order_id,
             symbol=order.symbol,
@@ -432,13 +478,11 @@ class PaperLoop:
         )
         try:
             submitted = self._broker.submit_order(request)
-        except Exception as error:
-            reason = getattr(error, "reason", None)
-            reject_reason = (
-                reason.value
-                if isinstance(reason, BrokerRejectReason)
-                else "broker_reject"
-            )
+        except BrokerOrderAbsentError:
+            self._halt.halt("broker order absent after submit", source="submit")
+            self._alert("broker order absent after submit")
+            return
+        except BrokerRejectError as error:
             self._journal.append(
                 PaperOrderEvent(
                     event_type="REJECT",
@@ -451,10 +495,15 @@ class PaperLoop:
                     strategy_id=order.strategy_id,
                     signal_id=order.signal_id,
                     asof_ts_us=now_us,
-                    reason=reject_reason,
+                    reason=error.reason.value,
                 )
             )
             return
+        except Exception:
+            looked_up = self._lookup(client_order_id)
+            if looked_up is None:
+                return
+            submitted = looked_up
         self._maybe_crash("after_send_before_ack")
         self._journal_ack(order, submitted, now_us)
         self._maybe_crash("after_ack")
@@ -477,9 +526,18 @@ class PaperLoop:
         order = state.orders[client_order_id]
         filled = broker_order.filled_quantity_micros
         if filled > order.filled_quantity_micros:
-            price = broker_order.avg_fill_price_micros
-            if price is None:
+            avg = broker_order.avg_fill_price_micros
+            if avg is None:
                 raise PaperLoopError("broker fill is missing avg_fill_price_micros")
+            previous = order.filled_quantity_micros
+            delta = filled - previous
+            price = _marginal_fill_price_micros(
+                filled=filled,
+                avg_micros=avg,
+                prev_filled=previous,
+                prev_avg_micros=self._fill_avg_micros.get(client_order_id, avg),
+                delta=delta,
+            )
             self._journal.append(
                 PaperOrderEvent(
                     event_type="FILL",
@@ -496,19 +554,21 @@ class PaperLoop:
                     broker_order_id=broker_order.broker_order_id,
                 )
             )
-            previous = self._applied_fills.get(client_order_id, 0)
-            delta = filled - previous
-            if delta > 0:
+            applied = self._applied_fills.get(client_order_id, 0)
+            apply_delta = filled - applied
+            if apply_delta > 0:
                 self._ledger.apply_broker_fill(
                     client_order_id=client_order_id,
                     instrument_id=order.symbol,
                     side=order.side,
-                    qty_units=delta,
+                    qty_units=apply_delta,
                     px_micros=price,
                     asof_ts=now_us,
                     partial=filled < order.quantity_micros,
+                    cum_filled_units=filled,
                 )
                 self._applied_fills[client_order_id] = filled
+            self._fill_avg_micros[client_order_id] = avg
         if broker_order.status is BrokerOrderStatus.REJECTED:
             self._journal.append(
                 PaperOrderEvent(
@@ -636,16 +696,105 @@ class PaperLoop:
             "mlflow_run_id": self._config.mlflow_run_id,
             "ts_us": now_us,
         }
-        tmp = target.with_name(target.name + ".tmp")
-        tmp.write_text(
-            json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n",
-            encoding="utf-8",
+        encoded = (
+            json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
         )
-        tmp.replace(target)
+        temporary = Path(tmp_name)
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(encoded)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("heartbeat write made no progress")
+                view = view[written:]
+            os.fsync(fd)
+        except BaseException:
+            os.close(fd)
+            temporary.unlink(missing_ok=True)
+            raise
+        os.close(fd)
+        nofollow = os.open(
+            temporary,
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+        )
+        os.close(nofollow)
+        os.replace(temporary, target)
+        dir_fd = os.open(
+            target.parent,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+        )
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+    def _restore_equity(self) -> None:
+        snapshot = self._equity_store.load()
+        if snapshot is None:
+            return
+        self._peak_equity_micros = snapshot.peak_equity_micros
+        self._day_start_equity_micros = snapshot.day_start_equity_micros
+        self._equity_session = snapshot.session_date
+
+    def _persist_equity(self, now_us: int) -> None:
+        state = self._risk_state(None)
+        session = self._equity_session_date(now_us)
+        if self._equity_session is not None and session != self._equity_session:
+            self._day_start_equity_micros = state.equity_micros
+        self._equity_session = session
+        if state.equity_micros > self._peak_equity_micros:
+            self._peak_equity_micros = state.equity_micros
+        self._equity_store.append(
+            EquitySnapshot(
+                peak_equity_micros=self._peak_equity_micros,
+                day_start_equity_micros=self._day_start_equity_micros,
+                session_date=session,
+                asof_ts_us=now_us,
+            )
+        )
+
+    def _equity_session_date(self, now_us: int) -> str:
+        stamp = utc_us_to_datetime(now_us).date()
+        try:
+            self._calendar.official_close_us(stamp)
+            return stamp.isoformat()
+        except ValueError:
+            completed = self._calendar.completed_sessions(now_us, count=1)
+            return completed[-1].isoformat() if completed else stamp.isoformat()
+
+    def _alert(self, message: str) -> None:
+        _LOG.error(message)
+        if self._alert_hook is not None:
+            self._alert_hook(message)
 
     def _maybe_crash(self, point: CrashPoint) -> None:
         if self._config.crash_at == point:
             raise InjectedCrash(point)
+
+
+def _marginal_fill_price_micros(
+    *,
+    filled: int,
+    avg_micros: int,
+    prev_filled: int,
+    prev_avg_micros: int,
+    delta: int,
+) -> int:
+    if delta <= 0:
+        raise PaperLoopError("fill delta must be positive")
+    if prev_filled <= 0:
+        return avg_micros
+    total = Decimal(filled) * Decimal(avg_micros)
+    previous = Decimal(prev_filled) * Decimal(prev_avg_micros)
+    marginal = (total - previous) / Decimal(delta)
+    priced = int(marginal.to_integral_value(rounding=ROUND_HALF_EVEN))
+    if priced <= 0:
+        raise PaperLoopError("marginal fill price is invalid")
+    return priced
 
 
 def read_heartbeat(path: str | Path) -> Mapping[str, object]:

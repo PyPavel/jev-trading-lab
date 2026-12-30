@@ -1492,6 +1492,8 @@ class PortfolioLedger:
         self._unmodelled_corporate_actions: list[UnmodelledCorporateAction] = []
         self._delisting_exits: list[_DelistingExitRecord] = []
         self._scheduled_actions: list[CorporateAction] = []
+        self._broker_fill_cum: dict[str, int] = {}
+        self._broker_fills: dict[tuple[str, int], Fill] = {}
 
         if corporate_actions:
             self.schedule_corporate_actions(corporate_actions)
@@ -1677,6 +1679,7 @@ class PortfolioLedger:
         px_micros: int,
         asof_ts: int,
         partial: bool = False,
+        cum_filled_units: int | None = None,
     ) -> Fill:
         """Apply one paper-broker fill at the reported price with zero extra fees."""
         checked_id = _require_nonempty_str(client_order_id, name="client_order_id")
@@ -1686,6 +1689,16 @@ class PortfolioLedger:
         price = _require_int(px_micros, name="px_micros", minimum=1)
         ts = _require_ts(asof_ts, name="asof_ts")
         _require_bool(partial, name="partial")
+        if cum_filled_units is not None:
+            cum = _require_int(cum_filled_units, name="cum_filled_units", minimum=1)
+            previous = self._broker_fill_cum.get(checked_id, 0)
+            if cum <= previous:
+                replayed = self._broker_fills.get((checked_id, previous))
+                if replayed is None:
+                    raise ValueError("broker fill replay is missing the original fill")
+                return replayed
+            if cum - previous != fill_qty:
+                raise ValueError("qty_units must equal the cumulative fill delta")
         if self._asof_ts is not None and ts < self._asof_ts:
             raise ValueError(
                 "broker fill asof_ts cannot move backwards relative to ledger asof_ts"
@@ -1831,6 +1844,9 @@ class PortfolioLedger:
             exit_reason=exit_reason,
         )
         self._fills.append(fill)
+        if cum_filled_units is not None:
+            self._broker_fill_cum[checked_id] = cum_filled_units
+            self._broker_fills[(checked_id, cum_filled_units)] = fill
         self._append_event(
             event_type="FILL",
             asof_ts=ts,

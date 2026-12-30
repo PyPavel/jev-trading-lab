@@ -498,6 +498,30 @@ def kalshi_collect(
     )
 
 
+def _resolve_paper_pg_dsn() -> str:
+    from urllib.parse import quote
+
+    dsn = os.environ.get("TRADER_PG_DSN", "").strip()
+    if dsn:
+        return dsn
+    password_file = os.environ.get(
+        "TRADER_APP_PASSWORD_FILE", "/run/secrets/trader_app_password"
+    )
+    try:
+        password = Path(password_file).read_text(encoding="utf-8").strip()
+    except OSError:
+        password = ""
+    if not password:
+        return ""
+    host = os.environ.get("TRADER_PG_HOST", "postgres")
+    port = os.environ.get("TRADER_PG_PORT", "5432")
+    database = os.environ.get("TRADER_PG_DATABASE", "trader")
+    return (
+        f"postgresql://{quote('trader_app', safe='')}:"
+        f"{quote(password, safe='')}@{host}:{port}/{database}"
+    )
+
+
 def _paper_halt_controller() -> object:
     from jev_trading_lab.paper.halt import (
         InMemoryHaltStore,
@@ -506,7 +530,7 @@ def _paper_halt_controller() -> object:
     )
 
     halt_file = os.environ.get("JEV_PAPER_HALT_FILE")
-    dsn = os.environ.get("TRADER_PG_DSN", "").strip()
+    dsn = _resolve_paper_pg_dsn()
     if dsn:
         return PaperHaltController(PostgresHaltStore(dsn), halt_file=halt_file)
     return PaperHaltController(InMemoryHaltStore(), halt_file=halt_file)
@@ -577,8 +601,10 @@ def paper_run(
     from datetime import UTC, datetime
 
     from jev_trading_lab.broker.alpaca_paper import AlpacaPaperAdapter
+    from jev_trading_lab.paper.equity import PostgresEquityStore
     from jev_trading_lab.paper.halt import PaperHaltController, PostgresHaltStore
     from jev_trading_lab.paper.journal import PostgresPaperJournal
+    from jev_trading_lab.paper.lock import PaperLoopLock, PaperLoopLockError
     from jev_trading_lab.paper.loop import (
         BaselineSignalProvider,
         PaperLoop,
@@ -598,27 +624,10 @@ def paper_run(
     if not run_id:
         typer.echo("paper run failed: mlflow_run_id is required", err=True)
         raise typer.Exit(code=1)
-    dsn = os.environ.get("TRADER_PG_DSN", "").strip()
+    dsn = _resolve_paper_pg_dsn()
     if not dsn:
-        from urllib.parse import quote
-
-        password_file = os.environ.get(
-            "TRADER_APP_PASSWORD_FILE", "/run/secrets/trader_app_password"
-        )
-        try:
-            password = Path(password_file).read_text(encoding="utf-8").strip()
-        except OSError:
-            password = os.environ.get("TRADER_APP_PASSWORD", "").strip()
-        if not password:
-            typer.echo("paper run failed: database secret file is required", err=True)
-            raise typer.Exit(code=1)
-        host = os.environ.get("TRADER_PG_HOST", "postgres")
-        port = os.environ.get("TRADER_PG_PORT", "5432")
-        database = os.environ.get("TRADER_PG_DATABASE", "trader")
-        dsn = (
-            f"postgresql://{quote('trader_app', safe='')}:"
-            f"{quote(password, safe='')}@{host}:{port}/{database}"
-        )
+        typer.echo("paper run failed: database secret file is required", err=True)
+        raise typer.Exit(code=1)
     from jev_trading_lab.paper.schema import PaperSchemaError, require_paper_schema
 
     try:
@@ -679,30 +688,39 @@ def paper_run(
     heartbeat = os.environ.get(
         "JEV_PAPER_HEARTBEAT_FILE", "/var/lib/jev-trading-lab/paper-heartbeat.json"
     )
-    loop = PaperLoop(
-        config=PaperLoopConfig(
-            symbols=symbols,
-            strategy_id=strategy_id,
-            mlflow_run_id=run_id,
-            heartbeat_path=heartbeat,
-            poll_interval_s=int(os.environ.get("JEV_PAPER_POLL_INTERVAL_S", "1")),
-            reconcile_interval_s=int(
-                os.environ.get("JEV_PAPER_RECONCILE_INTERVAL_S", "300")
-            ),
-        ),
-        clock=clock,
-        quotes=quotes,
-        signals=signals,  # type: ignore[arg-type]
-        broker=AlpacaPaperAdapter(),
-        journal=PostgresPaperJournal(dsn),
-        halt=PaperHaltController(PostgresHaltStore(dsn), halt_file=halt_file),
-        risk=DeterministicRiskLayer(store=PostgresRiskStateStore(dsn)),
-    )
+    lock = PaperLoopLock(dsn)
     try:
-        loop.run_forever(cycles=cycles)
-    except PaperLoopError:
-        typer.echo("paper run failed: loop refused to start or reconcile", err=True)
+        lock.acquire()
+    except PaperLoopLockError as error:
+        typer.echo(f"paper run failed: {error}", err=True)
         raise typer.Exit(code=1) from None
+    try:
+        loop = PaperLoop(
+            config=PaperLoopConfig(
+                symbols=symbols,
+                strategy_id=strategy_id,
+                mlflow_run_id=run_id,
+                heartbeat_path=heartbeat,
+                poll_interval_s=int(os.environ.get("JEV_PAPER_POLL_INTERVAL_S", "1")),
+                reconcile_interval_s=int(
+                    os.environ.get("JEV_PAPER_RECONCILE_INTERVAL_S", "300")
+                ),
+            ),
+            clock=clock,
+            quotes=quotes,
+            signals=signals,  # type: ignore[arg-type]
+            broker=AlpacaPaperAdapter(),
+            journal=PostgresPaperJournal(dsn),
+            halt=PaperHaltController(PostgresHaltStore(dsn), halt_file=halt_file),
+            risk=DeterministicRiskLayer(store=PostgresRiskStateStore(dsn)),
+            equity_store=PostgresEquityStore(dsn),
+        )
+        loop.run_forever(cycles=cycles)
+    except PaperLoopError as error:
+        typer.echo(f"paper run failed: {error}", err=True)
+        raise typer.Exit(code=1) from None
+    finally:
+        lock.release()
 
 
 def main() -> None:

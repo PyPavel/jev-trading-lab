@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "803dda2756f9e631a13bedf2aa8cfe57e83cdbe72aa085288f5eaf2884856538  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "5a13e917517bdc2b5ee3c93197d29a380eabfa8b54d8470a334773136ede59b0  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
@@ -64,6 +64,7 @@ jobs:
           tests/persistence/test_architectural_redesign.py::test_built_wheel_contains_helper_and_migrations
           -q
       - run: uv run python -B scripts/wheel_migration_smoke.py
+      - run: JEV_PAPER_COMPOSE_START=1 bash scripts/paper_compose_smoke.sh
       # Clean-wheel render smoke becomes mandatory when those resources exist.
   trial-registry:
     runs-on: ubuntu-latest
@@ -86,7 +87,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "803dda2756f9e631a13bedf2aa8cfe57e83cdbe72aa085288f5eaf2884856538  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "5a13e917517bdc2b5ee3c93197d29a380eabfa8b54d8470a334773136ede59b0  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
@@ -104,7 +105,8 @@ jobs:
           tests/risk/test_state_store.py
           tests/paper/test_postgres_journal.py
           tests/paper/test_postgres_e2e.py
-          tests/paper/test_postgres_schema.py -q
+          tests/paper/test_postgres_schema.py
+          tests/paper/test_postgres_lock.py -q
   prometheus-rules:
     runs-on: ubuntu-latest
     steps:
@@ -112,7 +114,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "803dda2756f9e631a13bedf2aa8cfe57e83cdbe72aa085288f5eaf2884856538  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "5a13e917517bdc2b5ee3c93197d29a380eabfa8b54d8470a334773136ede59b0  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6

@@ -49,6 +49,9 @@ EXPECTED_OPERATIONAL_HASHES = {
     "scripts/wheel_migration_smoke.py": (
         "cc9789a277c503e229973cd2eca8662031a451cf3787a2e02143837366bfe68b"
     ),
+    "scripts/paper_compose_smoke.sh": (
+        "270440eabab03e0de4caffd8bb528c48fc04d11ef6ba0c4568b2dc5f3192ec2c"
+    ),
 }
 EXPECTED_SOURCE_HASHES = {
     "src/jev_trading_lab/artifacts/xnys-schedule-2020-2036.json": (
@@ -58,7 +61,7 @@ EXPECTED_SOURCE_HASHES = {
         "583ff05fc923ac30ef5cd0e9c44271e53746a65e312f53f112ec1b49e827647b"
     ),
     "src/jev_trading_lab/cli.py": (
-        "d689915968c9e34c0e4559b240374a2fbd7b1ccf80f39cc5acafe8d23758de80"
+        "1d68ed758b5e19dc20259dd48c6a9ad24a61fe3c7d5eab83e9ffa0495ae852f5"
     ),
     "src/jev_trading_lab/broker/__init__.py": (
         "f93369901b1dcfa67f087f2d3dcce4daa326d0add33677b717286cb758dbc1e1"
@@ -148,10 +151,16 @@ EXPECTED_SOURCE_HASHES = {
         "bfd2ab4c26ab172e6eeb9ed4e6aec6ce3b2e6bcce05cc9cae9b2572ddc380af0"
     ),
     "src/jev_trading_lab/paper/schema.py": (
-        "2e022e24ad511d9352e06dad63eae38261b701c777e13ccaae13335dfe92b4d3"
+        "68e895078b5b9821ece72ab3ec99be23d552cc936ab4da541be27342fe8cdd9c"
+    ),
+    "src/jev_trading_lab/paper/lock.py": (
+        "7ff0c4a050898ec52340310de135c70e95ef8d971f4a4b9da9e6ca7632301387"
+    ),
+    "src/jev_trading_lab/paper/equity.py": (
+        "cf109fe7ba6fb375285d0691e900f81ad18c25b81397c74d230799b3766777ec"
     ),
     "src/jev_trading_lab/paper/loop.py": (
-        "1b56547ef9db39c35f15efc831fa00201714e52079aff33d00673d7facddb8dd"
+        "d9ecd21cc904cb33c7029b84e4e9e4d552c862af4487f1835530914f4880bbde"
     ),
     "src/jev_trading_lab/llm/__init__.py": (
         "8e9d86b683efdf6546d38e45a4aa74ec73f5df50087816f863d7f52114351d4b"
@@ -301,7 +310,7 @@ EXPECTED_SOURCE_HASHES = {
         "7761e84bdbf581be0bd014316bb3fad7def8755985cd1b2afad6659d0b939d38"
     ),
     "src/jev_trading_lab/ledger.py": (
-        "de8fd95d65e949cfed8b2de1252262fe11d4e00b9451a6b914dd6c9f01872c87"
+        "f4580715cfb21dda0e5cb21fa90b5bbb013b58a0f3dcb971788d2c4b6b461beb"
     ),
 }
 EXPECTED_PROJECT = {
@@ -507,6 +516,7 @@ jobs:
           tests/persistence/test_architectural_redesign.py::test_built_wheel_contains_helper_and_migrations
           -q
       - run: uv run python -B scripts/wheel_migration_smoke.py
+      - run: JEV_PAPER_COMPOSE_START=1 bash scripts/paper_compose_smoke.sh
       # Clean-wheel render smoke becomes mandatory when those resources exist.
   trial-registry:
     runs-on: ubuntu-latest
@@ -547,7 +557,8 @@ jobs:
           tests/risk/test_state_store.py
           tests/paper/test_postgres_journal.py
           tests/paper/test_postgres_e2e.py
-          tests/paper/test_postgres_schema.py -q
+          tests/paper/test_postgres_schema.py
+          tests/paper/test_postgres_lock.py -q
   prometheus-rules:
     runs-on: ubuntu-latest
     steps:

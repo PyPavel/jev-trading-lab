@@ -187,6 +187,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+      - /run/jev-secrets
     environment:
       TRADER_PG_HOST: postgres
       TRADER_PG_PORT: "5432"

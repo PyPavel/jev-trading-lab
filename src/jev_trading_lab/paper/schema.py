@@ -6,7 +6,7 @@ from typing import Final
 
 from jev_trading_lab.broker.adapter import require_nonempty_str
 
-PAPER_SCHEMA_VERSION: Final[int] = 3
+PAPER_SCHEMA_VERSION: Final[int] = 4
 _ORDER_EVENT_COLUMNS: Final[tuple[str, ...]] = (
     "event_id",
     "recorded_at",
@@ -31,13 +31,23 @@ _HALT_COMMAND_COLUMNS: Final[tuple[str, ...]] = (
     "reason",
     "source",
 )
+_EQUITY_COLUMNS: Final[tuple[str, ...]] = (
+    "event_id",
+    "recorded_at",
+    "peak_equity_micros",
+    "day_start_equity_micros",
+    "session_date",
+    "asof_ts_us",
+)
 _REQUIRED_TABLES: Final[tuple[str, ...]] = (
     "paper_order_event",
     "paper_halt_command",
+    "paper_equity_state",
 )
 _REQUIRED_FUNCTIONS: Final[tuple[str, ...]] = (
     "paper_order_event_append",
     "paper_halt_command_append",
+    "paper_equity_state_append",
 )
 
 
@@ -46,17 +56,24 @@ class PaperSchemaError(RuntimeError):
 
 
 def require_paper_schema(dsn: str) -> None:
-    """Refuse to proceed unless migration 003 matches the expected schema."""
+    """Refuse to proceed unless migrations 003 and 004 match the expected schema."""
     checked = require_nonempty_str(dsn, name="dsn")
     connection = _connect(checked)
     try:
         tables = _public_tables(connection)
-        missing = [name for name in _REQUIRED_TABLES if name not in tables]
-        if missing:
+        missing_003 = [
+            name
+            for name in ("paper_order_event", "paper_halt_command")
+            if name not in tables
+        ]
+        if missing_003:
             raise PaperSchemaError("migration 003 is not applied")
+        if "paper_equity_state" not in tables:
+            raise PaperSchemaError("migration 004 is not applied")
         if (
             _table_columns(connection, "paper_order_event") != _ORDER_EVENT_COLUMNS
             or _table_columns(connection, "paper_halt_command") != _HALT_COMMAND_COLUMNS
+            or _table_columns(connection, "paper_equity_state") != _EQUITY_COLUMNS
             or not _functions_present(connection)
         ):
             raise PaperSchemaError(

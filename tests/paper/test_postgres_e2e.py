@@ -29,6 +29,7 @@ DSN = os.environ.get("TRADER_PG_DSN")
 SQL_001 = Path(__file__).parents[2] / "migrations" / "001_trial_registry.sql"
 SQL_002 = Path(__file__).parents[2] / "migrations" / "002_paper_risk_state.sql"
 SQL_003 = Path(__file__).parents[2] / "migrations" / "003_paper_journal.sql"
+SQL_004 = Path(__file__).parents[2] / "migrations" / "004_paper_equity_state.sql"
 SESSION = datetime(2026, 12, 8, tzinfo=UTC).date()
 CALENDAR = XnysCalendar()
 CLOSE_US = CALENDAR.official_close_us(SESSION)
@@ -88,7 +89,7 @@ def database() -> str:
     _psql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
     created = _psql("postgres", f"CREATE DATABASE {name}")
     assert created.returncode == 0, created.stderr
-    for sql_path in (SQL_001, SQL_002, SQL_003):
+    for sql_path in (SQL_001, SQL_002, SQL_003, SQL_004):
         _apply(name, sql_path)
     yield name
     _psql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")

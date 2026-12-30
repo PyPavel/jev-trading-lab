@@ -18,6 +18,7 @@ DSN = os.environ.get("TRADER_PG_DSN")
 SQL_001 = Path(__file__).parents[2] / "migrations" / "001_trial_registry.sql"
 SQL_002 = Path(__file__).parents[2] / "migrations" / "002_paper_risk_state.sql"
 SQL_003 = Path(__file__).parents[2] / "migrations" / "003_paper_journal.sql"
+SQL_004 = Path(__file__).parents[2] / "migrations" / "004_paper_equity_state.sql"
 
 
 def _target(database: str) -> str:
@@ -142,12 +143,38 @@ def test_paper_run_refuses_when_migration_003_is_missing(
 
 
 @pytest.mark.skipif(not DSN, reason="TRADER_PG_DSN is not set")
+def test_paper_run_refuses_when_migration_004_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not DSN:
+        pytest.skip("TRADER_PG_DSN is not set")
+    name = _fresh_database("paper_schema_missing_004", (SQL_001, SQL_002, SQL_003))
+    constructed = {"count": 0}
+
+    def _boom() -> FakeBroker:
+        constructed["count"] += 1
+        raise AssertionError("broker constructed before schema check")
+
+    try:
+        result = _invoke_run(monkeypatch, tmp_path, name, broker_factory=_boom)
+        assert result.exit_code != 0
+        combined = f"{result.output}{result.stderr}{result.exception}"
+        assert constructed["count"] == 0
+        assert "migration 004" in combined
+        assert "paper_equity_state" not in _tables(name)
+    finally:
+        _drop(name)
+
+
+@pytest.mark.skipif(not DSN, reason="TRADER_PG_DSN is not set")
 def test_paper_run_refuses_when_paper_schema_version_mismatches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if not DSN:
         pytest.skip("TRADER_PG_DSN is not set")
-    name = _fresh_database("paper_schema_mismatch", (SQL_001, SQL_002, SQL_003))
+    name = _fresh_database(
+        "paper_schema_mismatch", (SQL_001, SQL_002, SQL_003, SQL_004)
+    )
     altered = _psql(
         name,
         "ALTER TABLE paper_order_event ADD COLUMN unexpected_version integer",
@@ -176,7 +203,7 @@ def test_paper_run_proceeds_when_paper_schema_matches(
 ) -> None:
     if not DSN:
         pytest.skip("TRADER_PG_DSN is not set")
-    name = _fresh_database("paper_schema_ok", (SQL_001, SQL_002, SQL_003))
+    name = _fresh_database("paper_schema_ok", (SQL_001, SQL_002, SQL_003, SQL_004))
     constructed = {"count": 0}
 
     def _broker() -> FakeBroker:
