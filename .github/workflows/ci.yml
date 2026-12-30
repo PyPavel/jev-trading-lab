@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "94d714098c9912f751d2deda04e07add615feb4e48008783f8ecc1e76342dd38  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "3c2a6de36d6abcc2e953640788b3757639713845dff5e775d961d8bb8cc3add0  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
@@ -86,7 +86,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "94d714098c9912f751d2deda04e07add615feb4e48008783f8ecc1e76342dd38  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "3c2a6de36d6abcc2e953640788b3757639713845dff5e775d961d8bb8cc3add0  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
@@ -102,7 +102,8 @@ jobs:
           uv run pytest tests/trial_registry/test_postgres_guards.py
           tests/metrics/test_smoke_backtest.py
           tests/risk/test_state_store.py
-          tests/paper/test_postgres_journal.py -q
+          tests/paper/test_postgres_journal.py
+          tests/paper/test_lifecycle_guard.py -q
   prometheus-rules:
     runs-on: ubuntu-latest
     steps:
@@ -110,7 +111,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify policy preflight
-        run: echo "94d714098c9912f751d2deda04e07add615feb4e48008783f8ecc1e76342dd38  scripts/policy_preflight.py" | sha256sum -c -
+        run: echo "3c2a6de36d6abcc2e953640788b3757639713845dff5e775d961d8bb8cc3add0  scripts/policy_preflight.py" | sha256sum -c -
       - name: Run policy preflight before dependency tooling
         run: python3 -I -B scripts/policy_preflight.py
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6

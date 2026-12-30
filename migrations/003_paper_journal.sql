@@ -110,8 +110,120 @@ AS $fn$
 #variable_conflict use_variable
 DECLARE
     assigned bigint;
+    intent_row public.paper_order_event%ROWTYPE;
+    last_row public.paper_order_event%ROWTYPE;
+    previous_filled bigint;
+    last_found boolean;
 BEGIN
     PERFORM pg_advisory_xact_lock(814271201);
+
+    SELECT e.*
+    INTO last_row
+    FROM public.paper_order_event AS e
+    WHERE e.client_order_id = paper_order_event_append.client_order_id
+    ORDER BY e.event_id DESC
+    LIMIT 1;
+    last_found := FOUND;
+
+    IF last_found
+        AND last_row.event_type = paper_order_event_append.event_type
+        AND last_row.symbol = paper_order_event_append.symbol
+        AND last_row.side = paper_order_event_append.side
+        AND last_row.quantity_micros = paper_order_event_append.quantity_micros
+        AND last_row.filled_quantity_micros
+            = paper_order_event_append.filled_quantity_micros
+        AND last_row.price_micros
+            IS NOT DISTINCT FROM paper_order_event_append.price_micros
+        AND last_row.broker_order_id
+            IS NOT DISTINCT FROM paper_order_event_append.broker_order_id
+        AND last_row.mlflow_run_id = paper_order_event_append.mlflow_run_id
+        AND last_row.strategy_id = paper_order_event_append.strategy_id
+        AND last_row.signal_id = paper_order_event_append.signal_id
+        AND last_row.asof_ts_us = paper_order_event_append.asof_ts_us
+        AND last_row.reason IS NOT DISTINCT FROM paper_order_event_append.reason
+    THEN
+        RETURN json_build_object(
+            'event_id', last_row.event_id,
+            'event_type', last_row.event_type,
+            'client_order_id', last_row.client_order_id,
+            'symbol', last_row.symbol,
+            'side', last_row.side,
+            'quantity_micros', last_row.quantity_micros,
+            'filled_quantity_micros', last_row.filled_quantity_micros,
+            'price_micros', last_row.price_micros,
+            'broker_order_id', last_row.broker_order_id,
+            'mlflow_run_id', last_row.mlflow_run_id,
+            'strategy_id', last_row.strategy_id,
+            'signal_id', last_row.signal_id,
+            'asof_ts_us', last_row.asof_ts_us,
+            'reason', last_row.reason
+        );
+    END IF;
+
+    IF paper_order_event_append.event_type = 'ORDER_INTENT' THEN
+        IF EXISTS (
+            SELECT 1
+            FROM public.paper_order_event AS e
+            WHERE e.client_order_id = paper_order_event_append.client_order_id
+              AND e.event_type = 'ORDER_INTENT'
+        ) THEN
+            RAISE EXCEPTION 'duplicate ORDER_INTENT for client_order_id'
+                USING ERRCODE = '23505';
+        END IF;
+    ELSE
+        SELECT e.*
+        INTO intent_row
+        FROM public.paper_order_event AS e
+        WHERE e.client_order_id = paper_order_event_append.client_order_id
+          AND e.event_type = 'ORDER_INTENT';
+        IF NOT FOUND THEN
+            RAISE EXCEPTION
+                'paper journal event has no matching ORDER_INTENT'
+                USING ERRCODE = 'P0001';
+        END IF;
+        IF intent_row.symbol <> paper_order_event_append.symbol THEN
+            RAISE EXCEPTION 'paper journal symbol does not match ORDER_INTENT'
+                USING ERRCODE = '23514';
+        END IF;
+        IF intent_row.side <> paper_order_event_append.side THEN
+            RAISE EXCEPTION 'paper journal side does not match ORDER_INTENT'
+                USING ERRCODE = '23514';
+        END IF;
+        IF intent_row.quantity_micros <> paper_order_event_append.quantity_micros THEN
+            RAISE EXCEPTION 'paper journal quantity does not match ORDER_INTENT'
+                USING ERRCODE = '23514';
+        END IF;
+        IF last_found AND (
+            last_row.event_type IN ('REJECT', 'CANCEL')
+            OR (
+                last_row.event_type = 'FILL'
+                AND last_row.filled_quantity_micros = intent_row.quantity_micros
+            )
+        ) THEN
+            RAISE EXCEPTION 'paper journal event follows a terminal order state'
+                USING ERRCODE = '55000';
+        END IF;
+        IF paper_order_event_append.event_type = 'FILL' THEN
+            SELECT COALESCE(MAX(e.filled_quantity_micros), 0)
+            INTO previous_filled
+            FROM public.paper_order_event AS e
+            WHERE e.client_order_id = paper_order_event_append.client_order_id
+              AND e.event_type = 'FILL';
+            IF paper_order_event_append.filled_quantity_micros <= previous_filled THEN
+                RAISE EXCEPTION
+                    'FILL filled_quantity_micros must increase'
+                    USING ERRCODE = '22023';
+            END IF;
+            IF paper_order_event_append.filled_quantity_micros
+                > intent_row.quantity_micros
+            THEN
+                RAISE EXCEPTION
+                    'FILL filled_quantity_micros exceeds ORDER_INTENT quantity'
+                    USING ERRCODE = '22023';
+            END IF;
+        END IF;
+    END IF;
+
     assigned := nextval('public.paper_order_event_event_id_seq');
     INSERT INTO public.paper_order_event (
         event_id, recorded_at, event_type, client_order_id, symbol, side,

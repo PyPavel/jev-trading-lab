@@ -151,3 +151,34 @@ def test_postgres_halt_survives_restart(database: str, tmp_path: Path) -> None:
         PostgresHaltStore(_target(database)), halt_file=halt_file
     )
     assert cleared.is_halted() is False
+
+
+@pytest.mark.skipif(not DSN, reason="TRADER_PG_DSN is not set")
+def test_postgres_parallel_halt_resume_ends_consistent(
+    database: str, tmp_path: Path
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    halt_file = tmp_path / "HALT-RACE"
+    store = PostgresHaltStore(_target(database))
+    controller = PaperHaltController(store, halt_file=halt_file)
+
+    def _step(index: int) -> None:
+        worker = PaperHaltController(
+            PostgresHaltStore(_target(database)), halt_file=halt_file
+        )
+        if index % 2 == 0:
+            worker.halt(f"halt-{index}", source="operator")
+        else:
+            worker.resume(f"resume-{index}")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_step, range(200)))
+    commands = store.load()
+    latest = commands[-1]
+    if latest.action == "HALT":
+        assert controller.is_halted() is True
+        assert halt_file.is_file()
+    else:
+        assert controller.is_halted() is False
+        assert halt_file.exists() is False

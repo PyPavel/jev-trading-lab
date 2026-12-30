@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import os
+import stat
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
@@ -11,10 +15,16 @@ from jev_trading_lab.broker.adapter import require_nonempty_str
 
 HaltAction = Literal["HALT", "RESUME"]
 DEFAULT_HALT_FILE: str = "/var/lib/jev-trading-lab/PAPER_HALT"
+HALT_FILE_LOCK_KEY = 814271204
+_PROCESS_HALT_LOCK = threading.Lock()
 
 
 class HaltStoreError(RuntimeError):
     """Raised when halt commands cannot be loaded or persisted."""
+
+
+class HaltResumeError(RuntimeError):
+    """Raised when resume is refused."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +159,25 @@ class PostgresHaltStore:
             command_id=int(command_id) if command_id is not None else None,
         )
 
+    @contextmanager
+    def halt_lock(self) -> Iterator[None]:
+        """Hold a session advisory lock across the DB write and HALT-file change."""
+        connection = self._connect()
+        try:
+            with connection.cursor() as cursor:  # type: ignore[attr-defined]
+                cursor.execute("SELECT pg_advisory_lock(%s)", (HALT_FILE_LOCK_KEY,))
+            connection.commit()  # type: ignore[attr-defined]
+            yield
+        finally:
+            try:
+                with connection.cursor() as cursor:  # type: ignore[attr-defined]
+                    cursor.execute(
+                        "SELECT pg_advisory_unlock(%s)", (HALT_FILE_LOCK_KEY,)
+                    )
+                connection.commit()  # type: ignore[attr-defined]
+            finally:
+                connection.close()  # type: ignore[attr-defined]
+
     def _connect(self) -> object:
         import psycopg2  # type: ignore[import-untyped]
 
@@ -166,12 +195,20 @@ def _halt_file_path(path: str | Path | None) -> Path:
 
 
 def halt_file_is_set(path: str | Path | None = None) -> bool:
-    """Return whether the HALT-file fallback is present."""
+    """Return whether the HALT-file fallback is present.
+
+    Any path that exists under ``lstat`` counts as halted, including a regular
+    file, symlink, directory, or FIFO. A missing path is not halted. ``lstat``
+    errors fail closed.
+    """
     target = _halt_file_path(path)
     try:
-        return target.is_file()
+        target.lstat()
+    except FileNotFoundError:
+        return False
     except OSError:
         return True
+    return True
 
 
 def write_halt_file(path: str | Path | None, *, reason: str) -> None:
@@ -180,17 +217,42 @@ def write_halt_file(path: str | Path | None, *, reason: str) -> None:
     checked = require_nonempty_str(reason, name="reason")
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(target.name + ".tmp")
-    tmp.write_text(checked + "\n", encoding="utf-8")
-    tmp.replace(target)
+    try:
+        tmp.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        tmp.unlink()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    descriptor = os.open(tmp, flags, 0o600)
+    encoded = (checked + "\n").encode("utf-8")
+    try:
+        os.fchmod(descriptor, 0o600)
+        view = memoryview(encoded)
+        while view:
+            written = os.write(descriptor, view)
+            if written <= 0:
+                raise OSError("halt file write made no progress")
+            view = view[written:]
+        os.fsync(descriptor)
+    except BaseException:
+        os.close(descriptor)
+        tmp.unlink(missing_ok=True)
+        raise
+    os.close(descriptor)
+    os.replace(tmp, target)
 
 
 def clear_halt_file(path: str | Path | None = None) -> None:
     """Remove the HALT-file fallback if it exists."""
     target = _halt_file_path(path)
     try:
-        target.unlink()
+        metadata = target.lstat()
     except FileNotFoundError:
         return
+    if stat.S_ISDIR(metadata.st_mode):
+        raise HaltStoreError("halt file path is a directory")
+    target.unlink()
 
 
 class PaperHaltController:
@@ -222,22 +284,45 @@ class PaperHaltController:
 
     def halt(self, reason: str, *, source: str) -> HaltCommand:
         command = HaltCommand(action="HALT", reason=reason, source=source)
-        try:
-            stored = self._store.append(command)
-        except Exception:
+        with self._critical():
+            try:
+                stored = self._store.append(command)
+            except Exception:
+                write_halt_file(self._halt_file, reason=reason)
+                return command
             write_halt_file(self._halt_file, reason=reason)
-            return command
-        write_halt_file(self._halt_file, reason=reason)
-        return stored
+            return stored
 
-    def resume(self, reason: str, *, source: str = "operator") -> HaltCommand:
-        if halt_file_is_set(self._halt_file) and not self._store_says_halted():
-            # File-only halt: clearing the file is the resume path.
+    def resume(
+        self,
+        reason: str,
+        *,
+        source: str = "operator",
+        ack_reconcile: bool = False,
+    ) -> HaltCommand | None:
+        with self._critical():
+            file_set = halt_file_is_set(self._halt_file)
+            try:
+                commands = self._store.load()
+            except Exception as error:
+                raise HaltStoreError("halt store read failed") from error
+            latest = commands[-1] if commands else None
+            active = file_set or (latest is not None and latest.action == "HALT")
+            if not active:
+                return None
+            if (
+                latest is not None
+                and latest.action == "HALT"
+                and latest.source == "reconcile"
+                and not ack_reconcile
+            ):
+                raise HaltResumeError(
+                    "paper resume refused: reconcile HALT requires --ack-reconcile"
+                )
+            command = HaltCommand(action="RESUME", reason=reason, source=source)
+            stored = self._store.append(command)
             clear_halt_file(self._halt_file)
-        command = HaltCommand(action="RESUME", reason=reason, source=source)
-        stored = self._store.append(command)
-        clear_halt_file(self._halt_file)
-        return stored
+            return stored
 
     def _store_says_halted(self) -> bool:
         try:
@@ -247,3 +332,13 @@ class PaperHaltController:
         if not commands:
             return False
         return commands[-1].action == "HALT"
+
+    @contextmanager
+    def _critical(self) -> Iterator[None]:
+        with _PROCESS_HALT_LOCK:
+            locker = getattr(self._store, "halt_lock", None)
+            if locker is None:
+                yield
+                return
+            with locker():
+                yield
